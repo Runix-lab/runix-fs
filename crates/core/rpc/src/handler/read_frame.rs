@@ -12,24 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab changed ReadFrame to read from
+// `ReadHalf<RpcStream>` to support TLS-wrapped RPC streams, 2026-12-23.
 use std::io;
 use std::time::Duration;
 
 use tokio::io::ReadHalf;
-use tokio::net::TcpStream;
 
-use crate::handler::FrameBuf;
+use crate::handler::{FrameBuf, RpcStream};
 use crate::message::Message;
 use crate::IOUtils;
 use curvine_io::IOResult;
 
 pub struct ReadFrame {
-    io: ReadHalf<TcpStream>,
+    io: ReadHalf<RpcStream>,
     buf: FrameBuf,
 }
 
 impl ReadFrame {
-    pub(crate) fn new(io: ReadHalf<TcpStream>, buf: FrameBuf) -> Self {
+    pub(crate) fn new(io: ReadHalf<RpcStream>, buf: FrameBuf) -> Self {
         Self { io, buf }
     }
 
@@ -67,7 +68,7 @@ mod tests {
     use bytes::{BufMut, BytesMut};
     use curvine_io::DataSlice;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     #[tokio::test]
     async fn receive_returns_empty_on_peer_close_before_sending() {
@@ -81,7 +82,7 @@ mod tests {
         let (server_stream, _) = listener.accept().await.unwrap();
         drop(client);
 
-        let (read_half, _) = tokio::io::split(server_stream);
+        let (read_half, _) = tokio::io::split(RpcStream::Tcp(server_stream));
         let mut read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let msg = read_frame.receive().await.unwrap();
@@ -102,7 +103,7 @@ mod tests {
         let (_, mut client_write) = tokio::io::split(client);
         client_write.write_all(&frame).await.unwrap();
 
-        let (read_half, _) = tokio::io::split(server_stream);
+        let (read_half, _) = tokio::io::split(RpcStream::Tcp(server_stream));
         let mut read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let msg = read_frame.receive().await.unwrap();
@@ -122,7 +123,7 @@ mod tests {
 
         // Write on the client's write half, read on the server's read half.
         let (_, client_write) = tokio::io::split(client);
-        let (read_half, _) = tokio::io::split(server_stream);
+        let (read_half, _) = tokio::io::split(RpcStream::Tcp(server_stream));
         let read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
         (read_frame, client_write)
     }
@@ -265,7 +266,7 @@ mod tests {
             .unwrap();
         client_write.shutdown().await.unwrap();
 
-        let (read_half, _) = tokio::io::split(server_stream);
+        let (read_half, _) = tokio::io::split(RpcStream::Tcp(server_stream));
         let mut read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let err = match read_frame.receive().await {
@@ -304,7 +305,7 @@ mod tests {
         client_write.write_all(&frame[..truncated]).await.unwrap();
         client_write.shutdown().await.unwrap();
 
-        let (read_half, _) = tokio::io::split(server_stream);
+        let (read_half, _) = tokio::io::split(RpcStream::Tcp(server_stream));
         let mut read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let err = match read_frame.receive().await {

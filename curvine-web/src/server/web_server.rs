@@ -12,19 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added constant-time Bearer/X-Runix-Token
+// authentication middleware, /healthz probe route, and optional rustls HTTPS
+// serving to WebServer, 2026-12-23.
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::error_handling::HandleErrorLayer;
-use axum::http::StatusCode;
-use axum::routing::any;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
 use axum::Json;
 use curvine_core_error::CommonResult;
 use curvine_net::net::{InetAddr, NetUtils};
+use curvine_rpc::security::{build_tls_acceptor, AuthRegistry};
 use curvine_rpc::server::{ServerConf, ServerMonitor, ServerStateListener};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
-use log::{error, info};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
+use hyper_util::service::TowerToHyperService;
+use log::{error, info, warn};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tower::ServiceBuilder;
@@ -34,6 +45,55 @@ use tower_http::trace::TraceLayer;
 use crate::router::{RouterHandler, TestHandler};
 
 const WEBUI_DIR: &str = "webui";
+const WEB_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn extract_web_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    if let Some(auth_val) = headers.get(header::AUTHORIZATION) {
+        let raw = auth_val.to_str().ok()?.trim();
+        if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+            let token = raw[7..].trim();
+            return (!token.is_empty()).then_some(token);
+        }
+        return None;
+    }
+    if let Some(runix_val) = headers.get("x-runix-token") {
+        let token = runix_val.to_str().ok()?.trim();
+        return (!token.is_empty()).then_some(token);
+    }
+    None
+}
+
+async fn web_auth_middleware(
+    State(auth): State<AuthRegistry>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if !auth.is_enabled() {
+        return next.run(req).await;
+    }
+    if req.uri().path() == "/healthz" && matches!(*req.method(), Method::GET | Method::HEAD) {
+        return next.run(req).await;
+    }
+    match extract_web_token(req.headers()).and_then(|token| auth.verify_token(token)) {
+        Some(identity) => {
+            req.extensions_mut().insert(identity);
+            next.run(req).await
+        }
+        None => {
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "unauthorized",
+                    "message": "authentication required"
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            resp
+        }
+    }
+}
 
 pub trait WebHandlerService {
     type Item: RouterHandler + 'static;
@@ -195,16 +255,22 @@ where
         // keeps the fallback status code, while `not_found_service` would force 404.
         let serve_dir =
             ServeDir::new(webui_path).fallback(ServeFile::new(webui_path.join("index.html")));
+        let auth = self.conf.auth.clone();
         let app = self
             .service
             .get_handler()
             .router()
+            .route(
+                "/healthz",
+                get(|| async { (StatusCode::OK, Json(json!({"status": "ok"}))) }),
+            )
             .route(
                 "/api/*path",
                 any(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "not found"}))) }),
             )
             .nest_service("/assets", assets_dir)
             .fallback_service(serve_dir)
+            .layer(middleware::from_fn_with_state(auth, web_auth_middleware))
             .layer(
                 ServiceBuilder::new()
                     .layer(TraceLayer::new_for_http())
@@ -215,7 +281,53 @@ where
                         )
                     })),
             );
-        axum::serve(listener, app).await?;
+        if let Some(tls_conf) = &self.conf.tls {
+            let acceptor = build_tls_acceptor(tls_conf)?;
+            let server_name = self.conf.name.clone();
+            loop {
+                let (tcp_stream, peer_addr) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        error!("WebServer [{server_name}] accept error: {e}");
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let service = TowerToHyperService::new(app.clone());
+                let server_name = server_name.clone();
+                tokio::spawn(async move {
+                    let tls_stream = match tokio::time::timeout(
+                        WEB_TLS_HANDSHAKE_TIMEOUT,
+                        acceptor.accept(tcp_stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            warn!(
+                                "WebServer [{server_name}] TLS handshake failed from {peer_addr}: {e}"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(
+                                "WebServer [{server_name}] TLS handshake timed out from {peer_addr}"
+                            );
+                            return;
+                        }
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    if let Err(e) = AutoHttpBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await
+                    {
+                        warn!("WebServer [{server_name}] HTTPS connection error from {peer_addr}: {e}");
+                    }
+                });
+            }
+        } else {
+            axum::serve(listener, app).await?;
+        }
         Ok(())
     }
 

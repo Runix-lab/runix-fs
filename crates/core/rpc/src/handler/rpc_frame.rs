@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::handler::{Frame, FrameBuf, ReadFrame, WriteFrame};
+// Modification notice: Runix Lab extended RpcFrame to wrap `RpcStream`
+// (plain TCP or rustls TLS) and propagate verified `AuthIdentity` into
+// `ConnState`, 2026-12-23.
+use crate::handler::{Frame, FrameBuf, ReadFrame, RpcStream, WriteFrame};
 use crate::message::{Message, Protocol, RefMessage, PROTOCOL_USIZE};
 use crate::IOUtils;
 use crate::ServerConf;
 use bytes::BytesMut;
 use curvine_io::{DataSlice, IOResult};
-use curvine_net::net::ConnState;
+use curvine_net::net::{AuthIdentity, ConnState};
 use curvine_sys as sys;
 use curvine_sys::RawIOSlice;
 use std::io::{self, IoSlice};
@@ -36,17 +39,23 @@ pub enum FrameSate {
 
 /// Custom data frame resolution
 pub struct RpcFrame {
-    io: TcpStream,
+    io: RpcStream,
     buf: FrameBuf,
     enable_splice: bool,
     // Exact reads keep their buffers in the receive future. If that future is
     // cancelled after consuming bytes, it cannot be resumed or restarted.
     receive_partial: bool,
+    auth_identity: Option<AuthIdentity>,
 }
 
 impl RpcFrame {
-    fn new(io: TcpStream, buffer_size: usize, enable_splice: bool) -> Self {
-        let enable_splice = if cfg!(target_os = "linux") {
+    fn new(
+        io: RpcStream,
+        buffer_size: usize,
+        enable_splice: bool,
+        auth_identity: Option<AuthIdentity>,
+    ) -> Self {
+        let enable_splice = if cfg!(target_os = "linux") && !io.is_tls() {
             enable_splice
         } else {
             false
@@ -57,15 +66,33 @@ impl RpcFrame {
             buf: FrameBuf::new(buffer_size),
             enable_splice,
             receive_partial: false,
+            auth_identity,
         }
     }
 
     pub fn with_client(io: TcpStream, buffer_size: usize) -> Self {
-        Self::new(io, buffer_size, false)
+        Self::new(RpcStream::Tcp(io), buffer_size, false, None)
+    }
+
+    pub fn with_client_stream(io: RpcStream, buffer_size: usize) -> Self {
+        Self::new(io, buffer_size, false, None)
     }
 
     pub fn with_server(io: TcpStream, conf: &ServerConf) -> Self {
-        Self::new(io, conf.buffer_size, conf.enable_splice)
+        Self::new(
+            RpcStream::Tcp(io),
+            conf.buffer_size,
+            conf.enable_splice,
+            None,
+        )
+    }
+
+    pub fn with_server_stream(
+        io: RpcStream,
+        conf: &ServerConf,
+        auth_identity: Option<AuthIdentity>,
+    ) -> Self {
+        Self::new(io, conf.buffer_size, conf.enable_splice, auth_identity)
     }
 
     /// Send up to four memory buffers as the payload of one ordinary frame.
@@ -196,12 +223,20 @@ impl RpcFrame {
         Ok(())
     }
 
-    pub fn io(&self) -> &TcpStream {
+    pub fn io(&self) -> &RpcStream {
         &self.io
     }
 
-    pub fn io_mut(&mut self) -> &mut TcpStream {
+    pub fn io_mut(&mut self) -> &mut RpcStream {
         &mut self.io
+    }
+
+    pub fn tcp_ref(&self) -> &TcpStream {
+        self.io.tcp_ref()
+    }
+
+    pub fn auth_identity(&self) -> Option<&AuthIdentity> {
+        self.auth_identity.as_ref()
     }
 
     pub async fn readable(&self) -> IOResult<()> {
@@ -275,6 +310,9 @@ impl Frame for RpcFrame {
 
         match &msg.data {
             DataSlice::IOSlice(slice) => {
+                if self.io.is_tls() {
+                    return err_box!("send_file / IOSlice transfer is unsupported over TLS");
+                }
                 IOUtils::write_iov(&mut self.io, [IoSlice::new(&head), IoSlice::new(header)])
                     .await?;
                 self.send_file_full(slice.raw_io(), slice.off(), slice.len())
@@ -312,6 +350,7 @@ impl Frame for RpcFrame {
         let client_addr = self.io.peer_addr().unwrap_or(ip);
         let local_addr = self.io.local_addr().unwrap_or(ip);
         ConnState::new(client_addr.into(), local_addr.into())
+            .with_auth_identity(self.auth_identity.clone())
     }
 
     fn split(self) -> (ReadFrame, WriteFrame) {
@@ -330,13 +369,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpListener;
 
-    async fn setup_pair() -> (RpcFrame, ReadHalf<TcpStream>, WriteHalf<TcpStream>) {
+    async fn setup_pair() -> (RpcFrame, ReadHalf<RpcStream>, WriteHalf<RpcStream>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let client = TcpStream::connect(addr).await.unwrap();
         let (server_stream, _) = listener.accept().await.unwrap();
-        let (peer_read, peer_write) = tokio::io::split(client);
+        let (peer_read, peer_write) = tokio::io::split(RpcStream::Tcp(client));
         let frame = RpcFrame::with_client(server_stream, 4096);
         (frame, peer_read, peer_write)
     }

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab enforced Admin-role authorization on Master
+// Web API endpoints when Web authentication is enabled, 2026-12-23.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -182,12 +184,17 @@ impl MasterRouterHandler {
         if self.conf.journal.node_id().ok() == Some(leader_id) {
             return None;
         }
+        let scheme = if self.conf.security.web_tls_enabled {
+            "https"
+        } else {
+            "http"
+        };
         self.conf
             .journal
             .journal_addrs
             .iter()
             .find(|peer| peer.id == leader_id)
-            .map(|peer| format!("http://{}:{}", peer.hostname, self.conf.master.web_port))
+            .map(|peer| format!("{scheme}://{}:{}", peer.hostname, self.conf.master.web_port))
     }
 
     fn text_output(&self) -> FsResult<String> {
@@ -1229,10 +1236,27 @@ impl RouterHandler for MasterRouterHandler {
                 self.conf.clone(),
                 web_write_gate,
             ))
+            .layer(middleware::from_fn(require_admin_when_authenticated))
             .layer(Extension(instance));
 
         self.fault_http.mount(router)
     }
+}
+
+async fn require_admin_when_authenticated(req: Request, next: Next) -> Response {
+    if let Some(identity) = req.extensions().get::<curvine_net::net::AuthIdentity>() {
+        if identity.role != curvine_net::net::AuthRole::Admin {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "message": "admin role required for master web API"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 #[cfg(test)]
@@ -2615,5 +2639,39 @@ worker_num{tag=\"lost\"} 1
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(recorder.submissions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn master_web_router_blocks_non_admin_identities_with_403() {
+        use curvine_net::net::{AuthIdentity, AuthRole};
+
+        let handler = test_handler(false, true);
+        let app = handler.router();
+
+        // Tenant identity -> 403 Forbidden on Master Web API.
+        let mut req = axum::http::Request::builder()
+            .uri("/api/config")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(AuthIdentity {
+            principal: "tenant-alpha".to_string(),
+            role: AuthRole::Tenant,
+            tenant_id: Some("alpha".to_string()),
+        });
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Admin identity -> 200 OK.
+        let mut admin_req = axum::http::Request::builder()
+            .uri("/api/config")
+            .body(Body::empty())
+            .unwrap();
+        admin_req.extensions_mut().insert(AuthIdentity {
+            principal: "admin".to_string(),
+            role: AuthRole::Admin,
+            tenant_id: None,
+        });
+        let resp = app.oneshot(admin_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

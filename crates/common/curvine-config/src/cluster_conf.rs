@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added the `[security]` section to
+// ClusterConf and propagated auth/TLS settings to server and client configs,
+// 2026-12-23.
 use crate::validation::ConfValidate;
 use crate::{pipeline, validation};
 use crate::{
     CliConf, ClientConf, DBConf, DiscoveryConf, FuseConf, JobConf, JournalConf, MasterConf,
-    MdsConf, TransferConf, WorkerConf,
+    MdsConf, SecurityConf, TransferConf, WorkerConf,
 };
 use curvine_core_error::{err_box, try_err, CommonResult};
 use curvine_fault::FaultHttpConfig;
@@ -80,6 +83,8 @@ pub struct ClusterConf {
     pub cli: CliConf,
 
     pub discovery: DiscoveryConf,
+
+    pub security: SecurityConf,
 }
 
 impl ClusterConf {
@@ -247,6 +252,8 @@ impl ClusterConf {
         // master will automatically close the idle connection, and the customer service will automatically maintain a heartbeat.
         conf.close_idle = self.master.io_close_idle;
         conf.timeout_ms = self.master.io_timeout_ms();
+        conf.auth = self.security.build_rpc_auth_registry();
+        conf.tls = self.security.rpc_server_tls_conf();
         conf
     }
 
@@ -255,6 +262,8 @@ impl ClusterConf {
         web_conf.name = format!("{}-master", self.cluster_id);
         web_conf.io_threads = self.master.io_threads;
         web_conf.worker_threads = self.master.worker_threads;
+        web_conf.auth = self.security.build_web_auth_registry();
+        web_conf.tls = self.security.web_server_tls_conf();
         web_conf
     }
 
@@ -308,6 +317,13 @@ impl ClusterConf {
         conf.pipe_pool_idle_time = self.worker.pipe_pool_idle_time;
 
         conf.enable_send_file = self.worker.enable_send_file;
+        conf.auth = self.security.build_rpc_auth_registry();
+        conf.tls = self.security.rpc_server_tls_conf();
+        if conf.tls.is_some() {
+            // Raw kernel splice/sendfile cannot bypass user-space TLS framing.
+            conf.enable_splice = false;
+            conf.enable_send_file = false;
+        }
         conf
     }
 
@@ -316,11 +332,16 @@ impl ClusterConf {
         web_conf.name = format!("{}-web", self.cluster_id);
         web_conf.io_threads = self.worker.io_threads;
         web_conf.worker_threads = self.worker.worker_threads;
+        web_conf.auth = self.security.build_web_auth_registry();
+        web_conf.tls = self.security.web_server_tls_conf();
         web_conf
     }
 
     pub fn transfer_server_conf(&self) -> ServerConf {
-        self.transfer.server_conf(&self.cluster_id)
+        let mut conf = self.transfer.server_conf(&self.cluster_id);
+        conf.auth = self.security.build_rpc_auth_registry();
+        conf.tls = self.security.rpc_server_tls_conf();
+        conf
     }
 
     pub fn transfer_web_conf(&self) -> ServerConf {
@@ -329,11 +350,22 @@ impl ClusterConf {
         web_conf.name = format!("{}-transfer-web", self.cluster_id);
         web_conf.io_threads = self.transfer.io_threads;
         web_conf.worker_threads = self.transfer.worker_threads;
+        web_conf.auth = self.security.build_web_auth_registry();
+        web_conf.tls = self.security.web_server_tls_conf();
         web_conf
     }
 
     pub fn client_rpc_conf(&self) -> RpcConf {
-        self.client.client_rpc_conf()
+        let mut rpc_conf = self.client.client_rpc_conf();
+        rpc_conf.auth_token = self
+            .security
+            .client_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        rpc_conf.tls = self.security.client_tls_conf();
+        rpc_conf
     }
 
     // Test use
@@ -429,6 +461,7 @@ impl Default for ClusterConf {
             transfer: Default::default(),
             cli: Default::default(),
             discovery: Default::default(),
+            security: Default::default(),
         }
     }
 }

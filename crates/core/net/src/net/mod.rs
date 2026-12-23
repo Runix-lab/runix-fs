@@ -25,4 +25,4 @@ mod net_address;
 pub use self::net_address::NetAddress;
 
 mod conn_state;
-pub use self::conn_state::ConnState;
+pub use self::conn_state::{AuthIdentity, AuthRole, ConnState};

@@ -1,0 +1,402 @@
+// Copyright 2026 Runix Lab.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Cluster-wide authentication and TLS/mTLS configuration (`[security]`).
+
+use curvine_core_error::{err_box, CommonResult};
+use curvine_net::net::AuthRole;
+use curvine_rpc::security::{AuthPrincipal, AuthRegistry, ClientTlsConf, ServerTlsConf};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Enterprise security configuration for RPC and Web endpoints.
+///
+/// All secret fields (`admin_token`, `worker_token`, `client_auth_token`,
+/// `principals`) carry `#[serde(skip_serializing)]` and redacted `Debug`
+/// output so they are never leaked via `GET /api/config` or startup logs.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConf {
+    /// Master switch requiring token authentication on RPC endpoints.
+    pub auth_enabled: bool,
+    /// Require token authentication on Web API endpoints. Defaults to `false`;
+    /// when `auth_enabled` is `true`, Web API auth is also enforced unless
+    /// explicitly disabled via `web_auth_enabled = false`? No: fail-closed,
+    /// either `auth_enabled` or `web_auth_enabled` enables Web auth.
+    pub web_auth_enabled: bool,
+
+    /// Shorthand admin token (registered as principal `"admin"`, role `Admin`).
+    #[serde(skip_serializing)]
+    pub admin_token: Option<String>,
+    /// Shorthand internal worker token (registered as `"worker"`, role `Worker`).
+    #[serde(skip_serializing)]
+    pub worker_token: Option<String>,
+    /// Explicit principal entries (admin, worker, or static tenant tokens).
+    #[serde(skip_serializing)]
+    pub principals: Vec<AuthPrincipal>,
+
+    /// Enable TLS on RPC servers (Master / Worker).
+    pub tls_enabled: bool,
+    pub tls_cert_path: Option<String>,
+    pub tls_key_path: Option<String>,
+    pub tls_ca_path: Option<String>,
+    pub tls_require_client_cert: bool,
+
+    /// Enable HTTPS TLS on Web servers (Master / Worker / Transfer).
+    pub web_tls_enabled: bool,
+    pub web_tls_cert_path: Option<String>,
+    pub web_tls_key_path: Option<String>,
+    pub web_tls_ca_path: Option<String>,
+    pub web_tls_require_client_cert: bool,
+
+    /// Client-side token sent during RPC authentication handshake.
+    #[serde(skip_serializing)]
+    pub client_auth_token: Option<String>,
+    /// Client-side CA bundle for verifying server TLS certificates.
+    pub client_tls_ca_path: Option<String>,
+    /// Optional TLS SNI override when connecting by IP or internal hostname.
+    pub client_tls_server_name: Option<String>,
+    /// Optional client certificate/key pair for mTLS.
+    pub client_tls_cert_path: Option<String>,
+    pub client_tls_key_path: Option<String>,
+}
+
+impl Default for SecurityConf {
+    fn default() -> Self {
+        Self {
+            auth_enabled: false,
+            web_auth_enabled: false,
+            admin_token: None,
+            worker_token: None,
+            principals: Vec::new(),
+            tls_enabled: false,
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_ca_path: None,
+            tls_require_client_cert: false,
+            web_tls_enabled: false,
+            web_tls_cert_path: None,
+            web_tls_key_path: None,
+            web_tls_ca_path: None,
+            web_tls_require_client_cert: false,
+            client_auth_token: None,
+            client_tls_ca_path: None,
+            client_tls_server_name: None,
+            client_tls_cert_path: None,
+            client_tls_key_path: None,
+        }
+    }
+}
+
+impl fmt::Debug for SecurityConf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityConf")
+            .field("auth_enabled", &self.auth_enabled)
+            .field("web_auth_enabled", &self.web_auth_enabled)
+            .field("admin_token", &self.admin_token.as_ref().map(|_| "***"))
+            .field("worker_token", &self.worker_token.as_ref().map(|_| "***"))
+            .field("principals_count", &self.principals.len())
+            .field("tls_enabled", &self.tls_enabled)
+            .field("tls_cert_path", &self.tls_cert_path)
+            .field("tls_key_path", &self.tls_key_path)
+            .field("tls_ca_path", &self.tls_ca_path)
+            .field("tls_require_client_cert", &self.tls_require_client_cert)
+            .field("web_tls_enabled", &self.web_tls_enabled)
+            .field("web_tls_cert_path", &self.web_tls_cert_path)
+            .field("web_tls_key_path", &self.web_tls_key_path)
+            .field("web_tls_ca_path", &self.web_tls_ca_path)
+            .field(
+                "web_tls_require_client_cert",
+                &self.web_tls_require_client_cert,
+            )
+            .field(
+                "client_auth_token",
+                &self.client_auth_token.as_ref().map(|_| "***"),
+            )
+            .field("client_tls_ca_path", &self.client_tls_ca_path)
+            .field("client_tls_server_name", &self.client_tls_server_name)
+            .field("client_tls_cert_path", &self.client_tls_cert_path)
+            .field("client_tls_key_path", &self.client_tls_key_path)
+            .finish()
+    }
+}
+
+fn non_empty(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl SecurityConf {
+    pub fn rpc_auth_enabled(&self) -> bool {
+        self.auth_enabled
+    }
+
+    pub fn effective_web_auth_enabled(&self) -> bool {
+        self.auth_enabled || self.web_auth_enabled
+    }
+
+    pub fn resolved_principals(&self) -> Vec<AuthPrincipal> {
+        let mut list = self.principals.clone();
+        if let Some(token) = non_empty(&self.admin_token) {
+            list.push(AuthPrincipal {
+                principal: "admin".to_string(),
+                token: token.to_string(),
+                role: AuthRole::Admin,
+                tenant_id: None,
+            });
+        }
+        if let Some(token) = non_empty(&self.worker_token) {
+            list.push(AuthPrincipal {
+                principal: "worker".to_string(),
+                token: token.to_string(),
+                role: AuthRole::Worker,
+                tenant_id: None,
+            });
+        }
+        list
+    }
+
+    pub fn build_auth_registry(&self) -> AuthRegistry {
+        if self.auth_enabled || self.web_auth_enabled {
+            AuthRegistry::enabled(self.resolved_principals())
+        } else {
+            AuthRegistry::disabled()
+        }
+    }
+
+    pub fn build_rpc_auth_registry(&self) -> AuthRegistry {
+        if self.auth_enabled {
+            AuthRegistry::enabled(self.resolved_principals())
+        } else {
+            AuthRegistry::disabled()
+        }
+    }
+
+    pub fn build_web_auth_registry(&self) -> AuthRegistry {
+        if self.effective_web_auth_enabled() {
+            AuthRegistry::enabled(self.resolved_principals())
+        } else {
+            AuthRegistry::disabled()
+        }
+    }
+
+    pub fn rpc_server_tls_conf(&self) -> Option<ServerTlsConf> {
+        if !self.tls_enabled {
+            return None;
+        }
+        Some(ServerTlsConf {
+            cert_path: non_empty(&self.tls_cert_path)
+                .unwrap_or_default()
+                .to_string(),
+            key_path: non_empty(&self.tls_key_path)
+                .unwrap_or_default()
+                .to_string(),
+            ca_path: non_empty(&self.tls_ca_path).map(ToString::to_string),
+            require_client_cert: self.tls_require_client_cert,
+        })
+    }
+
+    pub fn web_server_tls_conf(&self) -> Option<ServerTlsConf> {
+        if !self.web_tls_enabled {
+            return None;
+        }
+        let cert_path = non_empty(&self.web_tls_cert_path)
+            .or_else(|| non_empty(&self.tls_cert_path))
+            .unwrap_or_default()
+            .to_string();
+        let key_path = non_empty(&self.web_tls_key_path)
+            .or_else(|| non_empty(&self.tls_key_path))
+            .unwrap_or_default()
+            .to_string();
+        let ca_path = non_empty(&self.web_tls_ca_path)
+            .or_else(|| non_empty(&self.tls_ca_path))
+            .map(ToString::to_string);
+        Some(ServerTlsConf {
+            cert_path,
+            key_path,
+            ca_path,
+            require_client_cert: self.web_tls_require_client_cert,
+        })
+    }
+
+    pub fn client_tls_conf(&self) -> Option<ClientTlsConf> {
+        let ca_path = non_empty(&self.client_tls_ca_path)?;
+        Some(ClientTlsConf {
+            ca_path: ca_path.to_string(),
+            server_name: non_empty(&self.client_tls_server_name).map(ToString::to_string),
+            client_cert_path: non_empty(&self.client_tls_cert_path).map(ToString::to_string),
+            client_key_path: non_empty(&self.client_tls_key_path).map(ToString::to_string),
+        })
+    }
+
+    pub fn validate(&self) -> CommonResult<()> {
+        if self.auth_enabled || self.web_auth_enabled {
+            let principals = self.resolved_principals();
+            if principals.is_empty() {
+                return err_box!(
+                    "security.auth_enabled/web_auth_enabled requires at least one configured principal, admin_token, or worker_token"
+                );
+            }
+            for entry in &principals {
+                if entry.principal.trim().is_empty() {
+                    return err_box!("security.principals entry must have a non-empty principal");
+                }
+                if entry.token.is_empty()
+                    || entry.token.len() > curvine_rpc::security::RPC_AUTH_MAX_TOKEN_LEN
+                {
+                    return err_box!(
+                        "security.principals '{}' token must be 1..={} bytes",
+                        entry.principal,
+                        curvine_rpc::security::RPC_AUTH_MAX_TOKEN_LEN
+                    );
+                }
+                if entry.role == AuthRole::Tenant
+                    && entry
+                        .tenant_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .is_empty()
+                {
+                    return err_box!(
+                        "security.principals '{}' with role=tenant must specify a non-empty tenant_id",
+                        entry.principal
+                    );
+                }
+            }
+        }
+
+        if self.tls_enabled {
+            if non_empty(&self.tls_cert_path).is_none() || non_empty(&self.tls_key_path).is_none() {
+                return err_box!(
+                    "security.tls_enabled=true requires non-empty security.tls_cert_path and security.tls_key_path"
+                );
+            }
+            if self.tls_require_client_cert && non_empty(&self.tls_ca_path).is_none() {
+                return err_box!(
+                    "security.tls_require_client_cert=true requires non-empty security.tls_ca_path"
+                );
+            }
+        }
+
+        if self.web_tls_enabled {
+            let cert =
+                non_empty(&self.web_tls_cert_path).or_else(|| non_empty(&self.tls_cert_path));
+            let key = non_empty(&self.web_tls_key_path).or_else(|| non_empty(&self.tls_key_path));
+            if cert.is_none() || key.is_none() {
+                return err_box!(
+                    "security.web_tls_enabled=true requires web_tls_cert_path/key_path (or tls_cert_path/key_path)"
+                );
+            }
+            if self.web_tls_require_client_cert
+                && non_empty(&self.web_tls_ca_path)
+                    .or_else(|| non_empty(&self.tls_ca_path))
+                    .is_none()
+            {
+                return err_box!(
+                    "security.web_tls_require_client_cert=true requires web_tls_ca_path (or tls_ca_path)"
+                );
+            }
+        }
+
+        if non_empty(&self.client_tls_cert_path).is_some()
+            != non_empty(&self.client_tls_key_path).is_some()
+        {
+            return err_box!(
+                "security.client_tls_cert_path and security.client_tls_key_path must either both be set or both omitted"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validation::audit_unknown_keys;
+    use crate::ClusterConf;
+
+    #[test]
+    fn security_section_audits_clean_and_never_serializes_secrets() {
+        let raw = r#"
+            [security]
+            auth_enabled = true
+            web_auth_enabled = true
+            admin_token = "super-secret-admin-token"
+            worker_token = "super-secret-worker-token"
+            client_auth_token = "super-secret-client-token"
+            tls_enabled = true
+            tls_cert_path = "/tmp/server.crt"
+            tls_key_path = "/tmp/server.key"
+            tls_ca_path = "/tmp/ca.crt"
+            tls_require_client_cert = true
+            web_tls_enabled = true
+            client_tls_ca_path = "/tmp/ca.crt"
+            client_tls_server_name = "master.internal"
+        "#;
+        let unknown = audit_unknown_keys(raw).unwrap();
+        assert!(unknown.is_empty(), "unknown security keys: {unknown:?}");
+
+        let mut conf: ClusterConf = toml::from_str(raw).unwrap();
+        conf.security.validate().unwrap();
+
+        let serialized = conf.to_pretty_toml().unwrap();
+        assert!(!serialized.contains("super-secret-admin-token"));
+        assert!(!serialized.contains("super-secret-worker-token"));
+        assert!(!serialized.contains("super-secret-client-token"));
+
+        let dbg = format!("{:?}", conf.security);
+        assert!(!dbg.contains("super-secret-admin-token"));
+        assert!(!dbg.contains("super-secret-worker-token"));
+        assert!(!dbg.contains("super-secret-client-token"));
+
+        // TLS worker config must disable raw kernel splice/sendfile.
+        let worker_conf = conf.worker_server_conf();
+        assert!(worker_conf.tls.is_some());
+        assert!(!worker_conf.enable_splice);
+        assert!(!worker_conf.enable_send_file);
+    }
+
+    #[test]
+    fn security_validation_rejects_misconfigurations() {
+        let mut no_principals = SecurityConf::default();
+        no_principals.auth_enabled = true;
+        assert!(no_principals.validate().is_err());
+
+        let mut missing_tls_paths = SecurityConf::default();
+        missing_tls_paths.tls_enabled = true;
+        assert!(missing_tls_paths.validate().is_err());
+
+        let mut missing_mtls_ca = SecurityConf::default();
+        missing_mtls_ca.tls_enabled = true;
+        missing_mtls_ca.tls_cert_path = Some("/tmp/s.crt".to_string());
+        missing_mtls_ca.tls_key_path = Some("/tmp/s.key".to_string());
+        missing_mtls_ca.tls_require_client_cert = true;
+        assert!(missing_mtls_ca.validate().is_err());
+
+        let mut half_client_mtls = SecurityConf::default();
+        half_client_mtls.client_tls_cert_path = Some("/tmp/c.crt".to_string());
+        assert!(half_client_mtls.validate().is_err());
+
+        let mut tenant_without_id = SecurityConf::default();
+        tenant_without_id.auth_enabled = true;
+        tenant_without_id.principals.push(AuthPrincipal {
+            principal: "t1".to_string(),
+            token: "tok".to_string(),
+            role: AuthRole::Tenant,
+            tenant_id: None,
+        });
+        assert!(tenant_without_id.validate().is_err());
+    }
+}

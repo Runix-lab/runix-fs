@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added the `security` module for optional
+// RPC/Web TLS/mTLS and constant-time token authentication, 2026-12-23.
 #[macro_use]
 mod macros;
 
 pub mod client;
 pub mod handler;
 pub mod message;
+pub mod security;
 pub mod server;
 pub mod test;
 

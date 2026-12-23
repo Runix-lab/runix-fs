@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added optional rustls TLS/mTLS handshake
+// and connection authentication handshake to RawClient::new, 2026-12-23.
 use crate::client::{ClientConf, ClientState};
-use crate::handler::RpcFrame;
+use crate::handler::{RpcFrame, RpcStream};
 use crate::message::Message;
+use crate::security::{build_tls_connector, client_authenticate_stream, tls_server_name};
 use curvine_io::{IOError, IOResult};
 use curvine_net::net::InetAddr;
 use log::warn;
@@ -38,7 +41,33 @@ impl RawClient {
         sock_ref.set_keepalive(true)?;
 
         let local_addr = stream.local_addr()?.into();
-        let frame = RpcFrame::with_client(stream, conf.buffer_size);
+        let mut rpc_stream = match &conf.tls {
+            Some(tls_conf) => {
+                let connector = build_tls_connector(tls_conf)?;
+                let target_host = tls_conf.server_name.as_deref().unwrap_or(&addr.hostname);
+                let server_name = tls_server_name(target_host)?;
+                let timeout = Duration::from_millis(conf.conn_timeout_ms);
+                let tls_stream = time::timeout(timeout, connector.connect(server_name, stream))
+                    .await
+                    .map_err(|e| {
+                        IOError::new(std::io::Error::new(std::io::ErrorKind::TimedOut, e))
+                    })?
+                    .map_err(|e| {
+                        IOError::new(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            format!("RPC TLS handshake failed: {e}"),
+                        ))
+                    })?;
+                RpcStream::TlsClient(Box::new(tls_stream))
+            }
+            None => RpcStream::Tcp(stream),
+        };
+
+        if let Some(token) = &conf.auth_token {
+            client_authenticate_stream(&mut rpc_stream, token).await?;
+        }
+
+        let frame = RpcFrame::with_client_stream(rpc_stream, conf.buffer_size);
         let client = Self {
             frame,
             state: ClientState::new(addr.clone(), local_addr),

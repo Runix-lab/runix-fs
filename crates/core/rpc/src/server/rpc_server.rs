@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::handler::{HandlerService, MessageHandler, RpcFrame};
+// Modification notice: Runix Lab added optional rustls TLS/mTLS termination
+// and pre-RPC connection authentication handshake to RpcServer, 2026-12-23.
+use crate::handler::{HandlerService, MessageHandler, RpcFrame, RpcStream};
+use crate::security::{build_tls_acceptor, server_authenticate_stream};
 use crate::server::{ServerConf, ServerMonitor, ServerStateListener};
 use curvine_core_error::CommonResult;
 use curvine_net::net::{InetAddr, NetUtils};
@@ -21,13 +24,16 @@ use curvine_runtime::sync::StateCtl;
 use log::*;
 use socket2::SockRef;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::{env, thread};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+const RPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct RpcServer<S> {
     rt: Arc<Runtime>,
-    service: S,
+    service: Arc<S>,
     conf: ServerConf,
     addr: InetAddr,
     monitor: ServerMonitor,
@@ -48,7 +54,7 @@ where
 
         RpcServer {
             rt,
-            service,
+            service: Arc::new(service),
             conf,
             addr,
             monitor: ServerMonitor::new(),
@@ -62,7 +68,7 @@ where
 
         RpcServer {
             rt,
-            service,
+            service: Arc::new(service),
             conf,
             addr,
             monitor: ServerMonitor::new(),
@@ -161,14 +167,21 @@ where
             }
             None => TcpListener::bind(&bind_addr).await?,
         };
+        let tls_acceptor = match &self.conf.tls {
+            Some(tls_conf) => Some(build_tls_acceptor(tls_conf)?),
+            None => None,
+        };
+        let auth_enabled = self.conf.auth.is_enabled();
         info!(
-            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}",
+            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}, tls: {}, auth: {}",
             self.conf.name,
             bind_addr,
             self.addr.hostname,
             self.rt.thread_name(),
             self.rt.io_threads(),
-            self.rt.worker_threads()
+            self.rt.worker_threads(),
+            tls_acceptor.is_some(),
+            auth_enabled,
         );
         self.monitor.advance_running();
 
@@ -192,24 +205,88 @@ where
             sock_ref.set_keepalive(true)?;
             sock_ref.set_tcp_nodelay(true)?;
 
-            let frame = RpcFrame::with_server(stream, &self.conf);
             let bind_addr = self.bind_addr().clone();
-            if self.service.is_stream() {
-                let mut handler =
-                    self.service
-                        .get_stream_handler(self.rt.clone(), frame, &self.conf);
-                self.rt.spawn(async move {
-                    if let Err(e) = handler.run().await {
-                        error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
-                    }
-                });
+            if tls_acceptor.is_none() && !auth_enabled {
+                let frame = RpcFrame::with_server(stream, &self.conf);
+                if self.service.is_stream() {
+                    let mut handler =
+                        self.service
+                            .get_stream_handler(self.rt.clone(), frame, &self.conf);
+                    self.rt.spawn(async move {
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    });
+                } else {
+                    let handler =
+                        self.service
+                            .get_buffer_handler(self.rt.clone(), frame, &self.conf);
+                    self.rt.spawn(async move {
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    });
+                }
             } else {
-                let handler = self
-                    .service
-                    .get_buffer_handler(self.rt.clone(), frame, &self.conf);
+                let service = self.service.clone();
+                let rt = self.rt.clone();
+                let conf = self.conf.clone();
+                let tls_acceptor = tls_acceptor.clone();
                 self.rt.spawn(async move {
-                    if let Err(e) = handler.run().await {
-                        error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                    let mut rpc_stream = match tls_acceptor {
+                        Some(acceptor) => {
+                            match tokio::time::timeout(
+                                RPC_TLS_HANDSHAKE_TIMEOUT,
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => RpcStream::TlsServer(Box::new(tls_stream)),
+                                Ok(Err(e)) => {
+                                    warn!(
+                                        "TLS handshake failed on Connection[{} -> {}]: {}",
+                                        bind_addr, client_addr, e
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "TLS handshake timed out on Connection[{} -> {}]",
+                                        bind_addr, client_addr
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        None => RpcStream::Tcp(stream),
+                    };
+
+                    let identity = if conf.auth.is_enabled() {
+                        match server_authenticate_stream(&mut rpc_stream, &conf.auth).await {
+                            Ok(identity) => Some(identity),
+                            Err(e) => {
+                                warn!(
+                                    "RPC auth failed on Connection[{} -> {}]: {}",
+                                    bind_addr, client_addr, e
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let frame = RpcFrame::with_server_stream(rpc_stream, &conf, identity);
+                    if service.is_stream() {
+                        let mut handler = service.get_stream_handler(rt, frame, &conf);
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    } else {
+                        let handler = service.get_buffer_handler(rt, frame, &conf);
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
                     }
                 });
             }
@@ -225,11 +302,12 @@ where
     }
 
     pub fn service(&self) -> &S {
-        &self.service
+        self.service.as_ref()
     }
 
     pub fn service_mut(&mut self) -> &mut S {
-        &mut self.service
+        Arc::get_mut(&mut self.service)
+            .expect("RpcServer::service_mut cannot be called while connections are active")
     }
 
     pub fn bind_addr(&self) -> &InetAddr {

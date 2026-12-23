@@ -330,7 +330,7 @@ mod tests {
     use super::BufferClient;
     use crate::client::dispatch::{CallMap, Envelope};
     use crate::client::ClientState;
-    use crate::handler::{FrameBuf, ReadFrame, WriteFrame};
+    use crate::handler::{FrameBuf, ReadFrame, RpcStream, WriteFrame};
     use crate::message::{Builder, Message, ResponseStatus};
     use bytes::BytesMut;
     use curvine_io::IOResult;
@@ -352,7 +352,7 @@ mod tests {
         let (server, _) = listener.accept().await.unwrap();
 
         // Keep the write half alive so only the peer's FIN drives EOF.
-        let (read_half, _write_half) = tokio::io::split(client);
+        let (read_half, _write_half) = tokio::io::split(RpcStream::Tcp(client));
         let read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let state = Arc::new(ClientState::new(addr.into(), addr.into()));
@@ -392,7 +392,7 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
 
-        let (read_half, _write_half) = tokio::io::split(client);
+        let (read_half, _write_half) = tokio::io::split(RpcStream::Tcp(client));
         let read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let state = Arc::new(ClientState::new(addr.into(), addr.into()));
@@ -432,7 +432,7 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (_server, _peer) = listener.accept().await.unwrap();
 
-        let (_read_half, write_half) = tokio::io::split(client);
+        let (_read_half, write_half) = tokio::io::split(RpcStream::Tcp(client));
         let write_frame = WriteFrame::new(write_half, FrameBuf::new(0));
 
         let state = Arc::new(ClientState::new(addr.into(), addr.into()));
@@ -498,7 +498,7 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (mut server, _peer) = listener.accept().await.unwrap();
 
-        let (read_half, _write_half) = tokio::io::split(client);
+        let (read_half, _write_half) = tokio::io::split(RpcStream::Tcp(client));
         let read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let state = Arc::new(ClientState::new(addr.into(), addr.into()));
@@ -561,7 +561,7 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (mut server, _peer) = listener.accept().await.unwrap();
 
-        let (read_half, _write_half) = tokio::io::split(client);
+        let (read_half, _write_half) = tokio::io::split(RpcStream::Tcp(client));
         let read_frame = ReadFrame::new(read_half, FrameBuf::new(0));
 
         let state = Arc::new(ClientState::new(addr.into(), addr.into()));
@@ -628,8 +628,8 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, _peer) = listener.accept().await.unwrap();
 
-        let (_read_half, write_half) = tokio::io::split(client);
-        let (server_read, _server_write) = tokio::io::split(server);
+        let (_read_half, write_half) = tokio::io::split(RpcStream::Tcp(client));
+        let (server_read, _server_write) = tokio::io::split(RpcStream::Tcp(server));
         let write_frame = WriteFrame::new(write_half, FrameBuf::new(0));
         let mut read_frame = ReadFrame::new(server_read, FrameBuf::new(0));
 
@@ -684,8 +684,8 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, _peer) = listener.accept().await.unwrap();
 
-        let (_read_half, write_half) = tokio::io::split(client);
-        let (server_read, _server_write) = tokio::io::split(server);
+        let (_read_half, write_half) = tokio::io::split(RpcStream::Tcp(client));
+        let (server_read, _server_write) = tokio::io::split(RpcStream::Tcp(server));
         let write_frame = WriteFrame::new(write_half, FrameBuf::new(0));
         let mut read_frame = ReadFrame::new(server_read, FrameBuf::new(0));
 
@@ -907,7 +907,7 @@ mod drop_tests {
             let addr = listener.local_addr().unwrap();
             let socket = TcpStream::connect(addr).await.unwrap();
             let (_peer, _) = listener.accept().await.unwrap();
-            let (read, write) = tokio::io::split(socket);
+            let (read, write) = tokio::io::split(crate::handler::RpcStream::Tcp(socket));
             let state = Arc::new(ClientState::default());
             let calls = Arc::new(CallMap::new());
             let (sender, receiver) = mpsc::channel(1);

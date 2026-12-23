@@ -289,7 +289,7 @@ impl RpcClient {
         // retry an RPC or eliminate a disconnect racing with the next request.
         if let BoxSender::Frame(frame) = &self.sender {
             let mut byte = [MaybeUninit::uninit(); 1];
-            match SockRef::from(frame.as_ref().io()).peek(&mut byte) {
+            match SockRef::from(frame.as_ref().tcp_ref()).peek(&mut byte) {
                 Ok(0) => {}
                 Ok(_) => return true,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
@@ -315,7 +315,7 @@ impl RpcClient {
             // Marking state alone leaves the peer waiting for the rest of a
             // frame until this client is dropped. Shut down both directions
             // now, including when a cancelled client has not reached the pool.
-            let _ = SockRef::from(frame.as_ref().io()).shutdown(Shutdown::Both);
+            let _ = SockRef::from(frame.as_ref().tcp_ref()).shutdown(Shutdown::Both);
         }
     }
 

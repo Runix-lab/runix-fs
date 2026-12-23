@@ -83,6 +83,7 @@ impl ConfValidate for ClusterConf {
         self.fuse.validate()?;
         self.job.validate()?;
         self.transfer.validate()?;
+        self.security.validate()?;
         Ok(())
     }
 }

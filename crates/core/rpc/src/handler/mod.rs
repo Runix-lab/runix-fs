@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported `RpcStream` for plain TCP and TLS
+// RPC framing, 2026-12-23.
+mod rpc_stream;
+pub use self::rpc_stream::RpcStream;
+
 mod rpc_frame;
 pub use self::rpc_frame::*;
 

@@ -290,9 +290,14 @@ impl MasterHandler {
         if !self.redact_mount_secrets_in_rpc {
             return info;
         }
-        // Privileged bypass is wired once connection AuthIdentity lands in Gap 1;
-        // fail closed whenever no verified privileged identity is present.
-        let _ = self.allow_privileged_mount_secrets_in_rpc;
+        if self.allow_privileged_mount_secrets_in_rpc
+            && self
+                .conn_state
+                .as_ref()
+                .is_some_and(ConnState::is_privileged)
+        {
+            return info;
+        }
         info.strip_sensitive_properties()
     }
 
@@ -4205,5 +4210,91 @@ pub(crate) mod read_cache_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mount_secret_privileged_bypass_allows_worker_and_admin_but_blocks_tenant_and_anonymous() {
+        use curvine_model::MountOptions;
+        use curvine_net::net::{AuthIdentity, AuthRole, InetAddr};
+        use curvine_rpc::message::Builder;
+
+        let mut conf = ClusterConf::default();
+        conf.change_test_meta_dir(format!(
+            "mount-rpc-priv-{}",
+            curvine_runtime::common::Utils::rand_str(8)
+        ));
+        conf.master.redact_mount_secrets_in_rpc = true;
+        conf.master.allow_privileged_mount_secrets_in_rpc = true;
+        let fs = crate::master::journal::JournalSystem::fs_only_for_test(&conf).unwrap();
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let metrics = Master::get_metrics().unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let opts = MountOptions::builder()
+            .add_property("s3.endpoint_url", "https://s3.amazonaws.com")
+            .add_property("s3.region_name", "us-east-1")
+            .add_property("s3.credentials.access", "AKIA_PRIV_KEY")
+            .add_property("s3.credentials.secret", "SECRET_PRIV_VAL")
+            .build();
+        mount_manager
+            .mount(None, "/priv-mnt", "s3://bucket/prefix", &opts)
+            .unwrap();
+        let executor = Arc::new(GroupExecutor::new("test-priv-ctrl", 1, 16));
+
+        let check_has_secret = |identity: Option<AuthIdentity>| -> bool {
+            let conn = identity.map(|id| {
+                ConnState::new(
+                    InetAddr::new("127.0.0.1", 12345),
+                    InetAddr::new("127.0.0.1", 8995),
+                )
+                .with_auth_identity(Some(id))
+            });
+            let handler = MasterHandler::new(
+                &conf,
+                fs.clone(),
+                None,
+                conn,
+                mount_manager.clone(),
+                executor.clone(),
+                manager.clone(),
+                rt.clone(),
+                metrics,
+            );
+            let msg = Builder::new_rpc(RpcCode::GetMountTable)
+                .proto_header(GetMountTableRequest::default())
+                .build();
+            let mut ctx = RpcContext::new(&msg);
+            let rep = handler.get_mount_table(&mut ctx).unwrap();
+            let pb: GetMountTableResponse = rep.parse_header().unwrap();
+            pb.mount_table[0]
+                .properties
+                .contains_key("s3.credentials.secret")
+        };
+
+        assert!(!check_has_secret(None), "anonymous must not see secrets");
+        assert!(
+            !check_has_secret(Some(AuthIdentity {
+                principal: "tenant-a".to_string(),
+                role: AuthRole::Tenant,
+                tenant_id: Some("a".to_string()),
+            })),
+            "tenant must not see secrets"
+        );
+        assert!(
+            check_has_secret(Some(AuthIdentity {
+                principal: "worker-1".to_string(),
+                role: AuthRole::Worker,
+                tenant_id: None,
+            })),
+            "worker may receive secrets when allow_privileged_mount_secrets_in_rpc=true"
+        );
+        assert!(
+            check_has_secret(Some(AuthIdentity {
+                principal: "admin".to_string(),
+                role: AuthRole::Admin,
+                tenant_id: None,
+            })),
+            "admin may receive secrets when allow_privileged_mount_secrets_in_rpc=true"
+        );
     }
 }

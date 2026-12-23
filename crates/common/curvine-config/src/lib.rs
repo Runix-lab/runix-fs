@@ -43,6 +43,11 @@ pub use self::discovery_conf::DiscoveryConf;
 mod worker_conf;
 pub use self::worker_conf::{WorkerConf, WorkerDataDir};
 
+// Modification notice: Runix Lab exported `SecurityConf` for cluster-wide
+// authentication and TLS/mTLS configuration, 2026-12-23.
+mod security_conf;
+pub use self::security_conf::SecurityConf;
+
 mod cluster_conf;
 pub use self::cluster_conf::{ClusterConf, S3GatewayConf};
 

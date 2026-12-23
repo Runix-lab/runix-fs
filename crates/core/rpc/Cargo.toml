@@ -23,6 +23,11 @@ prost = { workspace = true }
 num_enum = { workspace = true }
 log = { workspace = true }
 socket2 = { workspace = true }
+serde = { workspace = true }
+subtle = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

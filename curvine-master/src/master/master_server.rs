@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab shared a live AuthRegistry between Master
+// RPC and Web servers for runtime token authentication and revocation,
+// 2026-12-23.
 use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
@@ -23,6 +26,7 @@ use curvine_fault::FaultHttpControl;
 use curvine_net::net::ConnState;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_rpc::handler::{HandlerService, LimitConf};
+use curvine_rpc::security::AuthRegistry;
 use curvine_rpc::server::{RpcServer, ServerStateListener};
 use curvine_runtime::common::{LocalTime, Logger};
 use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime, Runtime};
@@ -53,6 +57,7 @@ pub struct MasterService {
     fault_http: FaultHttpControl,
     journal_store: RocksLogStorage,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+    auth_registry: AuthRegistry,
 }
 
 impl MasterService {
@@ -68,6 +73,7 @@ impl MasterService {
         fault_http: FaultHttpControl,
         journal_store: RocksLogStorage,
         embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+        auth_registry: AuthRegistry,
     ) -> Self {
         let actor_rt = Arc::new(AsyncRuntime::new(
             "master-actor",
@@ -90,7 +96,12 @@ impl MasterService {
             fault_http,
             journal_store,
             embedded_transfer,
+            auth_registry,
         }
+    }
+
+    pub fn auth_registry(&self) -> &AuthRegistry {
+        &self.auth_registry
     }
 
     pub fn clone_worker_manager(&self) -> SyncWorkerManager {
@@ -216,7 +227,10 @@ impl Master {
             quota_manager,
         );
 
-        // step3: Create rpc server.
+        // step3: Create rpc server with a shared live AuthRegistry so runtime
+        // credential updates (tenant provisioning/revocation) take effect on
+        // both RPC and Web endpoints immediately without restart.
+        let auth_registry = conf.security.build_auth_registry();
         let retry_cache = FsRetryCache::with_conf(&conf.master)?;
         let service = MasterService::new(
             conf.clone(),
@@ -229,13 +243,20 @@ impl Master {
             fault_http,
             journal_system.log_store(),
             embedded_transfer.clone(),
+            auth_registry.clone(),
         );
 
-        let rpc_conf = conf.master_server_conf();
+        let mut rpc_conf = conf.master_server_conf();
+        if conf.security.rpc_auth_enabled() {
+            rpc_conf.auth = auth_registry.clone();
+        }
         let rpc_server = RpcServer::with_rt(rt.clone(), rpc_conf, service.clone());
 
         // step4: Create a web server
-        let web_conf = conf.master_web_conf();
+        let mut web_conf = conf.master_web_conf();
+        if conf.security.effective_web_auth_enabled() {
+            web_conf.auth = auth_registry;
+        }
         let web_server = WebServer::new(web_conf, service);
 
         Ok(Self {
