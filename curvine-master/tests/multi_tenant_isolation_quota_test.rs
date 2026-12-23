@@ -1521,3 +1521,222 @@ fn round2_adversarial_uncommitted_grants_deadlock_reload_tombstone_and_retry_cle
         "Link retry with same req_id must not be stuck in Init",
     );
 }
+
+#[test]
+fn rename_exchange_and_hardlink_renames_preserve_quota_and_uncommitted_grants() {
+    use curvine_model::{ClientAddress, RenameFlags, StorageInfo, WorkerInfo};
+
+    let env = TestEnv::new("rename-quota-hardening");
+    let mut worker = WorkerInfo::default();
+    worker.address.worker_id = 202;
+    worker.storage_map.insert(
+        "d1".to_string(),
+        StorageInfo {
+            capacity: 1024 * 1024 * 1024,
+            available: 1024 * 1024 * 1024,
+            ..Default::default()
+        },
+    );
+    env.fs.add_test_worker(worker);
+
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "ren".to_string(),
+            root_prefix: Some("/tenants/ren".to_string()),
+            max_bytes: 4096,
+            max_inodes: 30,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some("rnx_ren_tok".to_string()),
+        })
+        .unwrap();
+    let h = env.tenant_handler("ren");
+
+    // Create `empty` (0B) and `big` (1000B committed + 500B uncommitted block grant).
+    let r_empty = dispatch(&h, &req_create("/tenants/ren/empty.bin", false));
+    assert_rpc_ok(&r_empty, "create empty");
+    let r_big = dispatch(&h, &req_create("/tenants/ren/big.bin", false));
+    assert_rpc_ok(&r_big, "create big");
+    let big_id = r_big
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+    assert_rpc_ok(
+        &dispatch(
+            &h,
+            &req_complete("/tenants/ren/big.bin", Some(big_id), 1000),
+        ),
+        "complete big 1000B",
+    );
+    let big_blk = env
+        .fs
+        .add_block(
+            "/tenants/ren/big.bin",
+            Some(big_id),
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            1000,
+            None,
+        )
+        .unwrap();
+    {
+        let lock = env.tm.tenant_lock("ren");
+        let _g = lock.lock();
+        assert_eq!(
+            env.tm
+                .reserve_block_locked("ren", big_blk.block.id, 500)
+                .unwrap(),
+            500
+        );
+    }
+
+    // Create two directories (`dir_empty` and `dir_full` with a 600B file inside).
+    assert_rpc_ok(
+        &dispatch(&h, &req_mkdir("/tenants/ren/dir_empty", false)),
+        "mkdir dir_empty",
+    );
+    assert_rpc_ok(
+        &dispatch(&h, &req_mkdir("/tenants/ren/dir_full", false)),
+        "mkdir dir_full",
+    );
+    let r_df = dispatch(&h, &req_create("/tenants/ren/dir_full/nested.bin", false));
+    assert_rpc_ok(&r_df, "create nested");
+    let nested_id = r_df
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+    assert_rpc_ok(
+        &dispatch(
+            &h,
+            &req_complete("/tenants/ren/dir_full/nested.bin", Some(nested_id), 600),
+        ),
+        "complete nested 600B",
+    );
+
+    let baseline_usage = env.tm.cached_usage("ren").unwrap();
+    assert_eq!(baseline_usage.used_bytes, 1600);
+    assert_eq!(baseline_usage.used_inodes, 5);
+    assert_eq!(env.tm.cached_reserved_bytes("ren"), Some(500));
+
+    // 1. Attack: RENAME_EXCHANGE on files (`empty.bin` <-> `big.bin`) MUST keep
+    //    used_bytes, used_inodes, and reserved_bytes 100% intact!
+    let exch_files = Builder::new_rpc(RpcCode::Rename)
+        .req_id(9001)
+        .proto_header(RenameRequest {
+            src: "/tenants/ren/empty.bin".to_string(),
+            dst: "/tenants/ren/big.bin".to_string(),
+            flags: RenameFlags::EXCHANGE.value(),
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h, &exch_files), "RENAME_EXCHANGE files");
+    let u1 = env.tm.cached_usage("ren").unwrap();
+    assert_eq!(
+        u1.used_bytes, 1600,
+        "RENAME_EXCHANGE must not subtract bytes"
+    );
+    assert_eq!(
+        u1.used_inodes, 5,
+        "RENAME_EXCHANGE must not subtract inodes"
+    );
+    assert_eq!(
+        env.tm.cached_reserved_bytes("ren"),
+        Some(500),
+        "RENAME_EXCHANGE must not wipe uncommitted block grants"
+    );
+
+    // 2. Attack: RENAME_EXCHANGE on directories (`dir_empty` <-> `dir_full`) MUST keep
+    //    used_bytes, used_inodes, and reserved_bytes 100% intact!
+    let exch_dirs = Builder::new_rpc(RpcCode::Rename)
+        .req_id(9002)
+        .proto_header(RenameRequest {
+            src: "/tenants/ren/dir_empty".to_string(),
+            dst: "/tenants/ren/dir_full".to_string(),
+            flags: RenameFlags::EXCHANGE.value(),
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h, &exch_dirs), "RENAME_EXCHANGE dirs");
+    let u2 = env.tm.cached_usage("ren").unwrap();
+    assert_eq!(u2.used_bytes, 1600);
+    assert_eq!(u2.used_inodes, 5);
+    assert_eq!(env.tm.cached_reserved_bytes("ren"), Some(500));
+
+    // 3. Attack: Hard-link `empty.bin` (which now holds `big`'s inode!) -> `hl.bin`,
+    //    then Rename(`empty.bin`, `hl.bin`) (same-inode POSIX no-op) MUST NOT wipe
+    //    committed bytes, inodes, or the 500B uncommitted block grant!
+    let mk_hl = Builder::new_rpc(RpcCode::Link)
+        .req_id(9003)
+        .proto_header(LinkRequest {
+            src_path: "/tenants/ren/empty.bin".to_string(),
+            dst_path: "/tenants/ren/hl.bin".to_string(),
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h, &mk_hl), "link empty.bin -> hl.bin");
+    assert_eq!(env.tm.cached_usage("ren").unwrap().used_inodes, 6);
+
+    let same_inode_ren = Builder::new_rpc(RpcCode::Rename)
+        .req_id(9004)
+        .proto_header(RenameRequest {
+            src: "/tenants/ren/empty.bin".to_string(),
+            dst: "/tenants/ren/hl.bin".to_string(),
+            flags: 0,
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h, &same_inode_ren),
+        "same-inode hard-link rename",
+    );
+    let u3 = env.tm.cached_usage("ren").unwrap();
+    assert_eq!(u3.used_bytes, 1600);
+    assert_eq!(u3.used_inodes, 6);
+    assert_eq!(
+        env.tm.cached_reserved_bytes("ren"),
+        Some(500),
+        "same-inode hard-link rename must not wipe uncommitted block grant"
+    );
+
+    // 4. Attack: Overwrite `hl.bin` (nlink == 2, still linked via `empty.bin`) with
+    //    a distinct file `big.bin` (which now holds the 0B file). `empty.bin` is still
+    //    alive, so its 1000B committed bytes AND 500B uncommitted grant MUST remain intact,
+    //    while `used_inodes` drops from 6 -> 5!
+    let overwrite_hl = Builder::new_rpc(RpcCode::Rename)
+        .req_id(9005)
+        .proto_header(RenameRequest {
+            src: "/tenants/ren/big.bin".to_string(),
+            dst: "/tenants/ren/hl.bin".to_string(),
+            flags: 0,
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h, &overwrite_hl), "overwrite hard-linked dst");
+    let u4 = env.tm.cached_usage("ren").unwrap();
+    assert_eq!(u4.used_bytes, 1600);
+    assert_eq!(u4.used_inodes, 5);
+    assert_eq!(
+        env.tm.cached_reserved_bytes("ren"),
+        Some(500),
+        "overwriting one hard link must preserve uncommitted grant while sibling link lives"
+    );
+
+    // 5. Normal overwrite of the LAST remaining link (`empty.bin`, nlink == 1) by `hl.bin` (0B):
+    //    now `big_id` is truly unlinked (nlink == 0), so its 1000B bytes, 1 inode, AND 500B
+    //    uncommitted block grant MUST be cleanly reclaimed!
+    let overwrite_last = Builder::new_rpc(RpcCode::Rename)
+        .req_id(9006)
+        .proto_header(RenameRequest {
+            src: "/tenants/ren/hl.bin".to_string(),
+            dst: "/tenants/ren/empty.bin".to_string(),
+            flags: 0,
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h, &overwrite_last), "overwrite last link");
+    let u5 = env.tm.cached_usage("ren").unwrap();
+    assert_eq!(u5.used_bytes, 600);
+    assert_eq!(u5.used_inodes, 4);
+    assert_eq!(env.tm.cached_reserved_bytes("ren"), Some(0));
+    let reconciled = env.tm.get_tenant_reconciled("ren").unwrap().unwrap();
+    assert_eq!(reconciled.usage.used_bytes, 600);
+    assert_eq!(reconciled.usage.used_inodes, 4);
+}

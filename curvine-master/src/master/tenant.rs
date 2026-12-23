@@ -783,32 +783,6 @@ impl TenantManager {
         }
     }
 
-    /// Release all uncommitted block reservations belonging to a single inode
-    /// unconditionally (use only when the inode is known to be deleted or
-    /// truncated).
-    ///
-    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
-    pub fn release_inode_blocks_locked(&self, tenant_id: &str, inode_id: i64) {
-        if inode_id <= 0 {
-            return;
-        }
-        let mut state = self.state.write();
-        let mut released: u64 = 0;
-        state.block_grants.retain(|&bid, grant| {
-            if grant.tenant_id == tenant_id && InodeId::get_id(bid) == inode_id {
-                released = released.saturating_add(grant.max_bytes);
-                false
-            } else {
-                true
-            }
-        });
-        if released > 0 {
-            if let Some(entry) = state.tenants.get_mut(tenant_id) {
-                entry.reserved_bytes = entry.reserved_bytes.saturating_sub(released);
-            }
-        }
-    }
-
     /// Authorize a Worker data-plane `ReadBlock` / `WriteBlock` /
     /// `WriteBlocksBatch` request for `tenant_id` on `block_id`.
     ///

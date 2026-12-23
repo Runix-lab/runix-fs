@@ -1078,16 +1078,18 @@ impl MasterHandler {
         if self.check_is_retry_scoped(RpcCode::Rename, req_id, 0)? {
             return Ok((true, true));
         }
-        let flags = RenameFlags::new(header.flags);
-        // Trash/restore moves carry master-internal semantics (they rewrite
-        // the internal xattrs). Reject forged client requests instead of
-        // silently masking the bits.
-        if flags.intersects(RenameFlags::internal_mask()) {
-            return err_ext!(FsError::invalid_argument(
-                "rename flags contain a master-internal bit"
-            ));
-        }
-        let res = self.fs.rename(&header.src, &header.dst, flags);
+        let res = (|| {
+            let flags = RenameFlags::new(header.flags);
+            // Trash/restore moves carry master-internal semantics (they rewrite
+            // the internal xattrs). Reject forged client requests instead of
+            // silently masking the bits.
+            if flags.intersects(RenameFlags::internal_mask()) {
+                return err_ext!(FsError::invalid_argument(
+                    "rename flags contain a master-internal bit"
+                ));
+            }
+            self.fs.rename(&header.src, &header.dst, flags)
+        })();
         let ok = self.set_req_cache_scoped(RpcCode::Rename, req_id, 0, res)?;
         Ok((ok, false))
     }
@@ -1105,18 +1107,31 @@ impl MasterHandler {
             }
             header.src = tm.check_resolved_within_root(&policy.root_prefix, &header.src, false)?;
             header.dst = tm.check_resolved_within_root(&policy.root_prefix, &header.dst, false)?;
+            let flags = RenameFlags::new(header.flags);
+            let is_exchange = flags.exchange_mode();
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
+            let src_before = self.file_status_optional(&header.src)?;
             let dst_before = self.file_status_optional(&header.dst)?;
-            let dst_delta = if dst_before.is_some() {
+            let is_same_inode = match (&src_before, &dst_before) {
+                (Some(src), Some(dst)) => src.id == dst.id,
+                _ => false,
+            };
+            // `RENAME_EXCHANGE` swaps two existing entries without deleting either,
+            // and renaming two hard links of the same inode is a POSIX no-op; neither
+            // changes quota usage or releases uncommitted block grants.
+            let dst_delta = if !is_exchange && !is_same_inode && dst_before.is_some() {
                 TenantManager::compute_deleted_subtree_delta(&self.fs, &header.dst)?
             } else {
                 Some((0, 0))
             };
             let (result, replayed) = self.rename0(ctx.msg.req_id(), header)?;
-            if result && !replayed {
+            if result && !replayed && !is_exchange && !is_same_inode {
                 if let Some(old_dst) = dst_before {
-                    tm.release_inode_blocks_locked(&policy.tenant_id, old_dst.id);
+                    // Reconcile against authoritative FsDir: releases grants only
+                    // if `old_dst` was actually removed (never when another hard
+                    // link keeps the inode alive).
+                    tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old_dst.id);
                     match dst_delta {
                         Some((bytes, inodes)) => {
                             tm.apply_usage_delta_locked(
@@ -1408,7 +1423,7 @@ impl MasterHandler {
                     self.create_file0(ctx.msg.req_id(), index, norm, opts, flags)?;
                 if !replayed {
                     if let Some(old) = &existing {
-                        tm.release_inode_blocks_locked(&policy.tenant_id, old.id);
+                        tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old.id);
                     }
                     let bytes_delta = match existing {
                         Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
