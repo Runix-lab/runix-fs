@@ -205,6 +205,15 @@ impl BackendHandle {
         }
     }
 
+    /// Finish this handle's reader on final RELEASE, independently of writer references.
+    pub(super) async fn complete_reader(&self) -> FuseResult<()> {
+        if let Some(state) = &self.reader {
+            let reader = state.lock().await.reader.clone();
+            reader.complete(None).await?;
+        }
+        Ok(())
+    }
+
     pub async fn flush(&self, reply: Option<FuseResponse>) -> FuseResult<()> {
         if let Some(writer) = &self.writer {
             writer.flush(reply).await?;
@@ -225,6 +234,31 @@ impl BackendHandle {
     /// A clone of the current lock-guarded file status.
     pub fn status(&self) -> FileStatus {
         self.status.read().unwrap().clone()
+    }
+
+    /// The backend writer's status, carrying the true master file id; the
+    /// handle's own snapshot is re-stamped with the FUSE ino by `new_handle`.
+    pub fn writer_status(&self) -> Option<FileStatus> {
+        self.writer.as_ref().map(|w| w.status().clone())
+    }
+
+    /// Best-effort backend path for logging only.
+    ///
+    /// Returns the status snapshot's path when non-empty and parseable;
+    /// otherwise falls back to the backend writer's path. This is NEVER a
+    /// deletion target: renames do not update the snapshot and on cache-mode
+    /// UFS mounts the writer path can be a UFS URI (`file:///backing/f`) that
+    /// the Curvine master would reject. Close-time deferred deletes use the
+    /// unlink-time recorded Curvine path instead (#1395).
+    pub fn open_path(&self) -> String {
+        let status_path = self.status.read().unwrap().path.clone();
+        if !status_path.is_empty() && Path::from_str(&status_path).is_ok() {
+            return status_path;
+        }
+        if let Some(writer) = &self.writer {
+            return writer.path().full_path().to_owned();
+        }
+        status_path
     }
 
     /// Replace the open-time status snapshot after a dirty-read reopen.
@@ -319,7 +353,9 @@ impl BackendHandle {
         let mut locks: HandleLock = reader.read_struct()?;
         locks.migrate_legacy_plock_owner();
 
-        let path = Path::from_str(&status.path)?;
+        // The open-time snapshot path is stale after a rename; the restored
+        // dcache is authoritative (#2692).
+        let path = state.restored_file_handle_path(ino, &status)?;
         let writer = if has_writer {
             let opts = CreateFileOptsBuilder::with_conf(state.client_conf()).build();
             let writer = state
@@ -337,12 +373,34 @@ impl BackendHandle {
             None
         };
 
+        // The reopen must land on the file this handle was opened on, not on
+        // whatever file now owns the resolved name (#2692). A used name binds
+        // to a different master file id and must fail the restore.
+        if let Some(writer) = &writer {
+            state.verify_restore_file_identity(ino, &path, &status, writer.status())?;
+        }
+        if let Some(reader) = &reader {
+            state.verify_restore_file_identity(ino, &path, &status, reader.status())?;
+        }
+
+        // Refresh the snapshot from the reopened backend so the restored handle
+        // reports the file it is actually bound to (plock unlock and logging
+        // read `status().path`). Mirrors `new_handle`: writer status first,
+        // then re-stamp the id with the FUSE ino.
+        let mut restored_status = match (&writer, &reader) {
+            (Some(writer), _) => writer.status().clone(),
+            (None, Some(reader)) => reader.status().clone(),
+            // Unreachable: guarded above by the `!has_writer && !has_reader` check.
+            (None, None) => status.clone(),
+        };
+        restored_status.id = ino as i64;
+
         let handle = Self {
             ino,
             fh,
             reader: reader.map(|reader| AsyncMutex::new(ReaderState::new(reader))),
             writer,
-            status: std::sync::RwLock::new(status),
+            status: std::sync::RwLock::new(restored_status),
 
             fh_locks: std::sync::Mutex::new(locks),
         };
@@ -379,7 +437,11 @@ mod tests {
         let runtime = Arc::new(AsyncRuntime::single());
         let make_reader = || {
             Arc::new(FuseReader::new(
-                &FuseConf::default(),
+                &FuseConf {
+                    // This fixture tests reader ownership, not IO or metrics.
+                    metrics_enabled: false,
+                    ..Default::default()
+                },
                 runtime.clone(),
                 UnifiedReader::Local(LocalReader::new(&path, 4096).unwrap()),
             ))

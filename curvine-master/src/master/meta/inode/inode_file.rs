@@ -16,11 +16,12 @@ use crate::master::meta::feature::{AclFeature, FileFeature, WriteFeature};
 use crate::master::meta::inode::{Inode, EMPTY_PARENT_ID};
 use crate::master::meta::store::InodeStore;
 use crate::master::meta::{BlockMeta, InodeId};
-use curvine_core_error::{err_box, CommonResult};
-use curvine_error::FsResult;
+use curvine_codec::{CodecResult, Decode, Encode, Reader, Writer};
+use curvine_core_error::{err_box, err_ext, CommonResult};
+use curvine_error::{FsError, FsResult};
 use curvine_model::{
     is_special_file_type, BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts,
-    FileType, StoragePolicy, INTERNAL_CTIME_XATTR,
+    FileType, StoragePolicy, INTERNAL_CTIME_XATTR, MAX_FILE_BLOCKS, MAX_FILE_SIZE,
 };
 use curvine_runtime::common::LocalTime;
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,41 @@ pub struct InodeFile {
 }
 
 impl InodeFile {
+    /// Largest block size an inode can store: `block_size` is a `u32`.
+    ///
+    /// Create options are `i64` and are narrowed with `as`, which wraps, so the
+    /// master rejects anything above this before the inode is built.
+    pub(crate) const MAX_BLOCK_SIZE: i64 = u32::MAX as i64;
+
+    /// Largest replica count an inode can store: `replicas` is a `u8`.
+    pub(crate) const MAX_REPLICAS: u16 = u8::MAX as u16;
+
+    /// Reject create or overwrite options this inode cannot store, instead of
+    /// letting the `as` casts in `with_opts` and `overwrite` wrap them.
+    ///
+    /// Callers run it before they change anything, on every path that ends in
+    /// one of those two: `create_with_opts` and the O_TRUNC branch of
+    /// `open_file`.
+    pub(crate) fn check_storable(opts: &CreateFileOpts) -> FsResult<()> {
+        if opts.replicas > Self::MAX_REPLICAS {
+            return err_box!(
+                "The replica number {} exceeds the {} an inode can store",
+                opts.replicas,
+                Self::MAX_REPLICAS
+            );
+        }
+
+        if opts.block_size > Self::MAX_BLOCK_SIZE {
+            return err_box!(
+                "Block size {} exceeds the {} an inode can store",
+                opts.block_size,
+                Self::MAX_BLOCK_SIZE
+            );
+        }
+
+        Ok(())
+    }
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,
@@ -174,6 +210,20 @@ impl InodeFile {
         self.features.file_write.as_ref()
     }
 
+    /// Client ids currently marked as writing this file.
+    pub fn writer_clients(&self) -> Vec<String> {
+        self.features
+            .file_write
+            .as_ref()
+            .map(|w| w.clients.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop one client's writer marker (#1880). Returns whether it existed.
+    pub fn remove_writer(&mut self, client_name: impl AsRef<str>) -> bool {
+        self.features.complete_write(client_name)
+    }
+
     pub fn add_block(&mut self, id: BlockMeta) {
         self.blocks.push(id)
     }
@@ -279,7 +329,13 @@ impl InodeFile {
         self.nlink <= 1
     }
 
-    /// Update file metadata for overwrite operation
+    /// Update file metadata for overwrite operation.
+    ///
+    /// A `sync_ufs_meta` overwrite mirrors [`InodeFile::with_opts`]: the entry
+    /// keeps the UFS length and stays attached to UFS, and no writer is
+    /// registered. Treating it as the start of a new write would reset
+    /// `len`/`ufs_mtime` and leave a phantom writer, which makes the local
+    /// cache serve an empty file and prevents later resyncs from repairing it.
     pub fn overwrite(&mut self, opts: CreateFileOpts, mtime: i64) {
         // Clear all blocks and reset file size
         self.blocks.clear();
@@ -288,12 +344,22 @@ impl InodeFile {
         // Update file metadata with new options
         self.replicas = opts.replicas as u8;
         self.block_size = opts.block_size as u32;
-        self.storage_policy.overwrite(opts.storage_policy);
+        let storage_policy = opts.storage_policy;
+        self.storage_policy.overwrite(storage_policy.clone());
         self.mtime = mtime;
         self.update_ctime(mtime);
 
-        // Reset file writing state for new write operation
-        self.features.set_writing(opts.client_name);
+        if opts.sync_ufs_meta {
+            // Mount resync rebuilds the inode from the UFS object: the bytes
+            // live in the UFS and the stale Curvine blocks were just dropped,
+            // so the inode is UFS-only and there is no writer to complete (or
+            // export) it.
+            self.len = opts.ufs_len;
+            self.storage_policy = StoragePolicy::with_ufs(storage_policy);
+        } else {
+            // Reset file writing state for new write operation
+            self.features.set_writing(opts.client_name);
+        }
     }
 
     pub fn search_block_mut(&mut self, block_id: i64) -> Option<&mut BlockMeta> {
@@ -324,6 +390,25 @@ impl InodeFile {
         }
     }
 
+    /// Drops a block that was pre-allocated for a writer but never written.
+    ///
+    /// Only the last block is a candidate, and only while it is still empty
+    /// and uncommitted (it keeps its pre-assigned `locs`), so a block another
+    /// writer has already committed data to is never touched and no file
+    /// offset shifts.
+    pub fn release_unwritten_block(&mut self, block_id: i64) -> Option<BlockMeta> {
+        let block = self.blocks.last()?;
+        if block.id == block_id
+            && block.is_empty()
+            && block.locs.is_some()
+            && block.alloc_opts.is_none()
+        {
+            self.blocks.pop()
+        } else {
+            None
+        }
+    }
+
     pub fn complete(
         &mut self,
         len: i64,
@@ -331,20 +416,54 @@ impl InodeFile {
         client_name: impl AsRef<str>,
         only_flush: bool,
     ) -> FsResult<()> {
+        if len > MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(len));
+        }
+        // Validate every block and length before applying any commit: a
+        // rejected batch must leave all blocks unchanged, not only those
+        // after the offending one.
         for block in commit_blocks {
-            let meta = self.search_block_mut_check(block.block_id)?;
-            meta.commit(block);
+            self.search_block_mut_check(block.block_id)?
+                .checked_len(block)?;
         }
-
-        self.len = self.len.max(len);
-        let complete_len = self.compute_len();
-        if complete_len != self.len {
-            return err_box!(
-                "Complete len is not equal to file len, complete_len = {}, file_len = {}",
-                complete_len,
-                self.len
-            );
+        // Validate the resulting length before applying any commit either:
+        // advance the inode length only after the whole batch is known to be
+        // accepted, so a mismatch leaves len and blocks exactly as they were.
+        // The data-existence branch mirrors compute_len on the post-update
+        // state: with a non-zero len and no blocks there is no Curvine data
+        // (e.g. an fs-mode UFS file) and compute_len defers to self.len.
+        let next_len = self.len.max(len);
+        let data_exists = next_len == 0 || (self.cv_exists() && !self.blocks.is_empty());
+        if data_exists {
+            // Fold the batch by block id keeping the max block_len, the same
+            // fold BlockMeta::commit applies, so duplicate ids in one batch
+            // are validated against the length they actually produce, and the
+            // scan stays O(N + M) while complete_file0 holds the fs_dir
+            // write lock.
+            let mut pending: HashMap<i64, i64> = HashMap::with_capacity(commit_blocks.len());
+            for c in commit_blocks {
+                pending
+                    .entry(c.block_id)
+                    .and_modify(|l| *l = (*l).max(c.block_len))
+                    .or_insert(c.block_len);
+            }
+            let complete_len: i64 = self
+                .blocks
+                .iter()
+                .map(|b| (b.len as i64).max(pending.get(&b.id).copied().unwrap_or(0)))
+                .sum();
+            if complete_len != next_len {
+                return err_box!(
+                    "Complete len is not equal to file len, complete_len = {}, file_len = {}",
+                    complete_len,
+                    next_len
+                );
+            }
         }
+        for block in commit_blocks {
+            self.search_block_mut_check(block.block_id)?.commit(block)?;
+        }
+        self.len = next_len;
 
         let mtime = LocalTime::mills() as i64;
         self.mtime = mtime;
@@ -434,6 +553,29 @@ impl InodeFile {
         }
     }
 
+    /// Number of live `BlockMeta` records the file would hold after extending to
+    /// `expect_len`, without allocating anything.
+    ///
+    /// `ceil(expect_len / block_size)` is not enough: earlier blocks may be
+    /// partially filled, so the logical length is not `blocks.len() * block_size`
+    /// and the appended tail can add more records than that division predicts.
+    fn extended_block_count(&self, expect_len: i64, block_size: i64, start: i64) -> i64 {
+        if block_size <= 0 {
+            return i64::MAX;
+        }
+        let mut count = self.blocks.len() as i64;
+        let mut start = start;
+        if self.blocks.last().is_some() {
+            // The existing tail is resized in place; the cursor then advances a
+            // full block regardless of how short that tail was before.
+            start += block_size;
+        }
+        if start < expect_len {
+            count += (expect_len - start + block_size - 1) / block_size;
+        }
+        count
+    }
+
     /// Extend the file to the specified length by allocating new blocks or extending existing ones.
     ///
     /// This method processes blocks from the last block's start position to the target length.
@@ -446,7 +588,23 @@ impl InodeFile {
     fn extend(&mut self, opts: FileAllocOpts) -> FsResult<()> {
         let expect_len = opts.len;
         let block_size = self.block_size as i64;
-        let mut start = self.last_block_start_off();
+        if block_size <= 0 {
+            return err_ext!(FsError::invalid_argument(
+                "cannot extend a file whose block size is zero"
+            ));
+        }
+        // Every block boundary becomes a `BlockMeta` in this inode, and the whole
+        // inode is one raft entry. Refuse sizes whose live block count would
+        // overflow the replication frame before allocating anything: a
+        // `truncate(1e15)` used to build ~7.4M blocks (a ~536 MiB frame) that no
+        // follower could accept, and the leader wedged retrying it forever.
+        let start = self.last_block_start_off();
+        if expect_len > MAX_FILE_SIZE
+            || self.extended_block_count(expect_len, block_size, start) > MAX_FILE_BLOCKS
+        {
+            return err_ext!(FsError::file_too_large(expect_len));
+        }
+        let mut start = start;
 
         // Only the existing tail block can overlap the extension boundary.
         if let Some(last_block) = self.blocks.last_mut() {
@@ -535,6 +693,7 @@ impl InodeFile {
         del_blocks
     }
 
+    /// Blocks with their locations for reading; a block with no location is omitted.
     pub fn get_locs(&self, store: &InodeStore) -> CommonResult<HashMap<i64, Vec<BlockLocation>>> {
         let mut res = HashMap::new();
         for meta in &self.blocks {
@@ -548,6 +707,20 @@ impl InodeFile {
             }
         }
 
+        Ok(res)
+    }
+
+    /// Like `get_locs`, but a block with no location is listed with an empty
+    /// list so release consumers see every block the file gives up. Uses one
+    /// batched location read instead of one per block.
+    pub fn get_release_locs(
+        &self,
+        store: &InodeStore,
+    ) -> CommonResult<HashMap<i64, Vec<BlockLocation>>> {
+        let mut res = store.get_file_locations_with_inline(self)?;
+        for meta in &self.blocks {
+            res.entry(meta.id).or_default();
+        }
         Ok(res)
     }
 
@@ -639,15 +812,136 @@ impl PartialEq for InodeFile {
     }
 }
 
+impl Encode for InodeFile {
+    #[inline(always)]
+    fn encode(&self, writer: &mut Writer) -> CodecResult<()> {
+        writer.reserve(self.blocks.len().saturating_mul(16).saturating_add(256));
+        writer.put_i64(self.id)?;
+        writer.put_i64(self.parent_id)?;
+        self.file_type.encode(writer)?;
+        writer.put_i64(self.mtime)?;
+        writer.put_i64(self.atime)?;
+        writer.put_i64(self.len)?;
+        writer.put_u32(self.block_size)?;
+        writer.put_u8(self.replicas)?;
+        self.storage_policy.encode(writer)?;
+        self.features.encode(writer)?;
+        self.blocks.encode(writer)?;
+        writer.put_u32(self.nlink)?;
+        writer.put_u32(self.next_seq)?;
+        self.target.encode(writer)
+    }
+}
+
+impl Decode for InodeFile {
+    #[inline(always)]
+    fn decode(reader: &mut Reader<'_>) -> CodecResult<Self> {
+        Ok(Self {
+            id: reader.get_i64()?,
+            parent_id: reader.get_i64()?,
+            file_type: FileType::decode(reader)?,
+            mtime: reader.get_i64()?,
+            atime: reader.get_i64()?,
+            len: reader.get_i64()?,
+            block_size: reader.get_u32()?,
+            replicas: reader.get_u8()?,
+            storage_policy: StoragePolicy::decode(reader)?,
+            features: FileFeature::decode(reader)?,
+            blocks: Vec::<BlockMeta>::decode(reader)?,
+            nlink: reader.get_u32()?,
+            next_seq: reader.get_u32()?,
+            target: Option::<String>::decode(reader)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use curvine_model::FileAllocMode;
+    use curvine_model::{FileAllocMode, StorageState, StorageType, TtlAction, WorkerAddress};
 
     fn test_file(block_size: i64) -> InodeFile {
         let mut opts = CreateFileOpts::with_create(false);
         opts.block_size = block_size;
         InodeFile::with_opts(1, 0, opts)
+    }
+
+    /// A truncate whose live block count would exceed `MAX_FILE_BLOCKS` must
+    /// fail with EFBIG before allocating any block metadata: one `BlockMeta`
+    /// per block is journaled as a single raft entry, and the oversized entry
+    /// used to wedge the leader instead of returning an error.
+    #[test]
+    fn extend_rejects_more_blocks_than_max() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        let too_many = (MAX_FILE_BLOCKS + 1) * block_size;
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(too_many))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.len, 0);
+        assert!(file.blocks.is_empty());
+    }
+
+    #[test]
+    fn extend_rejects_size_above_max_file_size() {
+        let mut file = test_file(128 << 20);
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(MAX_FILE_SIZE + 1))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.len, 0);
+    }
+
+    /// The guard must be off-by-one safe: exactly `MAX_FILE_BLOCKS` blocks pass.
+    #[test]
+    fn extend_accepts_exactly_max_blocks() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        let max_len = MAX_FILE_BLOCKS * block_size;
+
+        file.resize(FileAllocOpts::with_truncate(max_len)).unwrap();
+
+        assert_eq!(file.len, max_len);
+        assert_eq!(file.blocks.len() as i64, MAX_FILE_BLOCKS);
+    }
+
+    /// Partially filled leading blocks consume logical length without consuming
+    /// a full block slot, so the appended tail can exceed the cap even though
+    /// `ceil(len / block_size)` equals it. The guard must count real records.
+    #[test]
+    fn extend_counts_partially_filled_blocks() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        for id in 0..2 {
+            file.add_block(BlockMeta::with_alloc(id, FileAllocOpts::with_truncate(1)));
+        }
+        let target = MAX_FILE_BLOCKS * block_size;
+        assert_eq!(
+            file.extended_block_count(target, block_size, file.last_block_start_off()),
+            MAX_FILE_BLOCKS + 1
+        );
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(target))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.blocks.len(), 2);
+        assert_eq!(file.len, 0);
+    }
+
+    #[test]
+    fn extend_rejects_zero_block_size() {
+        let mut file = test_file(0);
+
+        let err = file.resize(FileAllocOpts::with_truncate(1)).unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err:?}");
     }
 
     #[test]
@@ -742,5 +1036,263 @@ mod tests {
 
         assert!(file.mtime > 2);
         assert_eq!(file.ctime(), file.mtime);
+    }
+
+    /// A rejected commit batch must leave the whole inode untouched: applying
+    /// it one block at a time committed the earlier blocks before the
+    /// out-of-range block failed, so the error left the inode inconsistent.
+    #[test]
+    fn complete_rejects_the_batch_before_touching_any_block() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(8);
+        for id in [10, 11] {
+            file.blocks
+                .push(BlockMeta::with_pre(id, std::slice::from_ref(&worker)));
+        }
+        let before_len = file.len;
+        let before_mtime = file.mtime;
+
+        let first = CommitBlock {
+            block_id: 10,
+            block_len: 4,
+            locations: vec![],
+        };
+        let too_big = CommitBlock {
+            block_id: 11,
+            block_len: u32::MAX as i64 + 1,
+            locations: vec![],
+        };
+
+        file.complete(12, &[first, too_big], "client", false)
+            .expect_err("an out-of-range commit must reject the whole batch");
+
+        assert_eq!(file.len, before_len);
+        assert_eq!(file.mtime, before_mtime);
+        for block in &file.blocks {
+            assert_eq!(block.len, 0);
+            assert!(block.locs.is_some(), "locs must survive a rejected batch");
+            assert!(block.alloc_opts.is_none());
+        }
+    }
+
+    /// A completion whose caller-supplied len does not match the committed
+    /// blocks must be rejected without touching the inode: the mismatch was
+    /// checked after the commit loop and the length advance, so the rejected
+    /// call left an advanced len and committed blocks behind.
+    #[test]
+    fn complete_rejects_a_len_mismatch_before_touching_any_block() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(8);
+        let commit = CommitBlock {
+            block_id: 10,
+            block_len: 4,
+            locations: vec![],
+        };
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+        file.complete(4, &[commit], "client", false).unwrap();
+        assert_eq!(file.len, 4);
+
+        let before_len = file.len;
+
+        // A commit in the rejected batch must not be applied either: a
+        // commit-before-validation regression would leave block.len == 5.
+        let bad = CommitBlock {
+            block_id: 10,
+            block_len: 5,
+            locations: vec![],
+        };
+        file.complete(6, &[bad], "client", false)
+            .expect_err("a mismatched len must reject the completion");
+
+        assert_eq!(file.len, before_len);
+        assert_eq!(file.blocks[0].len, 4);
+    }
+
+    /// Duplicate block ids in one batch are folded to the max block_len, the
+    /// same fold the apply loop performs, so a batch like [(10, 4), (10, 8)]
+    /// is rejected or accepted against the length it will actually produce.
+    #[test]
+    fn complete_folds_duplicate_block_ids_to_the_max_len() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(8);
+        let commits = [
+            CommitBlock {
+                block_id: 10,
+                block_len: 4,
+                locations: vec![],
+            },
+            CommitBlock {
+                block_id: 10,
+                block_len: 8,
+                locations: vec![],
+            },
+        ];
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+
+        // The max fold makes the batch produce len 8, so claiming 4 is a
+        // mismatch and must be rejected without committing either entry.
+        file.complete(4, &commits, "client", false)
+            .expect_err("the folded batch len exceeds the caller len");
+        assert_eq!(file.len, 0);
+        assert_eq!(file.blocks[0].len, 0);
+
+        file.complete(8, &commits, "client", false).unwrap();
+        assert_eq!(file.len, 8);
+        assert_eq!(file.blocks[0].len, 8);
+    }
+
+    #[test]
+    fn release_unwritten_block_only_drops_an_empty_pre_allocated_tail() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+
+        // Empty pre-allocated tail: released.
+        let mut file = test_file(8);
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+        assert_eq!(file.release_unwritten_block(10).map(|b| b.id), Some(10));
+        assert!(file.blocks.is_empty());
+
+        // Unknown id, or a block that is not the tail: kept.
+        let mut file = test_file(8);
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+        file.blocks
+            .push(BlockMeta::with_pre(11, std::slice::from_ref(&worker)));
+        assert!(file.release_unwritten_block(99).is_none());
+        assert!(file.release_unwritten_block(10).is_none());
+        assert_eq!(file.block_ids(), vec![10, 11]);
+
+        // Committed (non-empty, locs cleared by commit): kept.
+        let mut file = test_file(8);
+        let mut block = BlockMeta::with_pre(10, &[worker]);
+        block.len = 4;
+        block.locs = None;
+        file.blocks.push(block);
+        assert!(file.release_unwritten_block(10).is_none());
+
+        // fallocate block: kept.
+        let mut file = test_file(8);
+        file.resize(FileAllocOpts::with_truncate(0)).unwrap();
+        file.blocks
+            .push(BlockMeta::with_alloc(12, FileAllocOpts::with_truncate(0)));
+        assert!(file.release_unwritten_block(12).is_none());
+    }
+
+    #[test]
+    fn inode_file_round_trips_all_fields() {
+        let file = InodeFile {
+            id: 101,
+            parent_id: 7,
+            file_type: FileType::Link,
+            mtime: 1_000,
+            atime: 2_000,
+            len: 3_000_000,
+            block_size: 4096,
+            replicas: 2,
+            storage_policy: StoragePolicy {
+                storage_type: StorageType::SpdkDisk,
+                ttl_ms: 600_000,
+                ttl_action: TtlAction::Free,
+                ufs_mtime: 1_234,
+                state: StorageState::Both,
+            },
+            features: FileFeature {
+                x_attr: HashMap::from([("user.k".to_string(), vec![9, 8, 7])]),
+                file_write: Some(WriteFeature {
+                    clients: std::collections::HashSet::from(["writer-1".to_string()]),
+                }),
+                acl: AclFeature {
+                    owner: "owner".to_string(),
+                    group: "group".to_string(),
+                    mode: 0o755,
+                },
+            },
+            blocks: vec![
+                BlockMeta {
+                    id: 900,
+                    len: 4096,
+                    replicas: 1,
+                    locs: Some(vec![BlockLocation::new(11, StorageType::Ssd)]),
+                    alloc_opts: None,
+                },
+                BlockMeta {
+                    id: 901,
+                    len: 0,
+                    replicas: 0,
+                    locs: None,
+                    alloc_opts: Some(FileAllocOpts {
+                        truncate: false,
+                        off: 0,
+                        len: 8192,
+                        mode: FileAllocMode::KEEP_SIZE,
+                    }),
+                },
+            ],
+            nlink: 3,
+            next_seq: 42,
+            target: Some("ufs://bucket/key".to_string()),
+        };
+
+        let mut writer = Writer::new(1).unwrap();
+        file.encode(&mut writer).unwrap();
+        let bytes = writer.into_inner();
+        let mut reader = Reader::new(&bytes, 1).unwrap();
+        let decoded = InodeFile::decode(&mut reader).unwrap();
+        assert!(reader.is_empty());
+
+        assert_eq!(decoded.id, file.id);
+        assert_eq!(decoded.parent_id, file.parent_id);
+        assert_eq!(decoded.file_type, file.file_type);
+        assert_eq!(decoded.mtime, file.mtime);
+        assert_eq!(decoded.atime, file.atime);
+        assert_eq!(decoded.len, file.len);
+        assert_eq!(decoded.block_size, file.block_size);
+        assert_eq!(decoded.replicas, file.replicas);
+        assert_eq!(decoded.storage_policy, file.storage_policy);
+        assert_eq!(decoded.features.x_attr, file.features.x_attr);
+        assert_eq!(
+            decoded.features.file_write.as_ref().map(|w| &w.clients),
+            file.features.file_write.as_ref().map(|w| &w.clients)
+        );
+        assert_eq!(decoded.features.acl.owner, file.features.acl.owner);
+        assert_eq!(decoded.features.acl.group, file.features.acl.group);
+        assert_eq!(decoded.features.acl.mode, file.features.acl.mode);
+        assert_eq!(decoded.nlink, file.nlink);
+        assert_eq!(decoded.next_seq, file.next_seq);
+        assert_eq!(decoded.target, file.target);
+
+        assert_eq!(decoded.blocks.len(), 2);
+        assert_eq!(decoded.blocks[0].id, 900);
+        assert_eq!(decoded.blocks[0].len, 4096);
+        assert_eq!(decoded.blocks[0].replicas, 1);
+        let locs = decoded.blocks[0].locs.as_ref().expect("locs");
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].worker_id, 11);
+        assert_eq!(locs[0].storage_type, StorageType::Ssd);
+        assert!(decoded.blocks[0].alloc_opts.is_none());
+
+        assert_eq!(decoded.blocks[1].id, 901);
+        assert_eq!(decoded.blocks[1].len, 0);
+        assert_eq!(decoded.blocks[1].replicas, 0);
+        assert!(decoded.blocks[1].locs.is_none());
+        let opts = decoded.blocks[1].alloc_opts.as_ref().expect("alloc_opts");
+        assert!(!opts.truncate);
+        assert_eq!(opts.off, 0);
+        assert_eq!(opts.len, 8192);
+        assert_eq!(opts.mode, FileAllocMode::KEEP_SIZE);
     }
 }

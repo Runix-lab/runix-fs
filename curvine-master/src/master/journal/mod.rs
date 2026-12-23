@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod journal_writer;
-pub use self::journal_writer::JournalWriter;
+pub use self::journal_writer::{JournalRecord, JournalWriter};
 
 mod journal_loader;
 pub use self::journal_loader::JournalLoader;
@@ -28,8 +28,13 @@ mod sender_task;
 pub use self::sender_task::SenderTask;
 
 mod ufs_loader;
+pub(crate) use self::ufs_loader::master_transfer_client;
 pub use self::ufs_loader::UfsLoader;
 
 #[cfg(test)]
 #[path = "tests/journal_entry_compat_test.rs"]
 mod journal_entry_compat_test;
+
+#[cfg(test)]
+#[path = "tests/journal_entry_proto_test.rs"]
+mod journal_entry_proto_test;

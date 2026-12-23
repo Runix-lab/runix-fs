@@ -12,24 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::SchedulingPriority;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, TransferTenantSummary,
 };
 use std::time::Instant;
 
+#[cfg(feature = "transfer-store-postgres")]
+use crate::transfer::AsyncPostgresWorker;
 #[cfg(feature = "transfer-store-mysql")]
 use crate::transfer::MysqlTransferStore;
-#[cfg(feature = "transfer-store-postgres")]
-use crate::transfer::PostgresTransferStore;
 #[cfg(feature = "transfer-store-sqlite")]
 use crate::transfer::SqliteTransferStore;
 use crate::transfer::{
-    MemoryTransferStore, TransferMetrics, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    FailedRequeuePage, FailedTaskScan, MemoryTransferStore, TransferMetrics, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 pub enum TransferStoreBackend {
@@ -39,10 +40,18 @@ pub enum TransferStoreBackend {
     #[cfg(feature = "transfer-store-mysql")]
     Mysql(MysqlTransferStore),
     #[cfg(feature = "transfer-store-postgres")]
-    Postgres(PostgresTransferStore),
+    Postgres(AsyncPostgresWorker),
 }
 
 impl TransferStore for TransferStoreBackend {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        match self {
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => Some(store),
+            _ => None,
+        }
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.record_store_operation("check_available", || match self {
             Self::Memory(store) => store.check_available(),
@@ -223,6 +232,18 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
+    fn list_task_progress(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        self.record_store_operation("list_task_progress", || match self {
+            Self::Memory(store) => store.list_task_progress(job_id, run_id),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.list_task_progress(job_id, run_id),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.list_task_progress(job_id, run_id),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.list_task_progress(job_id, run_id),
+        })
+    }
+
     fn list_transfer_tasks(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
         self.record_store_operation("list_transfer_tasks", || match self {
             Self::Memory(store) => store.list_transfer_tasks(job_id, run_id),
@@ -232,6 +253,50 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.list_transfer_tasks(job_id, run_id),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.list_transfer_tasks(job_id, run_id),
+        })
+    }
+
+    fn list_task_page(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        self.record_store_operation("list_task_page", || match self {
+            Self::Memory(store) => store.list_task_page(job_id, run_id, offset, limit),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.list_task_page(job_id, run_id, offset, limit),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.list_task_page(job_id, run_id, offset, limit),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.list_task_page(job_id, run_id, offset, limit),
+        })
+    }
+
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        self.record_store_operation("list_task_progress_page_after", || match self {
+            Self::Memory(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
         })
     }
 
@@ -254,22 +319,55 @@ impl TransferStore for TransferStoreBackend {
         now_ms: i64,
         max_executing_transfers: u64,
     ) -> FsResult<Option<TransferLease>> {
+        self.acquire_runnable_transfer_with_priority(
+            owner,
+            lease_ms,
+            now_ms,
+            max_executing_transfers,
+            SchedulingPriority::Legacy,
+        )
+    }
+
+    fn acquire_runnable_transfer_with_priority(
+        &self,
+        owner: &str,
+        lease_ms: i64,
+        now_ms: i64,
+        max_executing_transfers: u64,
+        priority: SchedulingPriority,
+    ) -> FsResult<Option<TransferLease>> {
         self.record_store_operation("acquire_runnable_transfer", || match self {
-            Self::Memory(store) => {
-                store.acquire_runnable_transfer(owner, lease_ms, now_ms, max_executing_transfers)
-            }
+            Self::Memory(store) => store.acquire_runnable_transfer_with_priority(
+                owner,
+                lease_ms,
+                now_ms,
+                max_executing_transfers,
+                priority,
+            ),
             #[cfg(feature = "transfer-store-sqlite")]
-            Self::Sqlite(store) => {
-                store.acquire_runnable_transfer(owner, lease_ms, now_ms, max_executing_transfers)
-            }
+            Self::Sqlite(store) => store.acquire_runnable_transfer_with_priority(
+                owner,
+                lease_ms,
+                now_ms,
+                max_executing_transfers,
+                priority,
+            ),
             #[cfg(feature = "transfer-store-mysql")]
-            Self::Mysql(store) => {
-                store.acquire_runnable_transfer(owner, lease_ms, now_ms, max_executing_transfers)
-            }
+            Self::Mysql(store) => store.acquire_runnable_transfer_with_priority(
+                owner,
+                lease_ms,
+                now_ms,
+                max_executing_transfers,
+                priority,
+            ),
             #[cfg(feature = "transfer-store-postgres")]
-            Self::Postgres(store) => {
-                store.acquire_runnable_transfer(owner, lease_ms, now_ms, max_executing_transfers)
-            }
+            Self::Postgres(store) => store.acquire_runnable_transfer_with_priority(
+                owner,
+                lease_ms,
+                now_ms,
+                max_executing_transfers,
+                priority,
+            ),
         })
     }
 
@@ -310,6 +408,18 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.update_transfer_state(update),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.update_transfer_state(update),
+        })
+    }
+
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        self.record_store_operation("update_planning_progress", || match self {
+            Self::Memory(store) => store.update_planning_progress(update),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.update_planning_progress(update),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.update_planning_progress(update),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.update_planning_progress(update),
         })
     }
 
@@ -385,15 +495,55 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
-        self.record_store_operation("persist_planned_tasks", || match self {
-            Self::Memory(store) => store.persist_planned_tasks(update),
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+        self.record_store_operation("finish_planned_tasks", || match self {
+            Self::Memory(store) => store.finish_planned_tasks(update),
             #[cfg(feature = "transfer-store-sqlite")]
-            Self::Sqlite(store) => store.persist_planned_tasks(update),
+            Self::Sqlite(store) => store.finish_planned_tasks(update),
             #[cfg(feature = "transfer-store-mysql")]
-            Self::Mysql(store) => store.persist_planned_tasks(update),
+            Self::Mysql(store) => store.finish_planned_tasks(update),
             #[cfg(feature = "transfer-store-postgres")]
-            Self::Postgres(store) => store.persist_planned_tasks(update),
+            Self::Postgres(store) => store.finish_planned_tasks(update),
+        })
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        self.record_store_operation("clear_planned_tasks", || match self {
+            Self::Memory(store) => {
+                store.clear_planned_tasks(job_id, run_id, owner, lease_epoch, now_ms, limit)
+            }
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => {
+                store.clear_planned_tasks(job_id, run_id, owner, lease_epoch, now_ms, limit)
+            }
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => {
+                store.clear_planned_tasks(job_id, run_id, owner, lease_epoch, now_ms, limit)
+            }
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => {
+                store.clear_planned_tasks(job_id, run_id, owner, lease_epoch, now_ms, limit)
+            }
+        })
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        self.record_store_operation("append_planned_tasks", || match self {
+            Self::Memory(store) => store.append_planned_tasks(batch),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.append_planned_tasks(batch),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.append_planned_tasks(batch),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.append_planned_tasks(batch),
         })
     }
 
@@ -498,6 +648,32 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<FailedTaskScan> {
+        self.record_store_operation("list_failed_tasks_updated_after", || match self {
+            Self::Memory(store) => {
+                store.list_failed_tasks_updated_after(job_id, run_id, after_ms, limit)
+            }
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => {
+                store.list_failed_tasks_updated_after(job_id, run_id, after_ms, limit)
+            }
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => {
+                store.list_failed_tasks_updated_after(job_id, run_id, after_ms, limit)
+            }
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => {
+                store.list_failed_tasks_updated_after(job_id, run_id, after_ms, limit)
+            }
+        })
+    }
+
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
         self.record_store_operation("has_failed_tasks", || match self {
             Self::Memory(store) => store.has_failed_tasks(job_id, run_id),
@@ -519,6 +695,124 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.has_recoverable_tasks(job_id, run_id),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.has_recoverable_tasks(job_id, run_id),
+        })
+    }
+
+    fn task_summary(
+        &self,
+        job_id: &str,
+        run_id: u64,
+    ) -> FsResult<curvine_model::TransferTaskSummary> {
+        self.record_store_operation("task_summary", || match self {
+            Self::Memory(store) => store.task_summary(job_id, run_id),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.task_summary(job_id, run_id),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.task_summary(job_id, run_id),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.task_summary(job_id, run_id),
+        })
+    }
+
+    fn task_outcome(
+        &self,
+        job_id: &str,
+        run_id: u64,
+    ) -> FsResult<crate::transfer::TransferTaskOutcome> {
+        self.record_store_operation("task_outcome", || match self {
+            Self::Memory(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.task_outcome(job_id, run_id),
+        })
+    }
+
+    fn requeue_failed_tasks_with_progress(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        max_retries: usize,
+        now_ms: i64,
+        after_task_id: &str,
+        limit: usize,
+    ) -> FsResult<FailedRequeuePage> {
+        self.record_store_operation("requeue_failed_tasks_with_progress", || match self {
+            Self::Memory(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+                after_task_id,
+                limit,
+            ),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+                after_task_id,
+                limit,
+            ),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+                after_task_id,
+                limit,
+            ),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+                after_task_id,
+                limit,
+            ),
+        })
+    }
+
+    fn cancel_recoverable_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        message: &str,
+        now_ms: i64,
+    ) -> FsResult<Vec<(u32, String)>> {
+        self.record_store_operation("cancel_recoverable_tasks", || match self {
+            Self::Memory(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
         })
     }
 
@@ -545,6 +839,42 @@ impl TransferStore for TransferStoreBackend {
             Self::Postgres(store) => store.update_task_report(report),
         })
     }
+
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        self.record_store_batch("start_task_attempts", || match self {
+            Self::Memory(store) => store.start_task_attempts(starts),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.start_task_attempts(starts),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.start_task_attempts(starts),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.start_task_attempts(starts),
+        })
+    }
+
+    fn report_batch_size(&self) -> usize {
+        match self {
+            Self::Memory(store) => store.report_batch_size(),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.report_batch_size(),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.report_batch_size(),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.report_batch_size(),
+        }
+    }
+
+    fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        self.record_store_batch("update_task_reports", || match self {
+            Self::Memory(store) => store.update_task_reports(reports),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.update_task_reports(reports),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.update_task_reports(reports),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.update_task_reports(reports),
+        })
+    }
 }
 
 impl TransferStoreBackend {
@@ -557,6 +887,17 @@ impl TransferStoreBackend {
             Self::Mysql(_) => "mysql",
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(_) => "postgres",
+        }
+    }
+
+    /// Read the actual schema and the first version with spec/result columns.
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn spec_schema_versions(&self) -> FsResult<Option<(u64, u64)>> {
+        match self {
+            Self::Memory(_) => Ok(None),
+            Self::Sqlite(store) => store.spec_schema_versions().map(Some),
+            Self::Mysql(store) => store.spec_schema_versions().map(Some),
+            Self::Postgres(store) => store.spec_schema_versions().map(Some),
         }
     }
 
@@ -582,6 +923,36 @@ impl TransferStoreBackend {
             }
         }
         result
+    }
+
+    /// `record_store_operation` for an operation that answers each item of a
+    /// batch: one observation per call, failed when any item failed.
+    fn record_store_batch<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce() -> Vec<FsResult<T>>,
+    ) -> Vec<FsResult<T>> {
+        let start = Instant::now();
+        let results = f();
+        if let Ok(metrics) = TransferMetrics::get() {
+            let backend = self.backend_label();
+            metrics.observe_store_operation(
+                backend,
+                operation,
+                if results.iter().all(Result::is_ok) {
+                    "success"
+                } else {
+                    "error"
+                },
+                start.elapsed().as_micros(),
+            );
+            if results.iter().any(is_store_unavailable_result) {
+                metrics.record_store_unavailable(backend, operation);
+            } else {
+                metrics.record_store_available(backend);
+            }
+        }
+        results
     }
 }
 

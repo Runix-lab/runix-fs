@@ -23,20 +23,18 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, FsKind, ListStream, Path, Reader, Writer};
 use curvine_model::ProtoUtils;
-use curvine_model::{CommitBlock, DeleteResult, FreeResult, ListOptions};
+use curvine_model::{CommitBlock, DeleteResult, FreeResult, ListOptions, ListResult};
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileLock, FileStatus,
     FilesystemInfo, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
-    SetAttrOpts,
+    RestoreTrashResult, SetAttrOpts, TrashEntry,
 };
 use curvine_proto::GetCvMetadataSnapshotPageResponse;
 use curvine_rpc::client::ClientConf;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::info;
-use log::warn;
+use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::timeout;
 
 #[derive(Clone)]
 pub struct CurvineFileSystem {
@@ -46,8 +44,26 @@ pub struct CurvineFileSystem {
 
 impl CurvineFileSystem {
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a filesystem that adopts `client_name` instead of a fresh UUID.
+    ///
+    /// Used by the FUSE hot-reload successor to inherit the previous process's
+    /// client name so locks and writer sessions registered under it keep
+    /// matching after the reload (#2693). The heartbeat task started here then
+    /// renews the master session lease under the same name.
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
-        let fs_context = Arc::new(FsContext::with_rt(conf, rt.clone())?);
+        let fs_context = Arc::new(FsContext::with_rt_and_client_name(
+            conf,
+            rt.clone(),
+            client_name,
+        )?);
         let fs_client = FsClient::new(fs_context.clone());
         let fs = Self {
             fs_context,
@@ -55,13 +71,15 @@ impl CurvineFileSystem {
         };
 
         FsContext::start_clean_task(&fs.fs_context, fs.fs_context.block_pool.clone());
+        // Keep the master-side session lease alive so state owned by this client
+        // (locks, writer markers) is reclaimed after a crash instead of lingering.
+        FsContext::start_heartbeat_task(&fs.fs_context);
 
         let c = &fs.conf().client;
         info!(
-            "Create new filesystem, commit: {}, version: {}, masters: {}, threads: {}-{}, \
+            "Create new filesystem, version: {}, masters: {}, threads: {}-{}, \
             buffer(rw): {}-{}, conn timeout(ms): {}-{}, rpc timeout(ms): {}-{}, data timeout(ms): {}",
-            curvine_sys::version::GIT_VERSION,
-            env!("CARGO_PKG_VERSION"),
+            curvine_sys::version::full_version(),
             fs.conf().masters_string(),
             rt.io_threads(),
             rt.worker_threads(),
@@ -79,6 +97,21 @@ impl CurvineFileSystem {
 
     pub fn conf(&self) -> &ClusterConf {
         &self.fs_context.conf
+    }
+
+    /// Record the local mount path this client session serves.
+    ///
+    /// Set by the FUSE mount point, which is the only component that knows a
+    /// local path; every client heartbeat then reports it so the master can
+    /// attribute the session to a mount (#2930). SDK and CLI sessions never
+    /// call it and keep reporting no mount point.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.fs_context.set_session_mount_point(mount_point);
+    }
+
+    /// Local mount path reported on the client heartbeat, if any.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.fs_context.session_mount_point()
     }
 
     pub fn rpc_conf(&self) -> &ClientConf {
@@ -111,12 +144,18 @@ impl CurvineFileSystem {
         opts: CreateFileOpts,
         overwrite: bool,
     ) -> FsResult<FsWriter> {
-        let status = self
+        let (status, first_block) = self
             .fs_client
-            .create_with_opts(path, opts, overwrite)
+            .create_for_write(path, opts, overwrite)
             .await?;
         let file_blocks = FileBlocks::new(status, vec![]);
-        let writer = FsWriter::create(self.fs_context.clone(), path.clone(), file_blocks);
+        let writer = FsWriter::with_first_block(
+            self.fs_context.clone(),
+            path.clone(),
+            file_blocks,
+            false,
+            first_block,
+        );
         Ok(writer)
     }
 
@@ -155,18 +194,46 @@ impl CurvineFileSystem {
         self.open_with_opts(path, create_opts, flags).await
     }
 
-    pub async fn open_with_opts(
+    // The two public entry points return the inner future instead of being
+    // `async fn`s: another async layer here grows the stack of every caller
+    // (FUSE request tasks run on 2 MiB worker stacks).
+    pub fn open_with_opts<'a>(
+        &'a self,
+        path: &'a Path,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+    ) -> impl Future<Output = FsResult<FsWriter>> + 'a {
+        self.open_with_opts0(path, opts, flags, true)
+    }
+
+    /// `open_with_opts` without first-block pre-allocation, for a caller that
+    /// completes the file without writing (e.g. FUSE `O_CREAT|O_RDONLY`).
+    pub fn open_without_first_block<'a>(
+        &'a self,
+        path: &'a Path,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+    ) -> impl Future<Output = FsResult<FsWriter>> + 'a {
+        self.open_with_opts0(path, opts, flags, false)
+    }
+
+    async fn open_with_opts0(
         &self,
         path: &Path,
         opts: CreateFileOpts,
         flags: OpenFlags,
+        alloc_first_block: bool,
     ) -> FsResult<FsWriter> {
-        let file_block = self.fs_client.open_with_opts(path, opts, flags).await?;
-        let writer = FsWriter::new(
+        let (file_block, first_block) = self
+            .fs_client
+            .open_for_write(path, opts, flags, alloc_first_block)
+            .await?;
+        let writer = FsWriter::with_first_block(
             self.fs_context.clone(),
             path.clone(),
             file_block,
             flags.append(),
+            first_block,
         );
         Ok(writer)
     }
@@ -185,7 +252,53 @@ impl CurvineFileSystem {
     }
 
     pub async fn delete(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
-        self.fs_client.delete(path, recursive).await
+        self.delete_with_opts(path, recursive, false).await
+    }
+
+    pub async fn delete_with_opts(
+        &self,
+        path: &Path,
+        recursive: bool,
+        skip_trash: bool,
+    ) -> FsResult<DeleteResult> {
+        self.fs_client
+            .delete_with_opts(path, recursive, skip_trash)
+            .await
+    }
+
+    /// Deletes without waiting for the master to reclaim the entry; see
+    /// [`FsClient::delete_async`].
+    pub async fn delete_async(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
+        self.fs_client.delete_async(path, recursive).await
+    }
+
+    pub async fn list_trash_page(
+        &self,
+        page_token: Option<String>,
+        page_size: Option<u32>,
+    ) -> FsResult<(Vec<TrashEntry>, Option<String>)> {
+        self.fs_client.list_trash_page(page_token, page_size).await
+    }
+
+    pub async fn list_trash(&self) -> FsResult<Vec<TrashEntry>> {
+        self.fs_client.list_trash().await
+    }
+
+    pub async fn restore_trash(
+        &self,
+        path: &Path,
+        dst: Option<&Path>,
+        overwrite: bool,
+    ) -> FsResult<RestoreTrashResult> {
+        self.fs_client.restore_trash(path, dst, overwrite).await
+    }
+
+    pub async fn empty_trash(&self) -> FsResult<DeleteResult> {
+        self.fs_client.empty_trash().await
+    }
+
+    pub async fn empty_trash_async(&self) -> FsResult<(u64, DeleteResult)> {
+        self.fs_client.empty_trash_async().await
     }
 
     pub async fn free(&self, path: &Path, recursive: bool) -> FsResult<FreeResult> {
@@ -204,6 +317,16 @@ impl CurvineFileSystem {
         self.fs_client.list_status(path).await
     }
 
+    /// Expands a glob pattern into matching paths and lists every match.
+    pub async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_status(path).await
+    }
+
+    /// Expands a glob pattern and returns the matched entries themselves.
+    pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_entries(path).await
+    }
+
     pub async fn get_cv_metadata_snapshot_page(
         &self,
         page_token: Option<String>,
@@ -218,7 +341,7 @@ impl CurvineFileSystem {
         self.fs_client.list_status_bytes(path).await
     }
 
-    pub async fn list_options(&self, path: &Path, opts: ListOptions) -> FsResult<Vec<FileStatus>> {
+    pub async fn list_options(&self, path: &Path, opts: ListOptions) -> FsResult<ListResult> {
         self.fs_client.list_options(path, opts).await
     }
 
@@ -233,7 +356,7 @@ impl CurvineFileSystem {
                     limit,
                     start_after: start_after.clone(),
                 };
-                let list = match fs.list_options(&path, options).await {
+                let mut page = match fs.list_options(&path, options).await {
                     Ok(p) => p,
                     Err(e) => {
                         yield Err(e);
@@ -241,20 +364,21 @@ impl CurvineFileSystem {
                     }
                 };
 
-                if list.is_empty() {
+                // Older masters hide trash staging entries after truncating,
+                // so a short page is not EOF there. `has_more` answers
+                // directly; when it is unknown, keep paging until an empty
+                // page.
+                if page.is_empty() {
                     break;
                 }
 
-                let n = list.len();
-                let last_name = list.last().map(|s| s.name.clone());
-                for status in list {
+                let last_name = page.last().map(|s| s.name.clone());
+                for status in page.take() {
                     yield Ok(status);
                 }
 
-                if let Some(l) = limit {
-                    if n < l {
-                        break;
-                    }
+                if !page.has_more {
+                    break;
                 }
                 start_after = last_name;
             }
@@ -316,6 +440,22 @@ impl CurvineFileSystem {
         }
 
         self.fs_client.mount(ufs_path, cv_path, opts).await?;
+        Ok(())
+    }
+
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        bind_sub_path: &str,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        if cv_path.is_root() {
+            return err_box!("bind path can not be root");
+        }
+        self.fs_client
+            .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
+            .await?;
         Ok(())
     }
 
@@ -418,8 +558,10 @@ impl CurvineFileSystem {
     }
 
     pub async fn metrics_report(&self) -> FsResult<()> {
-        let metrics = ClientMetrics::encode()?;
-        self.fs_client.metrics_report(metrics).await
+        let (metrics, watermarks) = ClientMetrics::encode()?;
+        self.fs_client.metrics_report(metrics).await?;
+        ClientMetrics::commit(watermarks);
+        Ok(())
     }
 
     pub async fn write_string(&self, path: &Path, str: impl AsRef<str>) -> FsResult<()> {
@@ -436,17 +578,11 @@ impl CurvineFileSystem {
         Ok(())
     }
 
-    // close fs, report metrics
-    pub async fn cleanup(&self) {
-        let res = timeout(
-            Duration::from_secs(self.conf().client.close_timeout_secs),
-            self.metrics_report(),
-        )
-        .await;
-        if let Err(e) = res {
-            warn!("close {}", e);
-        }
-    }
+    // close fs. The SDK close path still calls this; client metric reporting is
+    // disabled because the master kept per-client gauge series, so its metric
+    // set grew with the client count (#2750). Nothing to flush; the reporting
+    // path is kept for a future bounded re-enablement.
+    pub async fn cleanup(&self) {}
 
     pub async fn write_batch_string(&self, files: &[(Path, &str)]) -> FsResult<()> {
         let chunk_size = self.fs_context().write_chunk_size();
@@ -592,7 +728,7 @@ impl FileSystem<FsWriter, FsReader> for CurvineFileSystem {
     }
 
     async fn list_options(&self, path: &Path, opts: ListOptions) -> FsResult<Vec<FileStatus>> {
-        self.list_options(path, opts).await
+        Ok(self.list_options(path, opts).await?.take())
     }
 
     async fn list_options_bytes(&self, path: &Path, opts: ListOptions) -> FsResult<BytesMut> {

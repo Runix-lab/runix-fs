@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::util::*;
+use crate::cmds::transfer::OutputFormat;
 use curvine_core_error::CommonResult;
 use curvine_fs_api::Path;
 use curvine_model::FileBlocks;
@@ -21,7 +21,7 @@ use curvine_unified_fs::UnifiedFileSystem;
 
 #[derive(Debug)]
 pub enum BlocksCommand {
-    Blocks { path: String, format: String },
+    Blocks { path: String, format: OutputFormat },
 }
 
 impl BlocksCommand {
@@ -29,17 +29,15 @@ impl BlocksCommand {
         match self {
             BlocksCommand::Blocks { path, format } => {
                 if path.trim().is_empty() {
-                    eprintln!("Error: Path cannot be empty");
-                    std::process::exit(1);
+                    return Err("Path cannot be empty".into());
                 }
 
                 let path = Path::from_str(path)?;
-                let file_blocks =
-                    handle_rpc_result(client.fs_client().get_block_locations(&path)).await;
+                let file_blocks = client.fs_client().get_block_locations(&path).await?;
 
-                match format.as_str() {
-                    "json" => Self::print_json(&file_blocks),
-                    _ => Self::print_table(&file_blocks),
+                match format {
+                    OutputFormat::Json => Self::print_json(&file_blocks)?,
+                    OutputFormat::Table => Self::print_table(&file_blocks),
                 }
 
                 Ok(())
@@ -111,13 +109,13 @@ impl BlocksCommand {
         println!("{}", separator);
     }
 
-    fn print_json(file_blocks: &FileBlocks) {
+    fn print_json(file_blocks: &FileBlocks) -> CommonResult<()> {
         match serde_json::to_string_pretty(file_blocks) {
-            Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!("Error serializing to JSON: {}", e);
-                std::process::exit(1);
+            Ok(json) => {
+                println!("{}", json);
+                Ok(())
             }
+            Err(e) => Err(format!("Error serializing to JSON: {}", e).into()),
         }
     }
 }

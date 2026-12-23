@@ -13,7 +13,64 @@
 //  limitations under the License.
 
 use crate::state::BlockLocation;
+use crate::FileStatus;
 use std::collections::HashMap;
+
+/// One page of a directory listing plus whether the directory holds more
+/// entries past it. A page can be shorter than the requested limit when the
+/// master hides internal entries, so callers must not infer the end from the
+/// page length.
+#[derive(Debug, Default)]
+pub struct ListResult {
+    pub statuses: Vec<FileStatus>,
+    // Older masters omit the flag; clients treat the unknown as "keep paging".
+    pub has_more: bool,
+}
+
+impl ListResult {
+    pub fn len(&self) -> usize {
+        self.statuses.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.statuses.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, FileStatus> {
+        self.statuses.iter()
+    }
+
+    pub fn first(&self) -> Option<&FileStatus> {
+        self.statuses.first()
+    }
+
+    pub fn last(&self) -> Option<&FileStatus> {
+        self.statuses.last()
+    }
+
+    /// Removes and returns the page entries, leaving `has_more` intact.
+    pub fn take(&mut self) -> Vec<FileStatus> {
+        std::mem::take(&mut self.statuses)
+    }
+}
+
+impl IntoIterator for ListResult {
+    type Item = FileStatus;
+    type IntoIter = std::vec::IntoIter<FileStatus>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.statuses.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ListResult {
+    type Item = &'a FileStatus;
+    type IntoIter = std::slice::Iter<'a, FileStatus>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.statuses.iter()
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct FreeResult {
@@ -37,6 +94,13 @@ pub struct DeleteResult {
     pub inodes: u64,
     pub bytes: u64,
     pub blocks: HashMap<i64, Vec<BlockLocation>>,
+    // True when the entry was moved into /.Trash instead of being purged.
+    pub trashed: bool,
+    // True when part or all of the entry is left for the background purger:
+    // either an async delete staged it under /.Trash/.pending (counts are
+    // zero), or a large recursive delete staged it under /.Trash/.purging and
+    // its purge stopped early (counts cover only the batches already applied).
+    pub purge_pending: bool,
 }
 
 impl DeleteResult {
@@ -45,6 +109,8 @@ impl DeleteResult {
             inodes: 0,
             bytes: 0,
             blocks: Default::default(),
+            trashed: false,
+            purge_pending: false,
         }
     }
 }
@@ -65,6 +131,8 @@ impl From<FreeResult> for DeleteResult {
             inodes: u64::try_from(value.inodes).unwrap_or(0),
             bytes: u64::try_from(value.bytes).unwrap_or(0),
             blocks: value.blocks,
+            trashed: false,
+            purge_pending: false,
         }
     }
 }
@@ -76,9 +144,11 @@ mod tests {
     #[test]
     fn delete_result_to_free_result_clamps_large_counts() {
         let delete_result = DeleteResult {
+            purge_pending: false,
             inodes: i64::MAX as u64 + 1,
             bytes: u64::MAX,
             blocks: HashMap::new(),
+            trashed: false,
         };
 
         let free_result: FreeResult = delete_result.into();

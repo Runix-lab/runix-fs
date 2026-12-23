@@ -31,6 +31,8 @@ pub enum BlockReportStatus {
     #[num_enum(default)]
     Writing = 2,
     Deleted = 3,
+    /// Pinned after an uncertain write: unreadable, not a location, delete deferred.
+    Quarantined = 4,
 }
 
 #[derive(Debug)]
@@ -39,6 +41,9 @@ pub struct BlockReportInfo {
     pub status: BlockReportStatus,
     pub storage_type: StorageType,
     pub block_size: i64,
+    /// Deleted because the data failed checksum verification; master should
+    /// restore the replica count.
+    pub corrupted: bool,
 }
 
 impl BlockReportInfo {
@@ -53,11 +58,23 @@ impl BlockReportInfo {
             status,
             storage_type,
             block_size,
+            corrupted: false,
         }
     }
 
     pub fn with_deleted(id: i64, len: i64) -> Self {
         Self::new(id, BlockReportStatus::Deleted, StorageType::Disk, len)
+    }
+
+    pub fn with_quarantined(id: i64, storage_type: StorageType, len: i64) -> Self {
+        Self::new(id, BlockReportStatus::Quarantined, storage_type, len)
+    }
+
+    pub fn with_corrupted(id: i64, len: i64) -> Self {
+        Self {
+            corrupted: true,
+            ..Self::with_deleted(id, len)
+        }
     }
 }
 
@@ -68,5 +85,9 @@ pub struct BlockReportList {
     pub total_len: u64,
     /// Full report round id; 0 when the worker did not send one.
     pub report_id: u64,
+    /// 0-based position of this batch in the round; `None` when the worker did
+    /// not send one. Only the master uses it, to notice that it missed the
+    /// batches before this one.
+    pub batch_index: Option<u64>,
     pub blocks: Vec<BlockReportInfo>,
 }
