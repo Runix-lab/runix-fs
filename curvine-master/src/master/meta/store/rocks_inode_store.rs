@@ -70,6 +70,10 @@ impl RocksInodeStore {
     /// the historical max inode id, which would reuse already-allocated ids.
     pub const KEY_LAST_INODE_ID: u8 = 0x04;
 
+    /// Enterprise multi-tenant policy & credential persistence prefix in `CF_COMMON`.
+    /// Key layout: `[PREFIX_TENANT][tenant_id UTF-8 bytes]`.
+    pub const PREFIX_TENANT: u8 = 0x05;
+
     pub fn new(conf: DBConf, format: bool) -> CommonResult<Self> {
         let conf = conf
             .add_cf(Self::CF_INODES)
@@ -330,6 +334,39 @@ impl RocksInodeStore {
             vec.push(mnt);
         }
 
+        Ok(vec)
+    }
+
+    pub fn put_tenant_raw(&self, tenant_id: &str, payload: &[u8]) -> CommonResult<()> {
+        let mut key = Vec::with_capacity(1 + tenant_id.len());
+        key.push(Self::PREFIX_TENANT);
+        key.extend_from_slice(tenant_id.as_bytes());
+        self.db.put_cf(Self::CF_COMMON, key, payload)?;
+        Ok(())
+    }
+
+    pub fn delete_tenant_raw(&self, tenant_id: &str) -> CommonResult<()> {
+        let mut key = Vec::with_capacity(1 + tenant_id.len());
+        key.push(Self::PREFIX_TENANT);
+        key.extend_from_slice(tenant_id.as_bytes());
+        self.db.delete_cf(Self::CF_COMMON, key)?;
+        Ok(())
+    }
+
+    pub fn list_tenants_raw(&self) -> CommonResult<Vec<(String, Vec<u8>)>> {
+        let iter = self
+            .db
+            .prefix_scan(Self::CF_COMMON, [Self::PREFIX_TENANT])?;
+        let mut vec = Vec::new();
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() <= 1 || k[0] != Self::PREFIX_TENANT {
+                continue;
+            }
+            if let Ok(id) = std::str::from_utf8(&k[1..]) {
+                vec.push((id.to_string(), v.to_vec()));
+            }
+        }
         Ok(vec)
     }
 

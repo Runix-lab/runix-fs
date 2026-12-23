@@ -1,0 +1,732 @@
+// Copyright 2026 Runix Lab.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use curvine_config::ClusterConf;
+use curvine_fs_api::RpcCode;
+use curvine_master::master::journal::JournalSystem;
+use curvine_master::master::replication::master_replication_manager::MasterReplicationManager;
+use curvine_master::master::{
+    Master, MasterHandler, MountManager, RpcContext, TenantManager, UpsertTenantRequest,
+};
+use curvine_model::{CreateFileOpts, FileAllocOpts, MkdirOpts, OpenFlags, ProtoUtils};
+use curvine_net::net::{AuthIdentity, AuthRole, ConnState, InetAddr};
+use curvine_proto::*;
+use curvine_rpc::handler::MessageHandler;
+use curvine_rpc::message::{Builder, Message, ResponseStatus};
+use curvine_rpc::security::AuthRegistry;
+use curvine_runtime::common::Utils;
+use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor};
+use std::sync::Arc;
+
+struct TestEnv {
+    conf: ClusterConf,
+    fs: curvine_master::master::fs::MasterFilesystem,
+    auth: AuthRegistry,
+    tm: Arc<TenantManager>,
+    mount_manager: Arc<MountManager>,
+    executor: Arc<GroupExecutor>,
+    repl_manager: Arc<MasterReplicationManager>,
+    rt: Arc<curvine_runtime::runtime::Runtime>,
+}
+
+impl TestEnv {
+    fn new(tag: &str) -> Self {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("tenant-test/{tag}-meta-{}", Utils::rand_str(6)));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("tenant-test/{tag}-journal-{}", Utils::rand_str(6)));
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        let auth = AuthRegistry::enabled(vec![]);
+        let tm = Arc::new(TenantManager::new(fs.clone(), auth.clone()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let repl_manager =
+            MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let executor = Arc::new(GroupExecutor::new("tenant-test-exec", 1, 16));
+        Self {
+            conf,
+            fs,
+            auth,
+            tm,
+            mount_manager,
+            executor,
+            repl_manager,
+            rt,
+        }
+    }
+
+    fn tenant_handler(&self, tenant_id: &str) -> MasterHandler {
+        let conn = ConnState::new(
+            InetAddr::new("127.0.0.1", 50000),
+            InetAddr::new("127.0.0.1", 8995),
+        )
+        .with_auth_identity(Some(AuthIdentity {
+            principal: format!("tenant:{tenant_id}"),
+            role: AuthRole::Tenant,
+            tenant_id: Some(tenant_id.to_string()),
+        }));
+        MasterHandler::new(
+            &self.conf,
+            self.fs.clone(),
+            None,
+            Some(conn),
+            self.mount_manager.clone(),
+            self.executor.clone(),
+            self.repl_manager.clone(),
+            self.rt.clone(),
+            Master::get_metrics().unwrap(),
+        )
+        .with_tenant_manager(Some(self.tm.clone()))
+    }
+}
+
+fn dispatch(handler: &MasterHandler, msg: &Message) -> Message {
+    handler.handle(msg).unwrap()
+}
+
+fn assert_rpc_ok(rep: &Message, context: &str) {
+    assert_eq!(
+        rep.response_status(),
+        ResponseStatus::Success,
+        "expected RPC success for {context}, got error: {:?}",
+        rep.check_error_ext::<curvine_error::FsError>()
+    );
+}
+
+fn assert_rpc_err_contains(rep: &Message, needle: &str, context: &str) {
+    assert_eq!(
+        rep.response_status(),
+        ResponseStatus::Error,
+        "expected RPC error for {context}, got Success"
+    );
+    let err_msg = rep
+        .check_error_ext::<curvine_error::FsError>()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        err_msg.contains(&needle.to_ascii_lowercase()),
+        "expected error containing '{needle}' for {context}, got: {err_msg}"
+    );
+}
+
+fn req_mkdir(path: &str, create_parent: bool) -> Message {
+    let opts = MkdirOpts::with_create(create_parent);
+    Builder::new_rpc(RpcCode::Mkdir)
+        .proto_header(MkdirRequest {
+            path: path.to_string(),
+            opts: ProtoUtils::mkdir_opts_to_pb(opts),
+        })
+        .build()
+}
+
+fn req_create(path: &str, create_parent: bool) -> Message {
+    let mut opts = CreateFileOpts::with_create(create_parent);
+    opts.replicas = 1;
+    Builder::new_rpc(RpcCode::CreateFile)
+        .proto_header(CreateFileRequest {
+            path: path.to_string(),
+            opts: ProtoUtils::create_opts_to_pb(opts, "test-client"),
+            flags: OpenFlags::new_create().value(),
+            first_block_client: None,
+        })
+        .build()
+}
+
+fn req_complete(path: &str, inode_id: Option<i64>, len: i64) -> Message {
+    Builder::new_rpc(RpcCode::CompleteFile)
+        .proto_header(CompleteFileRequest {
+            path: path.to_string(),
+            inode_id,
+            len,
+            client_name: "test-client".to_string(),
+            commit_blocks: vec![],
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        })
+        .build()
+}
+
+fn req_delete(path: &str, recursive: bool) -> Message {
+    Builder::new_rpc(RpcCode::Delete)
+        .proto_header(DeleteRequest {
+            path: path.to_string(),
+            recursive,
+            skip_trash: Some(false),
+            async_delete: Some(false),
+        })
+        .build()
+}
+
+#[test]
+fn cross_tenant_isolation_blocks_paths_prefixes_traversals_symlinks_and_inode_id_bypass() {
+    let env = TestEnv::new("isolation");
+
+    let alpha = env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "a".to_string(),
+            root_prefix: Some("/tenants/a".to_string()),
+            max_bytes: 1024 * 1024,
+            max_inodes: 100,
+            read_only: false,
+            suspended: false,
+            token: Some("tok-a".to_string()),
+        })
+        .unwrap();
+    assert_eq!(alpha.token.as_deref(), Some("tok-a"));
+
+    // Sibling prefix collision candidate: `/tenants/ab` shares prefix `/tenants/a`.
+    let _ab = env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "ab".to_string(),
+            root_prefix: Some("/tenants/ab".to_string()),
+            max_bytes: 1024 * 1024,
+            max_inodes: 100,
+            read_only: false,
+            suspended: false,
+            token: Some("tok-ab".to_string()),
+        })
+        .unwrap();
+
+    // Overlapping tenant root must be rejected.
+    assert!(env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "nested".to_string(),
+            root_prefix: Some("/tenants/a/sub".to_string()),
+            max_bytes: 1024,
+            max_inodes: 10,
+            read_only: false,
+            suspended: false,
+            token: None,
+        })
+        .is_err());
+
+    let h_a = env.tenant_handler("a");
+    let h_ab = env.tenant_handler("ab");
+
+    // Tenant `ab` creates a secret file inside `/tenants/ab`.
+    let create_ab = dispatch(&h_ab, &req_create("/tenants/ab/secret.txt", false));
+    assert_rpc_ok(&create_ab, "ab create secret");
+    let ab_resp: CreateFileResponse = create_ab.parse_header().unwrap();
+    let ab_inode_id = ab_resp.file_status.id;
+
+    // Tenant `a` creates its own file inside `/tenants/a`.
+    let create_a = dispatch(&h_a, &req_create("/tenants/a/mine.txt", false));
+    assert_rpc_ok(&create_a, "a create mine");
+
+    // 1. Prefix collision: `a` cannot stat, exists, list, glob, rename, or delete `/tenants/ab/secret.txt`.
+    let stat_ab = Builder::new_rpc(RpcCode::FileStatus)
+        .proto_header(GetFileStatusRequest {
+            path: "/tenants/ab/secret.txt".to_string(),
+            inode_id: None,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &stat_ab),
+        "cross-tenant",
+        "stat sibling prefix",
+    );
+
+    let list_root = Builder::new_rpc(RpcCode::ListStatus)
+        .proto_header(ListStatusRequest {
+            path: "/tenants".to_string(),
+            need_location: false,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &list_root),
+        "cross-tenant",
+        "list parent /tenants",
+    );
+
+    let glob_all = Builder::new_rpc(RpcCode::GlobStatus)
+        .proto_header(GlobStatusRequest {
+            path: "/tenants/*".to_string(),
+            entries_only: None,
+        })
+        .build();
+    assert_rpc_err_contains(&dispatch(&h_a, &glob_all), "escapes", "glob escape");
+
+    // 2. Dot-dot traversal blocked.
+    let trav = Builder::new_rpc(RpcCode::FileStatus)
+        .proto_header(GetFileStatusRequest {
+            path: "/tenants/a/../ab/secret.txt".to_string(),
+            inode_id: None,
+        })
+        .build();
+    assert_rpc_err_contains(&dispatch(&h_a, &trav), "traversal", "dot-dot traversal");
+
+    // 3. Adversarial inode_id bypass: benign path `/tenants/a/mine.txt` + `ab`'s real inode_id!
+    let inode_bypass = Builder::new_rpc(RpcCode::FileStatus)
+        .proto_header(GetFileStatusRequest {
+            path: "/tenants/a/mine.txt".to_string(),
+            inode_id: Some(ab_inode_id),
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &inode_bypass),
+        "cross-tenant",
+        "inode_id cross-tenant bypass",
+    );
+
+    // 4. Cross-tenant rename / link / symlink blocked.
+    let rename_out = Builder::new_rpc(RpcCode::Rename)
+        .proto_header(RenameRequest {
+            src: "/tenants/a/mine.txt".to_string(),
+            dst: "/tenants/ab/stolen.txt".to_string(),
+            flags: 0,
+        })
+        .build();
+    assert_rpc_err_contains(&dispatch(&h_a, &rename_out), "cross-tenant", "rename out");
+
+    let sym_escape = Builder::new_rpc(RpcCode::Symlink)
+        .proto_header(SymlinkRequest {
+            target: "../ab/secret.txt".to_string(),
+            link: "/tenants/a/evil_link".to_string(),
+            force: false,
+            mode: 0o777,
+            owner: None,
+            group: None,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &sym_escape),
+        "escapes",
+        "relative symlink escape",
+    );
+
+    // 5. Tenant cannot delete its own root directory or invoke admin RPCs (Mount/Trash).
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &req_delete("/tenants/a", true)),
+        "tenant root",
+        "delete own root",
+    );
+    let trash_list = Builder::new_rpc(RpcCode::ListTrash)
+        .proto_header(ListTrashRequest::default())
+        .build();
+    assert_rpc_err_contains(&dispatch(&h_a, &trash_list), "forbidden", "list trash");
+
+    // 6. GetFilesystemInfo returns tenant-scoped capacity (1 MiB), not cluster capacity.
+    let fs_info_req = Builder::new_rpc(RpcCode::GetFilesystemInfo)
+        .proto_header(GetFilesystemInfoRequest::default())
+        .build();
+    let fs_info_rep = dispatch(&h_a, &fs_info_req);
+    assert_rpc_ok(&fs_info_rep, "tenant statfs");
+    let info_pb: GetFilesystemInfoResponse = fs_info_rep.parse_header().unwrap();
+    assert_eq!(info_pb.capacity, 1024 * 1024);
+    assert_eq!(info_pb.inode_file_num, 1);
+}
+
+#[test]
+fn hard_byte_and_inode_quotas_enforce_bounds_reclaim_and_persist_across_reload() {
+    let env = TestEnv::new("quota");
+
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "acme".to_string(),
+            root_prefix: None,
+            max_bytes: 1024,
+            max_inodes: 3,
+            read_only: false,
+            suspended: false,
+            token: Some("acme-tok".to_string()),
+        })
+        .unwrap();
+
+    let h = env.tenant_handler("acme");
+
+    // Create 2 files + 1 dir = 3 inodes (exact cap).
+    let r1 = dispatch(&h, &req_create("/tenants/acme/f1.bin", false));
+    assert_rpc_ok(&r1, "create f1");
+    let f1_id = r1
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+
+    let r2 = dispatch(&h, &req_create("/tenants/acme/f2.bin", false));
+    assert_rpc_ok(&r2, "create f2");
+    let f2_id = r2
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+
+    assert_rpc_ok(
+        &dispatch(&h, &req_mkdir("/tenants/acme/dir1", false)),
+        "mkdir dir1",
+    );
+
+    // 4th inode must fail with quota exceeded.
+    assert_rpc_err_contains(
+        &dispatch(&h, &req_create("/tenants/acme/f3.bin", false)),
+        "inode quota exceeded",
+        "4th inode rejected",
+    );
+
+    // Complete f1 with 600 bytes -> succeeds (used_bytes = 600 <= 1024).
+    assert_rpc_ok(
+        &dispatch(&h, &req_complete("/tenants/acme/f1.bin", Some(f1_id), 600)),
+        "complete f1 600B",
+    );
+
+    // Complete f2 with 500 bytes -> 600 + 500 = 1100 > 1024 -> REJECTED!
+    assert_rpc_err_contains(
+        &dispatch(&h, &req_complete("/tenants/acme/f2.bin", Some(f2_id), 500)),
+        "storage quota exceeded",
+        "over-quota complete f2 500B",
+    );
+
+    // Complete f2 with 424 bytes -> 600 + 424 = 1024 exact boundary -> SUCCEEDS!
+    assert_rpc_ok(
+        &dispatch(&h, &req_complete("/tenants/acme/f2.bin", Some(f2_id), 424)),
+        "complete f2 424B",
+    );
+
+    let snap = env.tm.get_tenant_reconciled("acme").unwrap().unwrap();
+    assert_eq!(snap.usage.used_bytes, 1024);
+    assert_eq!(snap.usage.used_inodes, 3);
+
+    // Resize f2 upward by 1 byte -> REJECTED!
+    let grow_req = Builder::new_rpc(RpcCode::ResizeFile)
+        .proto_header(FileResizeRequest {
+            path: "/tenants/acme/f2.bin".to_string(),
+            inode_id: Some(f2_id),
+            opts: ProtoUtils::file_alloc_opts_to_pb(FileAllocOpts::with_truncate(425)),
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h, &grow_req),
+        "storage quota exceeded",
+        "resize over quota",
+    );
+
+    // Delete f1 (600B, 1 inode) -> immediately reclaims 600B + 1 inode (skips trash).
+    assert_rpc_ok(
+        &dispatch(&h, &req_delete("/tenants/acme/f1.bin", false)),
+        "delete f1",
+    );
+    let snap = env.tm.get_tenant_reconciled("acme").unwrap().unwrap();
+    assert_eq!(snap.usage.used_bytes, 424);
+    assert_eq!(snap.usage.used_inodes, 2);
+
+    // Now creating f3 and writing 500 bytes succeeds!
+    let r3 = dispatch(&h, &req_create("/tenants/acme/f3.bin", false));
+    assert_rpc_ok(&r3, "create f3 after reclaim");
+    let f3_id = r3
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+    assert_rpc_ok(
+        &dispatch(&h, &req_complete("/tenants/acme/f3.bin", Some(f3_id), 500)),
+        "complete f3 500B",
+    );
+
+    // Suspend immediately blocks EVEN ALREADY-OPEN handler AND revokes AuthRegistry token
+    // while preserving all tenant files!
+    let suspended_snap = env.tm.suspend_tenant("acme").unwrap().unwrap();
+    assert!(suspended_snap.policy.suspended);
+    assert_eq!(suspended_snap.usage.used_bytes, 924);
+    assert!(
+        env.auth.verify_token("acme-tok").is_none(),
+        "suspended tenant token must be revoked immediately"
+    );
+    let stat_f2 = Builder::new_rpc(RpcCode::FileStatus)
+        .proto_header(GetFileStatusRequest {
+            path: "/tenants/acme/f2.bin".to_string(),
+            inode_id: None,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h, &stat_f2),
+        "suspended",
+        "existing connection blocked immediately on suspend",
+    );
+    // Data is still durably present on disk!
+    assert!(env.fs.exists("/tenants/acme/f2.bin").unwrap());
+    assert!(env.fs.exists("/tenants/acme/f3.bin").unwrap());
+
+    // Reload a fresh TenantManager + AuthRegistry from the SAME RocksDB store:
+    // verifies policy, suspension state, and ground-truth usage survive restart!
+    let reloaded_auth = AuthRegistry::enabled(vec![]);
+    let reloaded_tm = TenantManager::new(env.fs.clone(), reloaded_auth.clone());
+    reloaded_tm.load_from_store().unwrap();
+    let reloaded_snap = reloaded_tm.get_tenant_reconciled("acme").unwrap().unwrap();
+    assert!(reloaded_snap.policy.suspended);
+    assert_eq!(reloaded_snap.usage.used_bytes, 924);
+    assert_eq!(reloaded_snap.usage.used_inodes, 3);
+    assert!(reloaded_auth.verify_token("acme-tok").is_none());
+
+    // Resume restores token & access cleanly!
+    let resumed = reloaded_tm.resume_tenant("acme", None).unwrap().unwrap();
+    assert!(!resumed.policy.suspended);
+    assert!(reloaded_auth.verify_token("acme-tok").is_some());
+}
+
+#[test]
+fn concurrent_tenant_creates_never_oversubscribe_inode_quota() {
+    let env = Arc::new(TestEnv::new("concurrent"));
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "race".to_string(),
+            root_prefix: None,
+            max_bytes: 1024 * 1024,
+            max_inodes: 5,
+            read_only: false,
+            suspended: false,
+            token: Some("race-tok".to_string()),
+        })
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let env = env.clone();
+        handles.push(std::thread::spawn(move || {
+            let h = env.tenant_handler("race");
+            let msg = req_create(&format!("/tenants/race/file_{i}.dat"), false);
+            let mut ctx = RpcContext::new(&msg);
+            h.retry_check_create_file(&mut ctx).is_ok()
+        }));
+    }
+    let succeeded: usize = handles
+        .into_iter()
+        .filter_map(|h| h.join().unwrap().then_some(()))
+        .count();
+    assert_eq!(
+        succeeded, 5,
+        "strictly 5 of 20 concurrent creates must pass"
+    );
+
+    let snap = env.tm.get_tenant_reconciled("race").unwrap().unwrap();
+    assert_eq!(snap.usage.used_inodes, 5);
+}
+
+#[test]
+fn real_master_rpc_and_web_server_end_to_end_tenant_lifecycle() {
+    use curvine_client_core::file::{FsClient, FsContext};
+    use curvine_config::RaftPeer;
+    use curvine_net::net::NetUtils;
+    use curvine_runtime::runtime::{RpcRuntime, Runtime};
+
+    let rpc_port = NetUtils::get_available_port();
+    let raft_port = NetUtils::get_available_port();
+    let web_port = NetUtils::get_available_port();
+
+    let mut conf = ClusterConf::format();
+    conf.testing = true;
+    conf.master.hostname = "127.0.0.1".to_string();
+    conf.master.rpc_port = rpc_port;
+    conf.master.web_port = web_port;
+    conf.master.io_threads = 2;
+    conf.master.worker_threads = 2;
+    conf.master.meta_dir =
+        Utils::test_sub_dir(format!("live-master-e2e/meta-{}", Utils::rand_str(6)));
+    conf.journal.enable = true;
+    conf.journal.hostname = "127.0.0.1".to_string();
+    conf.journal.rpc_port = raft_port;
+    conf.journal.journal_addrs = vec![RaftPeer::new(1, "127.0.0.1", raft_port)];
+    conf.journal.journal_dir =
+        Utils::test_sub_dir(format!("live-master-e2e/journal-{}", Utils::rand_str(6)));
+    conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", rpc_port)];
+    conf.client.rpc_retry_max_duration_ms = 1_000;
+    conf.client.conn_retry_max_duration_ms = 1_000;
+    conf.client.rpc_timeout_ms = 2_000;
+    conf.client.conn_timeout_ms = 2_000;
+    conf.security.auth_enabled = true;
+    conf.security.web_auth_enabled = true;
+    conf.security.admin_token = Some("live-admin-secret".to_string());
+    conf.security.client_auth_token = Some("live-admin-secret".to_string());
+    conf.transfer.mode = None;
+
+    let mut master = Master::with_conf(conf.clone()).unwrap();
+    let rt = Arc::new(Runtime::new("live-master-e2e-rt", 2, 2));
+
+    rt.block_on(async {
+        let _listener = master.start().await.unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{web_port}");
+
+        // 1. Unauthenticated /healthz -> 200; /api/admin/tenants -> 401.
+        let health = http.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+        let unauth = http
+            .get(format!("{base}/api/admin/tenants"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Provision two isolated tenants via Admin Web API.
+        let create_resp: serde_json::Value = http
+            .post(format!("{base}/api/admin/tenants"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .json(&serde_json::json!({
+                "tenant_id": "live_org",
+                "max_bytes": 2048,
+                "max_inodes": 10
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tenant_token = create_resp["token"].as_str().unwrap().to_string();
+        assert!(tenant_token.starts_with("rnx_"));
+
+        let _other: serde_json::Value = http
+            .post(format!("{base}/api/admin/tenants"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .json(&serde_json::json!({
+                "tenant_id": "other_org",
+                "max_bytes": 2048,
+                "max_inodes": 10
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Tenant token must receive 403 Forbidden on Admin Web API.
+        let tenant_web = http
+            .get(format!("{base}/api/admin/tenants"))
+            .header("Authorization", format!("Bearer {tenant_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tenant_web.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Connect real TCP FsClient authenticated as `live_org`.
+        let mut tenant_conf = conf.clone();
+        tenant_conf.security.client_auth_token = Some(tenant_token.clone());
+        let tenant_ctx = Arc::new(FsContext::with_rt(tenant_conf.clone(), rt.clone()).unwrap());
+        let tenant_client = FsClient::new(tenant_ctx);
+
+        // Allowed inside own namespace.
+        tenant_client
+            .mkdir(
+                &curvine_fs_api::Path::from_str("/tenants/live_org/data").unwrap(),
+                MkdirOpts::with_create(false),
+            )
+            .await
+            .unwrap();
+        let _st = tenant_client
+            .create(
+                &curvine_fs_api::Path::from_str("/tenants/live_org/data/model.bin").unwrap(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        tenant_client
+            .complete_file(
+                &curvine_fs_api::Path::from_str("/tenants/live_org/data/model.bin").unwrap(),
+                1024,
+                Vec::new(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Cross-tenant access denied over real TCP RPC!
+        let cross = tenant_client
+            .file_status(&curvine_fs_api::Path::from_str("/tenants/other_org").unwrap())
+            .await;
+        assert!(cross.is_err(), "cross-tenant RPC stat must fail");
+
+        // Over-quota complete denied over real TCP RPC!
+        let _st2 = tenant_client
+            .create(
+                &curvine_fs_api::Path::from_str("/tenants/live_org/data/big.bin").unwrap(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let over = tenant_client
+            .complete_file(
+                &curvine_fs_api::Path::from_str("/tenants/live_org/data/big.bin").unwrap(),
+                2000,
+                Vec::new(),
+                false,
+                None,
+            )
+            .await;
+        assert!(over.is_err(), "over-quota RPC complete must fail");
+
+        // 4. Admin GET reports authoritative reconciled usage (1024 bytes, 3 inodes).
+        let usage_resp: serde_json::Value = http
+            .get(format!("{base}/api/admin/tenants/live_org"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(usage_resp["usage"]["used_bytes"], 1024);
+        assert_eq!(usage_resp["usage"]["used_inodes"], 3);
+
+        // 5. Suspend via Admin Web API -> existing TCP client IMMEDIATELY rejected,
+        //    new TCP client rejected at auth handshake, data preserved for Admin!
+        let _susp = http
+            .post(format!("{base}/api/admin/tenants/live_org/suspend"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(
+            tenant_client
+                .file_status(
+                    &curvine_fs_api::Path::from_str("/tenants/live_org/data/model.bin").unwrap()
+                )
+                .await
+                .is_err(),
+            "already-connected tenant client must fail immediately after suspend"
+        );
+
+        let admin_ctx = Arc::new(FsContext::with_rt(conf.clone(), rt.clone()).unwrap());
+        let admin_client = FsClient::new(admin_ctx);
+        let preserved = admin_client
+            .file_status(
+                &curvine_fs_api::Path::from_str("/tenants/live_org/data/model.bin").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserved.len, 1024);
+    });
+}

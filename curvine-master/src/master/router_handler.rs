@@ -51,7 +51,7 @@ use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::journal::master_transfer_client;
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::{normalize_cv_path, MountManager};
-use crate::master::MasterMetrics;
+use crate::master::{MasterMetrics, TenantManager, UpsertTenantRequest};
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
 
@@ -115,6 +115,9 @@ pub struct MasterRouterHandler {
     /// Submits the first-mount resync as a transfer job. `None` when the
     /// client cannot be built, in which case resync stays CLI-only.
     transfer: Option<Arc<dyn ResyncSubmitter>>,
+    /// Enterprise multi-tenant policy & quota manager (optional in standalone
+    /// unit tests that do not construct a full `Master`).
+    tenant_manager: Option<Arc<TenantManager>>,
 }
 
 impl MasterRouterHandler {
@@ -168,7 +171,13 @@ impl MasterRouterHandler {
             standby_client,
             render_lock: Arc::new(Mutex::new(())),
             transfer,
+            tenant_manager: None,
         }
+    }
+
+    pub fn with_tenant_manager(mut self, tenant_manager: Option<Arc<TenantManager>>) -> Self {
+        self.tenant_manager = tenant_manager;
+        self
     }
 
     /// The active master's web address, used by standbys to forward mutations.
@@ -611,11 +620,30 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
             ))
 }
 
+fn is_admin_tenant_mutation(method: &Method, path: &str) -> bool {
+    matches!(method, &Method::POST | &Method::DELETE)
+        && (path == "/api/admin/tenants" || path.starts_with("/api/admin/tenants/"))
+}
+
 /// Reject the mutating web routes while `master.web_write_enabled` is off.
-/// The flag used to be echoed by `/api/overview` only, so a default cluster
-/// advertised writes as disabled while still accepting them.
+/// Admin tenant mutations (`/api/admin/tenants*`) are permitted when Web
+/// authentication is enabled (enforcing Admin-only Bearer auth) or when
+/// `master.web_write_enabled` is explicitly enabled.
 async fn web_write_gate(State(conf): State<ClusterConf>, req: Request, next: Next) -> Response {
-    if !conf.master.web_write_enabled && is_web_mutation(req.method(), req.uri().path()) {
+    let path = req.uri().path();
+    if is_admin_tenant_mutation(req.method(), path) {
+        if !conf.security.effective_web_auth_enabled() && !conf.master.web_write_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "message": "admin tenant write APIs require security.auth_enabled/web_auth_enabled or master.web_write_enabled"
+                })),
+            )
+                .into_response();
+        }
+        return next.run(req).await;
+    }
+    if !conf.master.web_write_enabled && is_web_mutation(req.method(), path) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -671,7 +699,10 @@ async fn forward_mutation_to_leader(
     req: Request,
     next: Next,
 ) -> Response {
-    if !is_web_mutation(req.method(), req.uri().path()) || instance.fs.master_monitor.is_serving() {
+    let path = req.uri().path();
+    let is_mutation =
+        is_web_mutation(req.method(), path) || is_admin_tenant_mutation(req.method(), path);
+    if !is_mutation || instance.fs.master_monitor.is_serving() {
         return next.run(req).await;
     }
 
@@ -1226,6 +1257,22 @@ impl RouterHandler for MasterRouterHandler {
             .route("/api/free", post(free))
             .route("/api/mount", post(mount))
             .route("/api/umount", post(umount))
+            .route(
+                "/api/admin/tenants",
+                get(admin_list_tenants).post(admin_upsert_tenant),
+            )
+            .route(
+                "/api/admin/tenants/:tenant_id",
+                get(admin_get_tenant).delete(admin_delete_tenant),
+            )
+            .route(
+                "/api/admin/tenants/:tenant_id/suspend",
+                post(admin_suspend_tenant),
+            )
+            .route(
+                "/api/admin/tenants/:tenant_id/resume",
+                post(admin_resume_tenant),
+            )
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -1257,6 +1304,129 @@ async fn require_admin_when_authenticated(req: Request, next: Next) -> Response 
         }
     }
     next.run(req).await
+}
+
+#[derive(Default, Deserialize)]
+struct ResumeTenantBody {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn require_tenant_manager(instance: &MasterRouterHandler) -> Result<&Arc<TenantManager>, Response> {
+    instance.tenant_manager.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "unavailable", "message": "tenant manager is not initialized"})),
+        )
+            .into_response()
+    })
+}
+
+async fn admin_list_tenants(Extension(instance): Extension<Arc<MasterRouterHandler>>) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    match tm.list_tenants_reconciled() {
+        Ok(tenants) => (StatusCode::OK, Json(json!({ "tenants": tenants }))).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn admin_upsert_tenant(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(body): Json<UpsertTenantRequest>,
+) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    match tm.upsert_tenant(body) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn admin_get_tenant(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Path(tenant_id): Path<String>,
+) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    match tm.get_tenant_reconciled(&tenant_id) {
+        Ok(Some(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "not_found", "message": format!("tenant '{}' not found", tenant_id)})),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn admin_suspend_tenant(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Path(tenant_id): Path<String>,
+) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    match tm.suspend_tenant(&tenant_id) {
+        Ok(Some(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "not_found", "message": format!("tenant '{}' not found", tenant_id)})),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn admin_resume_tenant(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Path(tenant_id): Path<String>,
+    body: Option<Json<ResumeTenantBody>>,
+) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    let token = body.and_then(|Json(b)| b.token);
+    match tm.resume_tenant(&tenant_id, token) {
+        Ok(Some(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "not_found", "message": format!("tenant '{}' not found", tenant_id)})),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn admin_delete_tenant(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Path(tenant_id): Path<String>,
+) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    match tm.delete_tenant(&tenant_id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({"deleted": true, "tenant_id": tenant_id})),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "not_found", "message": format!("tenant '{}' not found", tenant_id)})),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -1454,6 +1624,7 @@ worker_num{tag=\"lost\"} 1
             standby_client: None,
             render_lock: Arc::new(Mutex::new(())),
             transfer: None,
+            tenant_manager: None,
         }
     }
 
@@ -2673,5 +2844,134 @@ worker_num{tag=\"lost\"} 1
         });
         let resp = app.oneshot(admin_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_tenant_web_api_lifecycle_and_fail_closed_gate() {
+        use curvine_net::net::{AuthIdentity, AuthRole};
+        use curvine_rpc::security::AuthRegistry;
+
+        // 1. Fail-closed when both Web auth and master.web_write_enabled are off.
+        let closed_handler = web_gate_handler(false);
+        let closed_tm = Arc::new(TenantManager::new(
+            closed_handler.fs.clone(),
+            AuthRegistry::disabled(),
+        ));
+        let closed_app = closed_handler.with_tenant_manager(Some(closed_tm)).router();
+        let resp = closed_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/tenants")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"tenant_id":"t1","max_bytes":1024,"max_inodes":10}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Full lifecycle when Web auth is enabled & caller holds Admin identity.
+        let mut handler = web_gate_handler(false);
+        handler.conf.security.web_auth_enabled = true;
+        let auth = AuthRegistry::enabled(vec![]);
+        let tm = Arc::new(TenantManager::new(handler.fs.clone(), auth.clone()));
+        let app = handler.with_tenant_manager(Some(tm)).router();
+
+        let with_admin = |mut req: Request| {
+            req.extensions_mut().insert(AuthIdentity {
+                principal: "admin".to_string(),
+                role: AuthRole::Admin,
+                tenant_id: None,
+            });
+            req
+        };
+
+        // Create tenant (generates random token once).
+        let resp = app
+            .clone()
+            .oneshot(with_admin(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/tenants")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"tenant_id":"org_mkt","max_bytes":4096,"max_inodes":50}"#,
+                    ))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        let issued_token = body["token"].as_str().expect("token returned on create");
+        assert!(issued_token.starts_with("rnx_"));
+        assert!(auth.verify_token(issued_token).is_some());
+
+        // GET /api/admin/tenants/org_mkt must NEVER leak the raw token.
+        let resp = app
+            .clone()
+            .oneshot(with_admin(
+                Request::builder()
+                    .uri("/api/admin/tenants/org_mkt")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_get = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let raw_text = String::from_utf8_lossy(&raw_get);
+        assert!(
+            !raw_text.contains(issued_token),
+            "GET must never leak token"
+        );
+
+        // Suspend immediately revokes token from AuthRegistry.
+        let resp = app
+            .clone()
+            .oneshot(with_admin(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/tenants/org_mkt/suspend")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(auth.verify_token(issued_token).is_none());
+
+        // Resume restores token.
+        let resp = app
+            .clone()
+            .oneshot(with_admin(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/tenants/org_mkt/resume")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(auth.verify_token(issued_token).is_some());
+
+        // Delete removes policy & revokes token.
+        let resp = app
+            .oneshot(with_admin(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/admin/tenants/org_mkt")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(auth.verify_token(issued_token).is_none());
     }
 }

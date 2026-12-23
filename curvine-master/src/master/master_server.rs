@@ -37,7 +37,7 @@ use crate::master::fs::{FsRetryCache, MasterActor, MasterFilesystem};
 use crate::master::journal::JournalSystem;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::router_handler::MasterRouterHandler;
-use crate::master::{MasterHandler, MountManager};
+use crate::master::{MasterHandler, MountManager, TenantManager};
 use crate::master::{MasterMetrics, MasterMonitor, SyncWorkerManager};
 
 pub static MASTER_METRICS: OnceCell<MasterMetrics> = OnceCell::new();
@@ -58,6 +58,7 @@ pub struct MasterService {
     journal_store: RocksLogStorage,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
     auth_registry: AuthRegistry,
+    tenant_manager: Arc<TenantManager>,
 }
 
 impl MasterService {
@@ -74,6 +75,7 @@ impl MasterService {
         journal_store: RocksLogStorage,
         embedded_transfer: Option<Arc<EmbeddedTransfer>>,
         auth_registry: AuthRegistry,
+        tenant_manager: Arc<TenantManager>,
     ) -> Self {
         let actor_rt = Arc::new(AsyncRuntime::new(
             "master-actor",
@@ -97,11 +99,16 @@ impl MasterService {
             journal_store,
             embedded_transfer,
             auth_registry,
+            tenant_manager,
         }
     }
 
     pub fn auth_registry(&self) -> &AuthRegistry {
         &self.auth_registry
+    }
+
+    pub fn tenant_manager(&self) -> &Arc<TenantManager> {
+        &self.tenant_manager
     }
 
     pub fn clone_worker_manager(&self) -> SyncWorkerManager {
@@ -145,6 +152,7 @@ impl HandlerService for MasterService {
             self.metrics,
         )
         .with_embedded_transfer(self.embedded_transfer.clone())
+        .with_tenant_manager(Some(self.tenant_manager.clone()))
     }
 
     fn is_stream(&self) -> bool {
@@ -169,6 +177,7 @@ impl WebHandlerService for MasterService {
             self.journal_store.clone(),
             self.rt.clone(),
         )
+        .with_tenant_manager(Some(self.tenant_manager.clone()))
     }
 }
 
@@ -181,6 +190,7 @@ pub struct Master {
     mount_manager: Arc<MountManager>,
     replication_manager: Arc<MasterReplicationManager>,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+    tenant_manager: Arc<TenantManager>,
 }
 
 impl Master {
@@ -227,10 +237,12 @@ impl Master {
             quota_manager,
         );
 
-        // step3: Create rpc server with a shared live AuthRegistry so runtime
-        // credential updates (tenant provisioning/revocation) take effect on
-        // both RPC and Web endpoints immediately without restart.
+        // step3: Create rpc server with a shared live AuthRegistry & TenantManager
+        // so runtime tenant provisioning/revocation takes effect on both RPC and
+        // Web endpoints immediately without restart and survives crashes via RocksDB.
         let auth_registry = conf.security.build_auth_registry();
+        let tenant_manager = Arc::new(TenantManager::new(fs.clone(), auth_registry.clone()));
+        tenant_manager.load_from_store()?;
         let retry_cache = FsRetryCache::with_conf(&conf.master)?;
         let service = MasterService::new(
             conf.clone(),
@@ -244,6 +256,7 @@ impl Master {
             journal_system.log_store(),
             embedded_transfer.clone(),
             auth_registry.clone(),
+            tenant_manager.clone(),
         );
 
         let mut rpc_conf = conf.master_server_conf();
@@ -268,6 +281,7 @@ impl Master {
             mount_manager,
             replication_manager,
             embedded_transfer,
+            tenant_manager,
         })
     }
 
@@ -299,6 +313,9 @@ impl Master {
         };
         let mut listener = journal_system.start().await?;
         listener.wait_role().await?;
+        // Reconcile persisted tenant policies, active tokens, and subtree usage
+        // after Raft journal replay completes.
+        self.tenant_manager.load_from_store()?;
 
         // step 2: Start rpc server
         let rpc_server = match self.rpc_server.take() {

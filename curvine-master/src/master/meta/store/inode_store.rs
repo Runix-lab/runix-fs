@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::master::fs::DeleteResult;
+// Modification notice: Runix Lab exposed tenant persistence helpers backed by
+// RocksInodeStore::CF_COMMON (`PREFIX_TENANT`), 2026-12-23.
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::{Inode, InodeFile, InodePath, InodePtr, InodeView, ROOT_INODE_ID};
 use crate::master::meta::store::{InodeWriteBatch, RocksInodeStore};
@@ -1509,6 +1511,18 @@ impl InodeStore {
         self.store.get_mount_table()
     }
 
+    pub fn put_tenant_raw(&self, tenant_id: &str, payload: &[u8]) -> CommonResult<()> {
+        self.store.put_tenant_raw(tenant_id, payload)
+    }
+
+    pub fn delete_tenant_raw(&self, tenant_id: &str) -> CommonResult<()> {
+        self.store.delete_tenant_raw(tenant_id)
+    }
+
+    pub fn list_tenants_raw(&self) -> CommonResult<Vec<(String, Vec<u8>)>> {
+        self.store.list_tenants_raw()
+    }
+
     pub fn is_mount_root(&self, path: &str) -> CommonResult<bool> {
         self.store.is_mount_root(path)
     }
@@ -1549,6 +1563,8 @@ impl InodeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Modification notice: Runix Lab exposed tenant persistence helpers backed by
+    // RocksInodeStore::CF_COMMON (`PREFIX_TENANT`), 2026-12-23.
     use crate::master::meta::inode::ttl::TtlBucketList;
     use crate::master::meta::inode::{Inode, InodeDir, InodeFile, ROOT_INODE_ID};
     use crate::master::Master;

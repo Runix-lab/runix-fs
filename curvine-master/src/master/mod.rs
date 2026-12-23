@@ -51,8 +51,13 @@ pub use curvine_data_transfer::RpcContext;
 
 pub mod mount;
 
+// Modification notice: Runix Lab exported `tenant` multi-tenant isolation
+// and hard quota enforcement module, 2026-12-23.
 pub mod quota;
 pub use self::quota::*;
+
+pub mod tenant;
+pub use self::tenant::*;
 
 pub type MetaRaftJournal = RaftJournal<RocksLogStorage, JournalLoader>;
 pub type SyncFsDir = ArcRwLock<FsDir>;

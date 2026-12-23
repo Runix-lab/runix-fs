@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Modification notice: Runix Lab added RPC mount secret redaction controls
-// to GetMountInfo and GetMountTable, 2026-12-23.
+// (GetMountInfo/GetMountTable) and multi-tenant namespace isolation with hard
+// byte/inode quota enforcement, 2026-12-23.
 use crate::master::fs::state::{monotonic_ms, SessionHeartbeat};
 use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
@@ -23,8 +24,11 @@ use crate::master::meta::trash::TrashCursor;
 use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
-use crate::master::MountManager;
-use crate::master::{Master, MasterMetrics, RpcContext};
+use crate::master::{
+    check_tenant_glob_pattern, check_tenant_path, check_tenant_symlink_target, is_within_root,
+    permission_denied, Master, MasterMetrics, MountManager, RpcContext, TenantManager,
+    TenantPolicy,
+};
 use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_data_transfer::transfer::EmbeddedTransfer;
@@ -77,6 +81,7 @@ pub struct MasterHandler {
     compat_warned: DashMap<String, CompatibilityVerdict>,
     redact_mount_secrets_in_rpc: bool,
     allow_privileged_mount_secrets_in_rpc: bool,
+    tenant_manager: Option<Arc<TenantManager>>,
 }
 
 impl MasterHandler {
@@ -280,7 +285,84 @@ impl MasterHandler {
             allow_privileged_mount_secrets_in_rpc: conf
                 .master
                 .allow_privileged_mount_secrets_in_rpc,
+            tenant_manager: None,
         }
+    }
+
+    pub fn with_tenant_manager(mut self, tenant_manager: Option<Arc<TenantManager>>) -> Self {
+        self.tenant_manager = tenant_manager;
+        self
+    }
+
+    fn caller_tenant_id(&self) -> Option<&str> {
+        let identity = self.conn_state.as_ref()?.auth_identity()?;
+        if identity.role == curvine_net::net::AuthRole::Tenant {
+            // Fail closed: a Tenant identity missing tenant_id still enters the
+            // tenant gate and is rejected as unregistered.
+            Some(identity.tenant_id.as_deref().unwrap_or(""))
+        } else {
+            None
+        }
+    }
+
+    fn active_tenant_context(&self) -> FsResult<Option<(Arc<TenantManager>, TenantPolicy)>> {
+        let Some(tenant_id) = self.caller_tenant_id() else {
+            return Ok(None);
+        };
+        let tm = self
+            .tenant_manager
+            .clone()
+            .ok_or_else(|| permission_denied("tenant isolation manager is not configured"))?;
+        let policy = tm.active_policy(tenant_id)?;
+        Ok(Some((tm, policy)))
+    }
+
+    fn check_tenant_rpc_allowed(&self, code: RpcCode, ctx: &RpcContext<'_>) -> FsResult<()> {
+        let Some((_, policy)) = self.active_tenant_context()? else {
+            return Ok(());
+        };
+        if matches!(
+            code,
+            RpcCode::Mount
+                | RpcCode::BindMount
+                | RpcCode::UnMount
+                | RpcCode::ListTrash
+                | RpcCode::RestoreTrash
+                | RpcCode::EmptyTrash
+                | RpcCode::CreateLeaderSnapshot
+                | RpcCode::WorkerHeartbeat
+                | RpcCode::WorkerBlockReport
+                | RpcCode::ReportBlockReplicationResult
+                | RpcCode::GetCvMetadataSnapshotPage
+        ) || Self::is_transfer_rpc(code)
+        {
+            return Err(permission_denied(format!(
+                "RPC {:?} is forbidden for tenant '{}'",
+                code, policy.tenant_id
+            )));
+        }
+        if policy.read_only && Self::is_metadata_mutation(ctx, code) {
+            return Err(FsError::read_only_msg(format!(
+                "tenant '{}' is read-only",
+                policy.tenant_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn file_len_by_path_or_id(&self, path: &str, inode_id: Option<i64>) -> u64 {
+        self.fs
+            .file_status_by_id(path, inode_id)
+            .map(|s| s.len.max(0) as u64)
+            .unwrap_or(0)
+    }
+
+    fn effective_commit_len(reported_len: i64, commit_blocks: &[CommitBlockProto]) -> u64 {
+        let sum_blocks = commit_blocks
+            .iter()
+            .map(|b| b.block_len.max(0) as u64)
+            .fold(0u64, u64::saturating_add);
+        (reported_len.max(0) as u64).max(sum_blocks)
     }
 
     fn sanitize_mount_info_for_rpc(
@@ -377,7 +459,25 @@ impl MasterHandler {
         ctx.set_audit(Some(header.path.to_string()), None);
 
         let opts = ProtoUtils::mkdir_opts_from_pb(header.opts);
-        let status = self.fs.mkdir_with_opts(&header.path, opts)?;
+        let status = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let missing =
+                tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?;
+            tm.check_inodes_locked(&policy.tenant_id, missing)?;
+            let status = self.fs.mkdir_with_opts(&norm, opts)?;
+            tm.apply_usage_delta_locked(&policy.tenant_id, 0, missing as i128);
+            status
+        } else {
+            self.fs.mkdir_with_opts(&header.path, opts)?
+        };
         let rep_header = MkdirResponse {
             status: ProtoUtils::file_status_to_pb(status),
             ..Default::default()
@@ -411,9 +511,40 @@ impl MasterHandler {
         let opts = ProtoUtils::create_opts_from_pb(header.opts);
         let flags = OpenFlags::new(header.flags);
         let path = header.path;
-        let status = self.create_file0(ctx.msg.req_id(), path.clone(), opts, flags)?;
+        let (status, allow_first_block) =
+            if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let norm = check_tenant_path(&policy.root_prefix, &path, false)?;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                let existing = self.fs.file_status(&norm).ok();
+                let missing = if existing.is_some() {
+                    0
+                } else {
+                    tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+                };
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                let status = self.create_file0(ctx.msg.req_id(), norm.clone(), opts, flags)?;
+                let bytes_delta = match existing {
+                    Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
+                    None => status.len.max(0) as i128,
+                };
+                tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                let has_headroom = tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok();
+                (status, has_headroom)
+            } else {
+                (
+                    self.create_file0(ctx.msg.req_id(), path.clone(), opts, flags)?,
+                    true,
+                )
+            };
         let first_block = match header.first_block_client {
-            Some(client) if status.len == 0 => self.fs.alloc_first_block(
+            Some(client) if allow_first_block && status.len == 0 => self.fs.alloc_first_block(
                 &path,
                 status.id,
                 ProtoUtils::client_address_from_pb(client),
@@ -437,9 +568,46 @@ impl MasterHandler {
         ctx.set_audit(Some(audit_path), None);
 
         let path = header.path;
-        let file_blocks = self.open_file0(ctx.msg.req_id(), path.clone(), opts, flags)?;
+        let is_mutating = !flags.read_only() || flags.create() || flags.truncate();
+        let (file_blocks, allow_first_block) =
+            if let Some((tm, policy)) = self.active_tenant_context()? {
+                let norm = check_tenant_path(&policy.root_prefix, &path, false)?;
+                if !is_mutating {
+                    (self.open_file0(ctx.msg.req_id(), norm, opts, flags)?, false)
+                } else {
+                    if policy.read_only {
+                        return Err(FsError::read_only_msg(format!(
+                            "tenant '{}' is read-only",
+                            policy.tenant_id
+                        )));
+                    }
+                    let lock = tm.tenant_lock(&policy.tenant_id);
+                    let _guard = lock.lock();
+                    let existing = self.fs.file_status(&norm).ok();
+                    let missing = if existing.is_some() || !flags.create() {
+                        0
+                    } else {
+                        tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+                    };
+                    tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                    let blocks = self.open_file0(ctx.msg.req_id(), norm.clone(), opts, flags)?;
+                    let bytes_delta = match existing {
+                        Some(old) => blocks.status.len.max(0) as i128 - old.len.max(0) as i128,
+                        None => blocks.status.len.max(0) as i128,
+                    };
+                    tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                    let has_headroom = tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok();
+                    (blocks, has_headroom)
+                }
+            } else {
+                (
+                    self.open_file0(ctx.msg.req_id(), path.clone(), opts, flags)?,
+                    true,
+                )
+            };
         // Only an open that leaves the file empty is about to write block 0.
-        let wants_first_block = !flags.read_only()
+        let wants_first_block = allow_first_block
+            && !flags.read_only()
             && (flags.create() || flags.truncate())
             && file_blocks.status.len == 0
             && file_blocks.block_locs.is_empty();
@@ -492,9 +660,15 @@ impl MasterHandler {
         let header: GetFileStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let status = self
-            .fs
-            .file_status_by_id(header.path.as_str(), header.inode_id)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let norm = check_tenant_path(&policy.root_prefix, &header.path, true)?;
+            tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
+            norm
+        } else {
+            header.path
+        };
+
+        let status = self.fs.file_status_by_id(path.as_str(), header.inode_id)?;
         let rep_header = GetFileStatusResponse {
             status: ProtoUtils::file_status_to_pb(status),
         };
@@ -506,7 +680,13 @@ impl MasterHandler {
         let header: ExistsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let exists = self.fs.exists(&header.path)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &header.path, true)?
+        } else {
+            header.path
+        };
+
+        let exists = self.fs.exists(&path)?;
         let rep_header = ExistsResponse { exists };
         ctx.response(rep_header)
     }
@@ -557,10 +737,37 @@ impl MasterHandler {
     }
 
     pub fn retry_check_delete(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: DeleteRequest = ctx.parse_header()?;
+        let mut header: DeleteRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let res = self.delete0(ctx.msg.req_id(), header)?;
+        let res = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            header.path = norm.clone();
+            // Tenant deletes always purge directly rather than entering the
+            // cluster-wide /.Trash namespace, ensuring immediate quota reclaim.
+            header.skip_trash = Some(true);
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let before = self.fs.file_status(&norm).ok();
+            let res = self.delete0(ctx.msg.req_id(), header)?;
+            match before {
+                Some(st) if !st.is_dir && st.nlink <= 1 => {
+                    tm.apply_usage_delta_locked(&policy.tenant_id, -(st.len.max(0) as i128), -1);
+                }
+                _ => {
+                    let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+                }
+            }
+            res
+        } else {
+            self.delete0(ctx.msg.req_id(), header)?
+        };
         let trashed = res.trashed;
         let purge_pending = res.purge_pending;
         let rep_header = DeleteResponse {
@@ -680,8 +887,18 @@ impl MasterHandler {
     }
 
     pub fn retry_check_free(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: FreeRequest = ctx.parse_header()?;
+        let mut header: FreeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
+
+        if let Some((_, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            header.path = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+        }
 
         let res = self.free0(ctx.msg.req_id(), header)?;
         ctx.response(FreeResponse {
@@ -716,10 +933,29 @@ impl MasterHandler {
     }
 
     pub fn retry_check_rename(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: RenameRequest = ctx.parse_header()?;
+        let mut header: RenameRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.src.to_string()), Some(header.dst.to_string()));
 
-        let result = self.rename0(ctx.msg.req_id(), header)?;
+        let result = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            header.src = check_tenant_path(&policy.root_prefix, &header.src, false)?;
+            header.dst = check_tenant_path(&policy.root_prefix, &header.dst, false)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let dst_existed = self.fs.exists(&header.dst).unwrap_or(false);
+            let result = self.rename0(ctx.msg.req_id(), header)?;
+            if result && dst_existed {
+                let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+            }
+            result
+        } else {
+            self.rename0(ctx.msg.req_id(), header)?
+        };
         let rep_header = RenameResponse { result };
         ctx.response(rep_header)
     }
@@ -728,7 +964,13 @@ impl MasterHandler {
         let header: ListStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let list = Self::process_list_status(self.fs.clone(), header.path)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &header.path, true)?
+        } else {
+            header.path
+        };
+
+        let list = Self::process_list_status(self.fs.clone(), path)?;
         let res = list
             .into_iter()
             .map(ProtoUtils::file_status_to_pb)
@@ -746,6 +988,13 @@ impl MasterHandler {
         let header: GlobStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
+        let tenant_root = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_glob_pattern(&policy.root_prefix, &header.path)?;
+            Some(policy.root_prefix)
+        } else {
+            None
+        };
+
         let list = if header.entries_only.unwrap_or(false) {
             self.fs.glob_entries(&header.path)?
         } else {
@@ -753,6 +1002,12 @@ impl MasterHandler {
         };
         let res = list
             .into_iter()
+            .filter(|status| {
+                tenant_root
+                    .as_deref()
+                    .map(|root| is_within_root(root, &status.path))
+                    .unwrap_or(true)
+            })
             .map(ProtoUtils::file_status_to_pb)
             .collect();
 
@@ -765,31 +1020,75 @@ impl MasterHandler {
         let req: AddBlockRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let path = req.path;
-        let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
-        let commit_blocks = req
-            .commit_blocks
-            .into_iter()
-            .map(ProtoUtils::commit_block_from_pb)
-            .collect();
+        let located_block = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+            let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
+            let delta = proposed_len.saturating_sub(old_len);
+            tm.check_bytes_locked(&policy.tenant_id, delta, true)?;
 
-        let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-        let located_block = self.fs.add_block(
-            path,
-            req.inode_id,
-            client_addr,
-            commit_blocks,
-            req.exclude_workers,
-            req.file_len,
-            last_block,
-        )?;
+            let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+            let commit_blocks = req
+                .commit_blocks
+                .into_iter()
+                .map(ProtoUtils::commit_block_from_pb)
+                .collect();
+            let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+            let block = self.fs.add_block(
+                norm.clone(),
+                req.inode_id,
+                client_addr,
+                commit_blocks,
+                req.exclude_workers,
+                req.file_len,
+                last_block,
+            )?;
+            let new_len = self
+                .file_len_by_path_or_id(&norm, req.inode_id)
+                .max(proposed_len);
+            if new_len != old_len {
+                tm.apply_usage_delta_locked(
+                    &policy.tenant_id,
+                    new_len as i128 - old_len as i128,
+                    0,
+                );
+            }
+            block
+        } else {
+            let path = req.path;
+            let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+            let commit_blocks = req
+                .commit_blocks
+                .into_iter()
+                .map(ProtoUtils::commit_block_from_pb)
+                .collect();
+            let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+            self.fs.add_block(
+                path,
+                req.inode_id,
+                client_addr,
+                commit_blocks,
+                req.exclude_workers,
+                req.file_len,
+                last_block,
+            )?
+        };
         let rep_header = ProtoUtils::located_block_to_pb(located_block);
         ctx.response(rep_header)
     }
 
     // Complete_file internally determines whether it is a retry request.
     pub fn complete_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let req: CompleteFileRequest = ctx.parse_header()?;
+        let mut req: CompleteFileRequest = ctx.parse_header()?;
 
         let audit_path = if req.only_flush {
             format!("flush:{}", req.path)
@@ -799,7 +1098,37 @@ impl MasterHandler {
         ctx.set_audit(Some(audit_path), None);
 
         let return_file_blocks = req.return_file_blocks.unwrap_or(true);
-        let file_blocks = self.complete_file0(req, return_file_blocks)?;
+        let file_blocks = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+            req.path = norm.clone();
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+            let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
+            if proposed_len > old_len {
+                tm.check_bytes_locked(&policy.tenant_id, proposed_len - old_len, false)?;
+            }
+            let inode_id = req.inode_id;
+            let blocks = self.complete_file0(req, return_file_blocks)?;
+            let final_len = self.file_len_by_path_or_id(&norm, inode_id);
+            if final_len != old_len {
+                tm.apply_usage_delta_locked(
+                    &policy.tenant_id,
+                    final_len as i128 - old_len as i128,
+                    0,
+                );
+            }
+            blocks
+        } else {
+            self.complete_file0(req, return_file_blocks)?
+        };
         let rep_header = CompleteFileResponse {
             result: true,
             file_blocks: file_blocks.map(ProtoUtils::file_blocks_to_pb),
@@ -843,14 +1172,49 @@ impl MasterHandler {
         let header: CreateFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for (index, req) in header.requests.into_iter().enumerate() {
-            let opts = ProtoUtils::create_opts_from_pb(req.opts);
-            let flags = OpenFlags::new(req.flags);
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let mut normalized = Vec::with_capacity(header.requests.len());
+            for req in header.requests {
+                let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+                normalized.push((norm, req));
+            }
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            for (index, (norm, req)) in normalized.into_iter().enumerate() {
+                let opts = ProtoUtils::create_opts_from_pb(req.opts);
+                let flags = OpenFlags::new(req.flags);
+                let existing = self.fs.file_status(&norm).ok();
+                let missing = if existing.is_some() {
+                    0
+                } else {
+                    tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+                };
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                let unique_req_id = ctx.msg.req_id() + index as i64;
+                let status = self.create_file0(unique_req_id, norm, opts, flags)?;
+                let bytes_delta = match existing {
+                    Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
+                    None => status.len.max(0) as i128,
+                };
+                tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                results.push(status);
+            }
+        } else {
+            for (index, req) in header.requests.into_iter().enumerate() {
+                let opts = ProtoUtils::create_opts_from_pb(req.opts);
+                let flags = OpenFlags::new(req.flags);
 
-            // Generate unique req_id for each file in batch
-            let unique_req_id = ctx.msg.req_id() + index as i64;
-            let status = self.create_file0(unique_req_id, req.path, opts, flags)?;
-            results.push(status);
+                // Generate unique req_id for each file in batch
+                let unique_req_id = ctx.msg.req_id() + index as i64;
+                let status = self.create_file0(unique_req_id, req.path, opts, flags)?;
+                results.push(status);
+            }
         }
 
         let rep_header = CreateFilesBatchResponse {
@@ -865,26 +1229,76 @@ impl MasterHandler {
     pub fn add_blocks_batch(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: AddBlocksBatchRequest = ctx.parse_header()?;
         let mut results = Vec::with_capacity(header.requests.len());
-        for req in header.requests {
-            let path = req.path;
-            let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
-            let commit_blocks = req
-                .commit_blocks
-                .into_iter()
-                .map(ProtoUtils::commit_block_from_pb)
-                .collect();
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let mut normalized = Vec::with_capacity(header.requests.len());
+            for req in header.requests {
+                let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+                tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+                normalized.push((norm, req));
+            }
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            for (norm, req) in normalized {
+                let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+                let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
+                let delta = proposed_len.saturating_sub(old_len);
+                tm.check_bytes_locked(&policy.tenant_id, delta, true)?;
+                let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+                let commit_blocks = req
+                    .commit_blocks
+                    .into_iter()
+                    .map(ProtoUtils::commit_block_from_pb)
+                    .collect();
+                let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+                let located_block = self.fs.add_block(
+                    norm.clone(),
+                    req.inode_id,
+                    client_addr,
+                    commit_blocks,
+                    req.exclude_workers,
+                    req.file_len,
+                    last_block,
+                )?;
+                let new_len = self
+                    .file_len_by_path_or_id(&norm, req.inode_id)
+                    .max(proposed_len);
+                if new_len != old_len {
+                    tm.apply_usage_delta_locked(
+                        &policy.tenant_id,
+                        new_len as i128 - old_len as i128,
+                        0,
+                    );
+                }
+                results.push(ProtoUtils::located_block_to_pb(located_block));
+            }
+        } else {
+            for req in header.requests {
+                let path = req.path;
+                let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+                let commit_blocks = req
+                    .commit_blocks
+                    .into_iter()
+                    .map(ProtoUtils::commit_block_from_pb)
+                    .collect();
 
-            let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-            let located_block = self.fs.add_block(
-                path,
-                req.inode_id,
-                client_addr,
-                commit_blocks,
-                req.exclude_workers,
-                req.file_len,
-                last_block,
-            )?;
-            results.push(ProtoUtils::located_block_to_pb(located_block));
+                let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+                let located_block = self.fs.add_block(
+                    path,
+                    req.inode_id,
+                    client_addr,
+                    commit_blocks,
+                    req.exclude_workers,
+                    req.file_len,
+                    last_block,
+                )?;
+                results.push(ProtoUtils::located_block_to_pb(located_block));
+            }
         }
 
         let rep_header = AddBlocksBatchResponse { blocks: results };
@@ -895,9 +1309,52 @@ impl MasterHandler {
         let header: CompleteFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for req in header.requests {
-            let result = self.complete_file0(req, false).is_ok();
-            results.push(result);
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let mut normalized = Vec::with_capacity(header.requests.len());
+            for mut req in header.requests {
+                let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+                tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+                req.path = norm.clone();
+                normalized.push((norm, req));
+            }
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            for (norm, req) in normalized {
+                let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+                let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
+                if proposed_len > old_len
+                    && tm
+                        .check_bytes_locked(&policy.tenant_id, proposed_len - old_len, false)
+                        .is_err()
+                {
+                    results.push(false);
+                    continue;
+                }
+                let inode_id = req.inode_id;
+                let ok = self.complete_file0(req, false).is_ok();
+                if ok {
+                    let final_len = self.file_len_by_path_or_id(&norm, inode_id);
+                    if final_len != old_len {
+                        tm.apply_usage_delta_locked(
+                            &policy.tenant_id,
+                            final_len as i128 - old_len as i128,
+                            0,
+                        );
+                    }
+                }
+                results.push(ok);
+            }
+        } else {
+            for req in header.requests {
+                let result = self.complete_file0(req, false).is_ok();
+                results.push(result);
+            }
         }
 
         let rep_header = CompleteFilesBatchResponse { results };
@@ -908,7 +1365,13 @@ impl MasterHandler {
         let req: GetBlockLocationsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let blocks = self.get_block_locations_for_read(&req.path)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &req.path, false)?
+        } else {
+            req.path
+        };
+
+        let blocks = self.get_block_locations_for_read(&path)?;
         let rep_header = GetBlockLocationsResponse {
             blocks: ProtoUtils::file_blocks_to_pb(blocks),
         };
@@ -919,7 +1382,13 @@ impl MasterHandler {
         let req: GetFileBlockDetailsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let details = Self::process_get_file_block_details(self.fs.clone(), req.path)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &req.path, false)?
+        } else {
+            req.path
+        };
+
+        let details = Self::process_get_file_block_details(self.fs.clone(), path)?;
         ctx.response(ProtoUtils::file_block_details_to_pb(details))
     }
 
@@ -974,7 +1443,26 @@ impl MasterHandler {
                 self.metrics,
             )?;
         }
-        let info = Self::process_get_filesystem_info(self.fs.clone())?;
+        let info = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let usage = tm.cached_usage(&policy.tenant_id).unwrap_or_default();
+            let capacity = policy.max_bytes.min(i64::MAX as u64) as i64;
+            let fs_used = usage.used_bytes.min(i64::MAX as u64) as i64;
+            let available = policy
+                .max_bytes
+                .saturating_sub(usage.used_bytes)
+                .min(i64::MAX as u64) as i64;
+            FilesystemInfo {
+                capacity,
+                available,
+                fs_used,
+                allocatable_capacity: capacity,
+                allocatable_available: available,
+                inode_file_num: usage.used_inodes.min(i64::MAX as u64) as i64,
+                ..Default::default()
+            }
+        } else {
+            Self::process_get_filesystem_info(self.fs.clone())?
+        };
         let rep_header = Self::build_filesystem_info_response(info, &self.master_compatibility);
         ctx.response(rep_header)
     }
@@ -1471,7 +1959,12 @@ impl MasterHandler {
         let request: GetMountInfoRequest = ctx.parse_header()?;
         ctx.set_audit(Some(request.path.to_string()), None);
 
-        let path = Path::from_str(request.path)?;
+        let raw_path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &request.path, true)?
+        } else {
+            request.path
+        };
+        let path = Path::from_str(raw_path)?;
         let ret = self
             .mount_manager
             .get_mount_info(&path)?
@@ -1485,9 +1978,18 @@ impl MasterHandler {
     fn get_mount_table(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let _: GetMountTableRequest = ctx.parse_header()?;
         let table = self.mount_manager.get_mount_table()?;
+        let tenant_root = self
+            .active_tenant_context()?
+            .map(|(_, policy)| policy.root_prefix);
 
         let mount_table: Vec<MountInfoProto> = table
             .into_iter()
+            .filter(|info| {
+                tenant_root
+                    .as_deref()
+                    .map(|root| is_within_root(root, &info.cv_path))
+                    .unwrap_or(true)
+            })
             .map(|info| ProtoUtils::mount_info_to_pb(self.sanitize_mount_info_for_rpc(info)))
             .collect();
         let rep_header = GetMountTableResponse { mount_table };
@@ -1502,8 +2004,20 @@ impl MasterHandler {
         let header: SetAttrRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            check_tenant_path(&policy.root_prefix, &header.path, false)?
+        } else {
+            header.path
+        };
+
         let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(header.path, opts)?;
+        let status = self.fs.set_attr(path, opts)?;
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -1521,14 +2035,39 @@ impl MasterHandler {
             return ctx.response(SymlinkResponse::default());
         }
 
-        self.fs.symlink_with_owner_group(
-            &header.target,
-            &header.link,
-            header.force,
-            header.mode,
-            header.owner,
-            header.group,
-        )?;
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm_link = check_tenant_path(&policy.root_prefix, &header.link, false)?;
+            check_tenant_symlink_target(&policy.root_prefix, &norm_link, &header.target)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            if !self.fs.exists(&norm_link)? {
+                tm.check_inodes_locked(&policy.tenant_id, 1)?;
+            }
+            self.fs.symlink_with_owner_group(
+                &header.target,
+                &norm_link,
+                header.force,
+                header.mode,
+                header.owner,
+                header.group,
+            )?;
+            let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+        } else {
+            self.fs.symlink_with_owner_group(
+                &header.target,
+                &header.link,
+                header.force,
+                header.mode,
+                header.owner,
+                header.group,
+            )?;
+        }
 
         ctx.response(SymlinkResponse::default())
     }
@@ -1646,7 +2185,23 @@ impl MasterHandler {
             return ctx.response(LinkResponse::default());
         }
 
-        self.fs.link(&header.src_path, &header.dst_path)?;
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let src = check_tenant_path(&policy.root_prefix, &header.src_path, false)?;
+            let dst = check_tenant_path(&policy.root_prefix, &header.dst_path, false)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            tm.check_inodes_locked(&policy.tenant_id, 1)?;
+            self.fs.link(&src, &dst)?;
+            tm.apply_usage_delta_locked(&policy.tenant_id, 0, 1);
+        } else {
+            self.fs.link(&header.src_path, &header.dst_path)?;
+        }
 
         ctx.response(LinkResponse::default())
     }
@@ -1655,11 +2210,36 @@ impl MasterHandler {
         let header: FileResizeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let file_blocks = self.fs.resize_by_id(
-            &header.path,
-            header.inode_id,
-            ProtoUtils::file_alloc_opts_from_pb(header.opts),
-        )?;
+        let opts = ProtoUtils::file_alloc_opts_from_pb(header.opts);
+        let file_blocks = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let old_len = self.file_len_by_path_or_id(&norm, header.inode_id);
+            let target_len = opts.len.max(0) as u64;
+            if target_len > old_len {
+                tm.check_bytes_locked(&policy.tenant_id, target_len - old_len, false)?;
+            }
+            let blocks = self.fs.resize_by_id(&norm, header.inode_id, opts)?;
+            let final_len = blocks.status.len.max(0) as u64;
+            if final_len != old_len {
+                tm.apply_usage_delta_locked(
+                    &policy.tenant_id,
+                    final_len as i128 - old_len as i128,
+                    0,
+                );
+            }
+            blocks
+        } else {
+            self.fs.resize_by_id(&header.path, header.inode_id, opts)?
+        };
         let rep_header = FileResizeResponse {
             file_blocks: ProtoUtils::file_blocks_to_pb(file_blocks),
         };
@@ -1670,8 +2250,22 @@ impl MasterHandler {
         let header: AssignWorkerRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
+            norm
+        } else {
+            header.path
+        };
+
         let block = self.fs.assign_worker_by_id(
-            &header.path,
+            &path,
             header.inode_id,
             ProtoUtils::extend_block_from_pb(header.block),
             ProtoUtils::client_address_from_pb(header.client_address),
@@ -1688,7 +2282,13 @@ impl MasterHandler {
         let lock = ProtoUtils::file_lock_from_pb(header.lock);
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let conflict = self.fs.get_lock(header.path, lock)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &header.path, false)?
+        } else {
+            header.path
+        };
+
+        let conflict = self.fs.get_lock(path, lock)?;
         let rep_header = GetLockResponse {
             conflict: conflict.map(ProtoUtils::file_lock_to_pb),
         };
@@ -1705,7 +2305,19 @@ impl MasterHandler {
         );
         ctx.set_audit(Some(audit), None);
 
-        let conflict = self.fs.set_lock(header.path, lock)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            check_tenant_path(&policy.root_prefix, &header.path, false)?
+        } else {
+            header.path
+        };
+
+        let conflict = self.fs.set_lock(path, lock)?;
         let rep_header = SetLockResponse {
             conflict: conflict.map(ProtoUtils::file_lock_to_pb),
         };
@@ -1721,7 +2333,13 @@ impl MasterHandler {
         let audit_path = format!("{}[{}]", header.path, opts);
         ctx.set_audit(Some(audit_path), None);
 
-        let mut page = self.fs.list_options(header.path, opts)?;
+        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_path(&policy.root_prefix, &header.path, true)?
+        } else {
+            header.path
+        };
+
+        let mut page = self.fs.list_options(path, opts)?;
         let res = page
             .take()
             .into_iter()
@@ -1869,6 +2487,13 @@ impl MessageHandler for MasterHandler {
         let code = RpcCode::from(msg.code());
 
         self.record_rpc_queue_duration(ctx);
+
+        // Enforce multi-tenant RPC gate before both follower and leader dispatch.
+        if let Err(err) = self.check_tenant_rpc_allowed(code, ctx) {
+            let res: FsResult<Message> = Err(err);
+            self.record_rpc_observability(ctx, &res);
+            return Ok(msg.error_ext(&res.unwrap_err()));
+        }
 
         // Unified processing of all RPC requests (standby NotLeader uses the same
         // observability + error_ext conversion path as async_handle).
@@ -2047,6 +2672,12 @@ impl MessageHandler for MasterHandler {
         let mut rpc_context = RpcContext::new(&msg);
         let ctx = &mut rpc_context;
         let code = RpcCode::from(msg.code());
+
+        if let Err(err) = self.check_tenant_rpc_allowed(code, ctx) {
+            let res: FsResult<Message> = Err(err);
+            self.record_rpc_observability(ctx, &res);
+            return Ok(msg.error_ext(&res.unwrap_err()));
+        }
 
         let res = if !self.fs.master_monitor.is_active() {
             if Self::is_follower_read_candidate(code) {
@@ -4237,7 +4868,22 @@ pub(crate) mod read_cache_tests {
             .add_property("s3.credentials.secret", "SECRET_PRIV_VAL")
             .build();
         mount_manager
-            .mount(None, "/priv-mnt", "s3://bucket/prefix", &opts)
+            .mount(None, "/tenants/a/priv-mnt", "s3://bucket/prefix", &opts)
+            .unwrap();
+        let tenant_manager = Arc::new(TenantManager::new(
+            fs.clone(),
+            curvine_rpc::security::AuthRegistry::disabled(),
+        ));
+        tenant_manager
+            .upsert_tenant(crate::master::UpsertTenantRequest {
+                tenant_id: "a".to_string(),
+                root_prefix: Some("/tenants/a".to_string()),
+                max_bytes: 1024 * 1024,
+                max_inodes: 100,
+                read_only: false,
+                suspended: false,
+                token: Some("tok-a".to_string()),
+            })
             .unwrap();
         let executor = Arc::new(GroupExecutor::new("test-priv-ctrl", 1, 16));
 
@@ -4259,7 +4905,8 @@ pub(crate) mod read_cache_tests {
                 manager.clone(),
                 rt.clone(),
                 metrics,
-            );
+            )
+            .with_tenant_manager(Some(tenant_manager.clone()));
             let msg = Builder::new_rpc(RpcCode::GetMountTable)
                 .proto_header(GetMountTableRequest::default())
                 .build();
