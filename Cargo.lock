@@ -2734,8 +2734,13 @@ dependencies = [
  "num_enum",
  "once_cell",
  "prost 0.11.9",
+ "rustls 0.23.35",
+ "rustls-pemfile 2.2.0",
+ "serde",
  "socket2 0.6.7",
+ "subtle",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-util",
 ]
 
@@ -3152,10 +3157,13 @@ dependencies = [
  "curvine-net",
  "curvine-rpc",
  "curvine-runtime",
+ "hyper 1.13.1",
+ "hyper-util",
  "log",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tower",
  "tower-http 0.6.8",
 ]
@@ -3192,6 +3200,8 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "prost 0.11.9",
+ "reqwest 0.11.27",
+ "serde",
  "serde_json",
  "tokio",
 ]

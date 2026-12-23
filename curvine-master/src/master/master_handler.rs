@@ -2490,9 +2490,10 @@ impl MessageHandler for MasterHandler {
 
         // Enforce multi-tenant RPC gate before both follower and leader dispatch.
         if let Err(err) = self.check_tenant_rpc_allowed(code, ctx) {
+            let reply = msg.error_ext(&err);
             let res: FsResult<Message> = Err(err);
             self.record_rpc_observability(ctx, &res);
-            return Ok(msg.error_ext(&res.unwrap_err()));
+            return Ok(reply);
         }
 
         // Unified processing of all RPC requests (standby NotLeader uses the same
@@ -2674,9 +2675,10 @@ impl MessageHandler for MasterHandler {
         let code = RpcCode::from(msg.code());
 
         if let Err(err) = self.check_tenant_rpc_allowed(code, ctx) {
+            let reply = msg.error_ext(&err);
             let res: FsResult<Message> = Err(err);
             self.record_rpc_observability(ctx, &res);
-            return Ok(msg.error_ext(&res.unwrap_err()));
+            return Ok(reply);
         }
 
         let res = if !self.fs.master_monitor.is_active() {

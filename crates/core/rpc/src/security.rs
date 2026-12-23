@@ -23,8 +23,10 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, BufReader};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -69,12 +71,18 @@ impl AuthPrincipal {
     }
 }
 
+pub type RemoteTokenVerifier =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<AuthIdentity>> + Send>> + Send + Sync>;
+
 /// Dynamic, thread-safe authentication registry supporting constant-time token
-/// verification and live tenant credential upsert/revocation without restart.
+/// verification, optional async remote verification (e.g. Worker -> Master for
+/// dynamically provisioned tenant tokens), and live tenant credential
+/// upsert/revocation without restart.
 #[derive(Clone, Default)]
 pub struct AuthRegistry {
     enabled: bool,
     principals: Arc<RwLock<Vec<AuthPrincipal>>>,
+    remote_verifier: Option<RemoteTokenVerifier>,
 }
 
 impl fmt::Debug for AuthRegistry {
@@ -83,6 +91,7 @@ impl fmt::Debug for AuthRegistry {
         f.debug_struct("AuthRegistry")
             .field("enabled", &self.enabled)
             .field("principal_count", &count)
+            .field("has_remote_verifier", &self.remote_verifier.is_some())
             .finish()
     }
 }
@@ -92,6 +101,7 @@ impl AuthRegistry {
         Self {
             enabled: false,
             principals: Arc::new(RwLock::new(Vec::new())),
+            remote_verifier: None,
         }
     }
 
@@ -99,7 +109,13 @@ impl AuthRegistry {
         Self {
             enabled: true,
             principals: Arc::new(RwLock::new(principals)),
+            remote_verifier: None,
         }
+    }
+
+    pub fn with_remote_verifier(mut self, verifier: RemoteTokenVerifier) -> Self {
+        self.remote_verifier = Some(verifier);
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -133,6 +149,22 @@ impl AuthRegistry {
         matched
     }
 
+    /// Verify against local constant-time principals first, then fall back to
+    /// the optional async remote verifier (e.g. Worker verifying a live tenant
+    /// token with Master).
+    pub async fn verify_token_async(&self, candidate: &str) -> Option<AuthIdentity> {
+        if candidate.is_empty() || candidate.len() > RPC_AUTH_MAX_TOKEN_LEN {
+            return None;
+        }
+        if let Some(identity) = self.verify_token(candidate) {
+            return Some(identity);
+        }
+        if let Some(verifier) = &self.remote_verifier {
+            return verifier(candidate.to_string()).await;
+        }
+        None
+    }
+
     /// Insert or replace a principal (matched by `principal` name).
     pub fn upsert_principal(&self, principal: AuthPrincipal) -> IOResult<()> {
         if principal.token.is_empty() || principal.token.len() > RPC_AUTH_MAX_TOKEN_LEN {
@@ -147,12 +179,10 @@ impl AuthRegistry {
                 "tenant principal must specify tenant_id",
             )));
         }
-        let mut guard = self.principals.write().map_err(|_| {
-            IOError::new(io::Error::new(
-                io::ErrorKind::Other,
-                "auth registry lock poisoned",
-            ))
-        })?;
+        let mut guard = self
+            .principals
+            .write()
+            .map_err(|_| IOError::new(io::Error::other("auth registry lock poisoned")))?;
         if let Some(existing) = guard
             .iter_mut()
             .find(|p| p.principal == principal.principal)
@@ -166,12 +196,10 @@ impl AuthRegistry {
 
     /// Immediately revoke all tokens bound to `tenant_id`.
     pub fn revoke_tenant(&self, tenant_id: &str) -> IOResult<usize> {
-        let mut guard = self.principals.write().map_err(|_| {
-            IOError::new(io::Error::new(
-                io::ErrorKind::Other,
-                "auth registry lock poisoned",
-            ))
-        })?;
+        let mut guard = self
+            .principals
+            .write()
+            .map_err(|_| IOError::new(io::Error::other("auth registry lock poisoned")))?;
         let before = guard.len();
         guard.retain(|p| p.tenant_id.as_deref() != Some(tenant_id));
         Ok(before.saturating_sub(guard.len()))
@@ -391,7 +419,7 @@ where
                 "RPC authentication token must be valid UTF-8",
             ))
         })?;
-        match auth.verify_token(token) {
+        match auth.verify_token_async(token).await {
             Some(identity) => {
                 stream.write_all(&RPC_AUTH_OK).await?;
                 stream.flush().await?;

@@ -1,0 +1,84 @@
+# Production deployment stack for Runix FS Cloud Service (AWS Marketplace SaaS).
+#
+# Network security boundary:
+# - Only `proxy` listens publicly on 443 (`fs.runixcloud.io`), forwarding ONLY
+#   `/marketplace/register`, `/api/*`, and `/health/live` to `controlplane`.
+# - `runixfs-master` Web Admin (`:9001`) stays strictly on the private internal
+#   Docker network and requires Admin Bearer authentication + TLS.
+# - `runixfs-master` RPC (`:8995`) and `runixfs-worker` (`:8997`) enforce
+#   constant-time token auth, optional rustls TLS/mTLS, and per-tenant
+#   namespace isolation + hard byte/inode quotas.
+
+services:
+  runixfs-master:
+    image: ${RUNIXFS_IMAGE:-ghcr.io/runix-lab/runix-fs:latest}
+    command: ["curvine-server", "--service", "master", "--conf", "/etc/runixfs/runix-enterprise.toml"]
+    restart: unless-stopped
+    volumes:
+      - /etc/runixfs:/etc/runixfs:ro
+      - runixfs_meta:/var/lib/runixfs/meta
+      - runixfs_journal:/var/lib/runixfs/journal
+    networks:
+      - runixfs_internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/etc/runixfs/tls/ca.crt", "https://127.0.0.1:9001/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  runixfs-worker:
+    image: ${RUNIXFS_IMAGE:-ghcr.io/runix-lab/runix-fs:latest}
+    command: ["curvine-server", "--service", "worker", "--conf", "/etc/runixfs/runix-enterprise.toml"]
+    restart: unless-stopped
+    depends_on:
+      runixfs-master:
+        condition: service_healthy
+    volumes:
+      - /etc/runixfs:/etc/runixfs:ro
+      - runixfs_data:/var/lib/runixfs/data
+    networks:
+      - runixfs_internal
+
+  controlplane:
+    image: ${RUNIXFS_CONTROLPLANE_IMAGE:-ghcr.io/runix-lab/runix-fs-controlplane:latest}
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    environment:
+      RUNIXFS_SELLER_ACCOUNT: "712565469991"
+      RUNIXFS_PRODUCT_ID: "prod-xw6kihs3wveu2"
+      RUNIXFS_PRODUCT_CODE: "m9i25gk20n1l4tvuild27fwd"
+      RUNIXFS_PUBLIC_ORIGIN: "https://fs.runixcloud.io"
+      RUNIXFS_MASTER_ADMIN_URL: "https://runixfs-master:9001"
+      RUNIXFS_MASTER_CA_FILE: "/etc/runixfs/tls/ca.crt"
+      RUNIXFS_METERING_DB: "/var/lib/runixfs-cp/marketplace.db"
+    env_file:
+      - /etc/runixfs/controlplane.env
+    volumes:
+      - /etc/runixfs/tls/ca.crt:/etc/runixfs/tls/ca.crt:ro
+      - runixfs_cp_state:/var/lib/runixfs-cp
+    networks:
+      - runixfs_internal
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - controlplane
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx-fs-runixcloud.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    networks:
+      - runixfs_internal
+
+volumes:
+  runixfs_meta:
+  runixfs_journal:
+  runixfs_data:
+  runixfs_cp_state:
+
+networks:
+  runixfs_internal:
+    driver: bridge

@@ -118,6 +118,9 @@ pub struct MasterRouterHandler {
     /// Enterprise multi-tenant policy & quota manager (optional in standalone
     /// unit tests that do not construct a full `Master`).
     tenant_manager: Option<Arc<TenantManager>>,
+    /// Live shared authentication registry used by internal Worker->Master
+    /// token verification (`POST /api/internal/auth/verify`).
+    auth_registry: curvine_rpc::security::AuthRegistry,
 }
 
 impl MasterRouterHandler {
@@ -172,11 +175,20 @@ impl MasterRouterHandler {
             render_lock: Arc::new(Mutex::new(())),
             transfer,
             tenant_manager: None,
+            auth_registry: curvine_rpc::security::AuthRegistry::disabled(),
         }
     }
 
     pub fn with_tenant_manager(mut self, tenant_manager: Option<Arc<TenantManager>>) -> Self {
         self.tenant_manager = tenant_manager;
+        self
+    }
+
+    pub fn with_auth_registry(
+        mut self,
+        auth_registry: curvine_rpc::security::AuthRegistry,
+    ) -> Self {
+        self.auth_registry = auth_registry;
         self
     }
 
@@ -1273,6 +1285,7 @@ impl RouterHandler for MasterRouterHandler {
                 "/api/admin/tenants/:tenant_id/resume",
                 post(admin_resume_tenant),
             )
+            .route("/api/internal/auth/verify", post(internal_verify_token))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -1292,7 +1305,14 @@ impl RouterHandler for MasterRouterHandler {
 
 async fn require_admin_when_authenticated(req: Request, next: Next) -> Response {
     if let Some(identity) = req.extensions().get::<curvine_net::net::AuthIdentity>() {
-        if identity.role != curvine_net::net::AuthRole::Admin {
+        let allowed = match identity.role {
+            curvine_net::net::AuthRole::Admin => true,
+            curvine_net::net::AuthRole::Worker => {
+                *req.method() == Method::POST && req.uri().path() == "/api/internal/auth/verify"
+            }
+            curvine_net::net::AuthRole::Tenant => false,
+        };
+        if !allowed {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({
@@ -1304,6 +1324,43 @@ async fn require_admin_when_authenticated(req: Request, next: Next) -> Response 
         }
     }
     next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct VerifyTokenBody {
+    token: String,
+}
+
+async fn internal_verify_token(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(body): Json<VerifyTokenBody>,
+) -> Response {
+    let Some(identity) = instance.auth_registry.verify_token(&body.token) else {
+        return (StatusCode::OK, Json(json!({ "valid": false }))).into_response();
+    };
+    if identity.role == curvine_net::net::AuthRole::Tenant {
+        let active = identity
+            .tenant_id
+            .as_deref()
+            .and_then(|tid| {
+                instance
+                    .tenant_manager
+                    .as_ref()
+                    .map(|tm| tm.active_policy(tid).is_ok())
+            })
+            .unwrap_or(false);
+        if !active {
+            return (StatusCode::OK, Json(json!({ "valid": false }))).into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "valid": true,
+            "identity": identity,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Default, Deserialize)]
@@ -1625,6 +1682,7 @@ worker_num{tag=\"lost\"} 1
             render_lock: Arc::new(Mutex::new(())),
             transfer: None,
             tenant_manager: None,
+            auth_registry: curvine_rpc::security::AuthRegistry::disabled(),
         }
     }
 

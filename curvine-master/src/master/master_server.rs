@@ -178,6 +178,7 @@ impl WebHandlerService for MasterService {
             self.rt.clone(),
         )
         .with_tenant_manager(Some(self.tenant_manager.clone()))
+        .with_auth_registry(self.auth_registry.clone())
     }
 }
 

@@ -25,7 +25,7 @@ use std::fmt;
 /// All secret fields (`admin_token`, `worker_token`, `client_auth_token`,
 /// `principals`) carry `#[serde(skip_serializing)]` and redacted `Debug`
 /// output so they are never leaked via `GET /api/config` or startup logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConf {
     /// Master switch requiring token authentication on RPC endpoints.
@@ -70,33 +70,6 @@ pub struct SecurityConf {
     /// Optional client certificate/key pair for mTLS.
     pub client_tls_cert_path: Option<String>,
     pub client_tls_key_path: Option<String>,
-}
-
-impl Default for SecurityConf {
-    fn default() -> Self {
-        Self {
-            auth_enabled: false,
-            web_auth_enabled: false,
-            admin_token: None,
-            worker_token: None,
-            principals: Vec::new(),
-            tls_enabled: false,
-            tls_cert_path: None,
-            tls_key_path: None,
-            tls_ca_path: None,
-            tls_require_client_cert: false,
-            web_tls_enabled: false,
-            web_tls_cert_path: None,
-            web_tls_key_path: None,
-            web_tls_ca_path: None,
-            web_tls_require_client_cert: false,
-            client_auth_token: None,
-            client_tls_ca_path: None,
-            client_tls_server_name: None,
-            client_tls_cert_path: None,
-            client_tls_key_path: None,
-        }
-    }
 }
 
 impl fmt::Debug for SecurityConf {
@@ -348,7 +321,7 @@ mod tests {
         let unknown = audit_unknown_keys(raw).unwrap();
         assert!(unknown.is_empty(), "unknown security keys: {unknown:?}");
 
-        let mut conf: ClusterConf = toml::from_str(raw).unwrap();
+        let conf: ClusterConf = toml::from_str(raw).unwrap();
         conf.security.validate().unwrap();
 
         let serialized = conf.to_pretty_toml().unwrap();
@@ -398,5 +371,26 @@ mod tests {
             tenant_id: None,
         });
         assert!(tenant_without_id.validate().is_err());
+    }
+
+    #[test]
+    fn enterprise_sample_config_audits_clean_and_validates() {
+        let path = format!(
+            "{}/../../../etc/runix-enterprise.toml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let raw = std::fs::read_to_string(&path).expect("read etc/runix-enterprise.toml");
+        let unknown = audit_unknown_keys(&raw).expect("enterprise template must parse");
+        assert!(
+            unknown.is_empty(),
+            "etc/runix-enterprise.toml has unrecognized keys: {unknown:?}"
+        );
+        let conf = ClusterConf::from(&path).expect("enterprise template must validate");
+        assert!(conf.security.auth_enabled);
+        assert!(conf.security.web_auth_enabled);
+        assert!(conf.master.redact_mount_secrets_in_rpc);
+        assert!(!conf.master.rocksdb.disable_wal);
+        let printed = conf.to_pretty_toml().unwrap();
+        assert!(!printed.contains("REPLACE_WITH_64_HEX_ADMIN_TOKEN"));
     }
 }

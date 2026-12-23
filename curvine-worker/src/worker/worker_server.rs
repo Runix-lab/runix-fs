@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab wired async Worker->Master dynamic token
+// verification for live multi-tenant credentials when RPC auth is enabled,
+// 2026-12-23.
 use crate::worker::block::{BlockActor, BlockActorConfig, BlockStore};
 use crate::worker::handler::{ConnectionPeer, WorkerHandler, WorkerRouterHandler};
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
@@ -260,7 +263,13 @@ impl Worker {
         conf.print();
 
         let block_store = service.store.clone();
-        let rpc_server = RpcServer::with_rt(rt.clone(), conf.worker_server_conf(), service.clone());
+        let mut worker_rpc_conf = conf.worker_server_conf();
+        if conf.security.rpc_auth_enabled() {
+            if let Some(verifier) = Self::build_master_token_verifier(&conf)? {
+                worker_rpc_conf.auth = worker_rpc_conf.auth.with_remote_verifier(verifier);
+            }
+        }
+        let rpc_server = RpcServer::with_rt(rt.clone(), worker_rpc_conf, service.clone());
 
         let web_server = WebServer::with_rt(rt.clone(), conf.worker_web_conf(), service.clone());
 
@@ -391,6 +400,107 @@ impl Worker {
             .as_ref()
             .expect("worker rpc server must be initialized")
             .service()
+    }
+
+    fn build_master_token_verifier(
+        conf: &ClusterConf,
+    ) -> CommonResult<Option<curvine_rpc::security::RemoteTokenVerifier>> {
+        let auth_token = conf
+            .security
+            .worker_token
+            .as_deref()
+            .or(conf.security.client_auth_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(worker_token) = auth_token else {
+            return Ok(None);
+        };
+
+        let scheme = if conf.security.web_tls_enabled {
+            "https"
+        } else {
+            "http"
+        };
+        let web_port = conf.master.web_port;
+        let mut endpoints = Vec::new();
+        for addr in &conf.client.master_addrs {
+            let url = format!(
+                "{scheme}://{}:{web_port}/api/internal/auth/verify",
+                addr.hostname
+            );
+            if !endpoints.contains(&url) {
+                endpoints.push(url);
+            }
+        }
+        let primary = format!(
+            "{scheme}://{}:{web_port}/api/internal/auth/verify",
+            conf.master.hostname
+        );
+        if !endpoints.contains(&primary) {
+            endpoints.push(primary);
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(3));
+        if let Some(ca_path) = conf
+            .security
+            .client_tls_ca_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pem = std::fs::read(ca_path)?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| CommonError::from(format!("invalid CA cert '{ca_path}': {e}")))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| CommonError::from(format!("failed to build auth verify client: {e}")))?;
+        let endpoints = Arc::new(endpoints);
+        let worker_token = Arc::new(worker_token);
+
+        #[derive(serde::Deserialize)]
+        struct VerifyResp {
+            valid: bool,
+            #[serde(default)]
+            identity: Option<curvine_net::net::AuthIdentity>,
+        }
+
+        let verifier: curvine_rpc::security::RemoteTokenVerifier =
+            Arc::new(move |candidate: String| {
+                let client = client.clone();
+                let endpoints = endpoints.clone();
+                let worker_token = worker_token.clone();
+                Box::pin(async move {
+                    let body = serde_json::json!({ "token": candidate });
+                    for url in endpoints.iter() {
+                        let resp = match client
+                            .post(url)
+                            .header("Authorization", format!("Bearer {}", worker_token))
+                            .json(&body)
+                            .send()
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(_) => continue,
+                        };
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        if let Ok(parsed) = resp.json::<VerifyResp>().await {
+                            return if parsed.valid { parsed.identity } else { None };
+                        }
+                    }
+                    None
+                })
+            });
+
+        Ok(Some(verifier))
     }
 }
 
