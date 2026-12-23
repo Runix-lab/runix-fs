@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added MountInfo::strip_sensitive_properties
+// and additional private_key/keytab sensitivity checks, 2026-12-23.
 use crate::state::{CreateFileOpts, CreateFileOptsBuilder, StoragePolicy, StorageType, TtlAction};
 use crate::{ClientConfDefaults, CurvinePath};
 use curvine_codec::{CodecError, CodecResult, Decode, Encode, Reader, Writer};
@@ -586,6 +588,19 @@ impl MountInfo {
             bind_sub_path: (!sub_path.is_empty()).then_some(sub_path),
         })
     }
+
+    /// Remove sensitive credential/secret keys from `properties` while retaining
+    /// non-secret structural metadata (region, endpoint, role ARN, etc.).
+    ///
+    /// Used by the master RPC surface when `redact_mount_secrets_in_rpc` is
+    /// enabled so non-privileged clients cannot harvest UFS credentials over
+    /// `GetMountTable` / `GetMountInfo` and never receive literal `"******"`
+    /// placeholder strings as signing keys.
+    pub fn strip_sensitive_properties(mut self) -> Self {
+        self.properties
+            .retain(|key, _| !is_sensitive_config_key(key));
+        self
+    }
 }
 
 /// Whether a mount property key names a secret that read APIs and the CLI must
@@ -623,6 +638,8 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         // Credential values consumed by the OpenDAL adapter that do not match the
         // generic patterns above.
         || key.contains("api_key")
+        || key.contains("private_key")
+        || key.contains("keytab")
         || key.ends_with(".service_account")
         || key.ends_with(".account_key")
 }
@@ -1527,6 +1544,75 @@ mod tests {
         for raw in [2u8, 100, 255] {
             assert!(AccessMode::decode(&mut Reader::new(&[raw], 1).unwrap()).is_err());
             assert!(WriteType::decode(&mut Reader::new(&[raw], 1).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn strip_sensitive_properties_removes_secrets_and_keeps_structural_fields() {
+        let mut info = MountInfo {
+            cv_path: "/data".to_string(),
+            ufs_path: "s3://bucket/prefix".to_string(),
+            mount_id: 7,
+            ..Default::default()
+        };
+        info.properties
+            .insert("s3.endpoint_url".into(), "https://s3.amazonaws.com".into());
+        info.properties
+            .insert("s3.region_name".into(), "us-east-1".into());
+        info.properties
+            .insert("s3.credentials.type".into(), "role".into());
+        info.properties.insert(
+            "s3.credentials.role_arn".into(),
+            "arn:aws:iam::1:role/r".into(),
+        );
+        info.properties
+            .insert("s3.credentials.access".into(), "AKIASECRET".into());
+        info.properties
+            .insert("s3.credentials.secret".into(), "TOPSECRET".into());
+        info.properties
+            .insert("s3.session_token".into(), "TOK123".into());
+        info.properties
+            .insert("cosn.secretKey".into(), "COSNSECRET".into());
+        info.properties
+            .insert("gcs.private_key".into(), "PEM".into());
+        info.properties
+            .insert("hdfs.keytab".into(), "/etc/krb.keytab".into());
+
+        let sanitized = info.strip_sensitive_properties();
+        assert_eq!(
+            sanitized
+                .properties
+                .get("s3.endpoint_url")
+                .map(String::as_str),
+            Some("https://s3.amazonaws.com")
+        );
+        assert_eq!(
+            sanitized
+                .properties
+                .get("s3.region_name")
+                .map(String::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            sanitized
+                .properties
+                .get("s3.credentials.role_arn")
+                .map(String::as_str),
+            Some("arn:aws:iam::1:role/r")
+        );
+        assert_eq!(sanitized.properties.len(), 4);
+        for leaked in [
+            "s3.credentials.access",
+            "s3.credentials.secret",
+            "s3.session_token",
+            "cosn.secretKey",
+            "gcs.private_key",
+            "hdfs.keytab",
+        ] {
+            assert!(
+                !sanitized.properties.contains_key(leaked),
+                "secret key {leaked} must be stripped"
+            );
         }
     }
 }

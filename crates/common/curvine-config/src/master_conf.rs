@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added enterprise RPC mount secret redaction
+// configuration fields, 2026-12-23.
 use crate::{deserialize_master_rocksdb, ClusterConf, CompatibilityConf, DBConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_runtime::common::{ByteUnit, DurationUnit, LogConf, Utils};
@@ -264,6 +266,16 @@ pub struct MasterConf {
     // so one directory never accumulates the whole retention window (the HDFS
     // trash checkpoint layout). The directory itself is still created on demand.
     pub trash_checkpoint_interval: DurationUnit,
+
+    /// Strip sensitive UFS credential properties from `GetMountInfo` and
+    /// `GetMountTable` RPC responses so untrusted or tenant clients cannot
+    /// harvest object-store secrets over RPC.
+    pub redact_mount_secrets_in_rpc: bool,
+
+    /// When `redact_mount_secrets_in_rpc` is enabled, allow authenticated
+    /// privileged (`Admin` / `Worker`) RPC connections to still receive
+    /// unredacted UFS properties (disabled by default: fail closed).
+    pub allow_privileged_mount_secrets_in_rpc: bool,
 }
 
 impl MasterConf {
@@ -616,6 +628,8 @@ impl Default for MasterConf {
             rocksdb,
 
             read_cache_reservation_enabled: false,
+            redact_mount_secrets_in_rpc: false,
+            allow_privileged_mount_secrets_in_rpc: false,
         };
 
         conf.init().unwrap();

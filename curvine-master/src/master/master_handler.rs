@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added RPC mount secret redaction controls
+// to GetMountInfo and GetMountTable, 2026-12-23.
 use crate::master::fs::state::{monotonic_ms, SessionHeartbeat};
 use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
@@ -73,6 +75,8 @@ pub struct MasterHandler {
     // incompatible or legacy peer does not spam identical warnings on every
     // heartbeat or statfs call.
     compat_warned: DashMap<String, CompatibilityVerdict>,
+    redact_mount_secrets_in_rpc: bool,
+    allow_privileged_mount_secrets_in_rpc: bool,
 }
 
 impl MasterHandler {
@@ -272,7 +276,24 @@ impl MasterHandler {
             master_compatibility,
             compatibility_policy,
             compat_warned: DashMap::new(),
+            redact_mount_secrets_in_rpc: conf.master.redact_mount_secrets_in_rpc,
+            allow_privileged_mount_secrets_in_rpc: conf
+                .master
+                .allow_privileged_mount_secrets_in_rpc,
         }
+    }
+
+    fn sanitize_mount_info_for_rpc(
+        &self,
+        info: curvine_model::MountInfo,
+    ) -> curvine_model::MountInfo {
+        if !self.redact_mount_secrets_in_rpc {
+            return info;
+        }
+        // Privileged bypass is wired once connection AuthIdentity lands in Gap 1;
+        // fail closed whenever no verified privileged identity is present.
+        let _ = self.allow_privileged_mount_secrets_in_rpc;
+        info.strip_sensitive_properties()
     }
 
     /// Attaches the embedded transfer service so transfer RPCs are served by
@@ -1446,7 +1467,10 @@ impl MasterHandler {
         ctx.set_audit(Some(request.path.to_string()), None);
 
         let path = Path::from_str(request.path)?;
-        let ret = self.mount_manager.get_mount_info(&path)?;
+        let ret = self
+            .mount_manager
+            .get_mount_info(&path)?
+            .map(|info| self.sanitize_mount_info_for_rpc(info));
         let rep_header = GetMountInfoResponse {
             mount_info: ret.map(ProtoUtils::mount_info_to_pb),
         };
@@ -1459,7 +1483,7 @@ impl MasterHandler {
 
         let mount_table: Vec<MountInfoProto> = table
             .into_iter()
-            .map(ProtoUtils::mount_info_to_pb)
+            .map(|info| ProtoUtils::mount_info_to_pb(self.sanitize_mount_info_for_rpc(info)))
             .collect();
         let rep_header = GetMountTableResponse { mount_table };
         ctx.response(rep_header)
@@ -4082,5 +4106,104 @@ pub(crate) mod read_cache_tests {
         handler.complete_file0(req, false).unwrap();
 
         assert!(manager.has_pending_repair(block.block.id));
+    }
+
+    #[test]
+    fn mount_table_and_info_rpcs_strip_secrets_when_redaction_enabled() {
+        use curvine_model::MountOptions;
+        use curvine_rpc::message::Builder;
+
+        for redact in [true, false] {
+            let mut conf = ClusterConf::default();
+            conf.change_test_meta_dir(format!(
+                "mount-rpc-redact-{}-{}",
+                redact,
+                curvine_runtime::common::Utils::rand_str(8)
+            ));
+            conf.master.redact_mount_secrets_in_rpc = redact;
+            let fs = crate::master::journal::JournalSystem::fs_only_for_test(&conf).unwrap();
+            let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+            let manager =
+                MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+            let metrics = Master::get_metrics().unwrap();
+            let mount_manager = Arc::new(MountManager::new(fs.clone()));
+            let opts = MountOptions::builder()
+                .add_property("s3.endpoint_url", "https://s3.amazonaws.com")
+                .add_property("s3.region_name", "us-east-1")
+                .add_property("s3.credentials.type", "sts")
+                .add_property("s3.credentials.access", "AKIA_TEST_KEY")
+                .add_property("s3.credentials.secret", "SUPER_SECRET_VALUE")
+                .add_property("s3.session_token", "SESSION_TOKEN_VALUE")
+                .build();
+            mount_manager
+                .mount(None, "/sec-mnt", "s3://bucket/prefix", &opts)
+                .unwrap();
+
+            let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
+            let handler = MasterHandler::new(
+                &conf,
+                fs,
+                None,
+                None,
+                mount_manager,
+                executor,
+                manager,
+                rt,
+                metrics,
+            );
+
+            // Exercise GetMountTable RPC
+            let table_msg = Builder::new_rpc(RpcCode::GetMountTable)
+                .proto_header(GetMountTableRequest::default())
+                .build();
+            let mut table_ctx = RpcContext::new(&table_msg);
+            let table_rep = handler.get_mount_table(&mut table_ctx).unwrap();
+            let table_pb: GetMountTableResponse = table_rep.parse_header().unwrap();
+            assert_eq!(table_pb.mount_table.len(), 1);
+            let props = &table_pb.mount_table[0].properties;
+            assert_eq!(
+                props.get("s3.region_name").map(String::as_str),
+                Some("us-east-1")
+            );
+            assert_eq!(
+                props.get("s3.endpoint_url").map(String::as_str),
+                Some("https://s3.amazonaws.com")
+            );
+            if redact {
+                assert!(!props.contains_key("s3.credentials.access"));
+                assert!(!props.contains_key("s3.credentials.secret"));
+                assert!(!props.contains_key("s3.session_token"));
+            } else {
+                assert_eq!(
+                    props.get("s3.credentials.secret").map(String::as_str),
+                    Some("SUPER_SECRET_VALUE")
+                );
+            }
+
+            // Exercise GetMountInfo RPC
+            let info_msg = Builder::new_rpc(RpcCode::GetMountInfo)
+                .proto_header(GetMountInfoRequest {
+                    path: "/sec-mnt/file.bin".to_string(),
+                })
+                .build();
+            let mut info_ctx = RpcContext::new(&info_msg);
+            let info_rep = handler.get_mount_info(&mut info_ctx).unwrap();
+            let info_pb: GetMountInfoResponse = info_rep.parse_header().unwrap();
+            let info_props = &info_pb.mount_info.unwrap().properties;
+            assert_eq!(
+                info_props.get("s3.region_name").map(String::as_str),
+                Some("us-east-1")
+            );
+            if redact {
+                assert!(!info_props.contains_key("s3.credentials.access"));
+                assert!(!info_props.contains_key("s3.credentials.secret"));
+                assert!(!info_props.contains_key("s3.session_token"));
+            } else {
+                assert_eq!(
+                    info_props.get("s3.credentials.secret").map(String::as_str),
+                    Some("SUPER_SECRET_VALUE")
+                );
+            }
+        }
     }
 }
