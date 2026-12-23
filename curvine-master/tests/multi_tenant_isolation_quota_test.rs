@@ -737,6 +737,50 @@ fn real_master_rpc_and_web_server_end_to_end_tenant_lifecycle() {
             .await
             .unwrap();
         assert_eq!(preserved.len, 1024);
+
+        // 6. Live HTTP 409 Conflict for suspended reactivation via upsert AND
+        //    pre-emptive tombstone fencing for an unknown tenant.
+        let reactivate_conflict = http
+            .post(format!("{base}/api/admin/tenants"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .json(&serde_json::json!({
+                "tenant_id": "live_org",
+                "max_bytes": 2048,
+                "max_inodes": 10,
+                "suspended": false,
+                "fencing_epoch": 99
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reactivate_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+        let tombstone_resp = http
+            .post(format!("{base}/api/admin/tenants/ghost_live/suspend"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .json(&serde_json::json!({ "min_epoch": 3 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tombstone_resp.status(), reqwest::StatusCode::OK);
+        let tombstone_json: serde_json::Value = tombstone_resp.json().await.unwrap();
+        assert_eq!(tombstone_json["policy"]["suspended"], true);
+        assert_eq!(tombstone_json["policy"]["fencing_epoch"], 4);
+
+        let delayed_upsert = http
+            .post(format!("{base}/api/admin/tenants"))
+            .header("Authorization", "Bearer live-admin-secret")
+            .json(&serde_json::json!({
+                "tenant_id": "ghost_live",
+                "max_bytes": 2048,
+                "max_inodes": 10,
+                "suspended": false,
+                "fencing_epoch": 3
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delayed_upsert.status(), reqwest::StatusCode::CONFLICT);
     });
 }
 
@@ -1044,4 +1088,436 @@ fn adversarial_retry_replay_link_parents_block_grants_fencing_and_hash_only_stor
             token: None,
         })
         .is_err());
+}
+
+#[test]
+fn round2_adversarial_uncommitted_grants_deadlock_reload_tombstone_and_retry_cleanup() {
+    use curvine_master::master::SuspendTenantRequest;
+    use curvine_model::{ClientAddress, CommitBlock, ExtendedBlock, StorageInfo, WorkerInfo};
+
+    let env = Arc::new(TestEnv::new("round2-adversarial"));
+    let mut worker = WorkerInfo::default();
+    worker.address.worker_id = 101;
+    worker.storage_map.insert(
+        "d1".to_string(),
+        StorageInfo {
+            capacity: 1024 * 1024 * 1024,
+            available: 1024 * 1024 * 1024,
+            ..Default::default()
+        },
+    );
+    env.fs.add_test_worker(worker);
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "alpha".to_string(),
+            root_prefix: Some("/tenants/alpha".to_string()),
+            max_bytes: 2048,
+            max_inodes: 20,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some("rnx_r2_alpha_tok".to_string()),
+        })
+        .unwrap();
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "beta".to_string(),
+            root_prefix: Some("/tenants/beta".to_string()),
+            max_bytes: 2048,
+            max_inodes: 20,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some("rnx_r2_beta_tok".to_string()),
+        })
+        .unwrap();
+
+    let h_a = env.tenant_handler("alpha");
+
+    // Create two files f1 and f2 inside alpha.
+    let rep_f1 = dispatch(&h_a, &req_create("/tenants/alpha/f1.bin", false));
+    assert_rpc_ok(&rep_f1, "create f1");
+    let f1_id = rep_f1
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+
+    let rep_f2 = dispatch(&h_a, &req_create("/tenants/alpha/f2.bin", false));
+    assert_rpc_ok(&rep_f2, "create f2");
+    let f2_id = rep_f2
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+
+    // Allocate two real uncommitted (len=0) blocks B1 and B2 on f1 in FsDir
+    // and grant them 1000 + 500 = 1500 reserved bytes (leaving 548 bytes headroom).
+    let b1 = env
+        .fs
+        .add_block(
+            "/tenants/alpha/f1.bin",
+            Some(f1_id),
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            0,
+            None,
+        )
+        .unwrap();
+    let b2 = env
+        .fs
+        .add_block(
+            "/tenants/alpha/f1.bin",
+            Some(f1_id),
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            0,
+            Some(b1.block.clone()),
+        )
+        .unwrap();
+    let b1_id = b1.block.id;
+    let b2_id = b2.block.id;
+    assert_ne!(b1_id, b2_id);
+    {
+        let lock = env.tm.tenant_lock("alpha");
+        let _g = lock.lock();
+        assert_eq!(
+            env.tm.reserve_block_locked("alpha", b1_id, 1000).unwrap(),
+            1000
+        );
+        assert_eq!(
+            env.tm.reserve_block_locked("alpha", b2_id, 500).unwrap(),
+            500
+        );
+    }
+    assert_eq!(env.tm.cached_reserved_bytes("alpha"), Some(1500));
+
+    // HIGH #E: ResizeFile(f2, 1000) and CompleteFile(f2, 1000) MUST BOTH fail
+    // because used(0) + reserved(1500) + 1000 = 2500 > max_bytes(2048)!
+    let grow_f2 = Builder::new_rpc(RpcCode::ResizeFile)
+        .proto_header(FileResizeRequest {
+            path: "/tenants/alpha/f2.bin".to_string(),
+            inode_id: Some(f2_id),
+            opts: ProtoUtils::file_alloc_opts_to_pb(FileAllocOpts::with_truncate(1000)),
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &grow_f2),
+        "storage quota exceeded",
+        "ResizeFile must account for active reserved_bytes",
+    );
+    assert_rpc_err_contains(
+        &dispatch(
+            &h_a,
+            &req_complete("/tenants/alpha/f2.bin", Some(f2_id), 1000),
+        ),
+        "storage quota exceeded",
+        "CompleteFile must account for active reserved_bytes",
+    );
+    // Even forging f1's B1 inside f2's commit_blocks must be ignored!
+    let forged_complete = Builder::new_rpc(RpcCode::CompleteFile)
+        .proto_header(CompleteFileRequest {
+            path: "/tenants/alpha/f2.bin".to_string(),
+            inode_id: Some(f2_id),
+            len: 1000,
+            client_name: "attacker".to_string(),
+            commit_blocks: vec![ProtoUtils::commit_block_to_pb(CommitBlock {
+                block_id: b1_id,
+                block_len: 1000,
+                locations: vec![],
+            })],
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &forged_complete),
+        "storage quota exceeded",
+        "forged cross-inode commit_block must not release other inode's grant",
+    );
+    assert_eq!(env.tm.cached_reserved_bytes("alpha"), Some(1500));
+
+    // BLOCKER #A (1): AddBlock passing last_block=B1 with empty commit_blocks
+    // MUST NOT release B1's grant (nor subtract B1 in headroom check)!
+    let add_with_last = Builder::new_rpc(RpcCode::AddBlock)
+        .proto_header(AddBlockRequest {
+            path: "/tenants/alpha/f1.bin".to_string(),
+            inode_id: Some(f1_id),
+            commit_blocks: vec![],
+            exclude_workers: vec![],
+            client_address: ProtoUtils::client_address_to_pb(Default::default()),
+            file_len: 0,
+            last_block: Some(ProtoUtils::extend_block_to_pb(ExtendedBlock {
+                id: b1_id,
+                len: 0,
+                storage_type: curvine_model::StorageType::Disk,
+                file_type: curvine_model::FileType::File,
+                alloc_opts: None,
+            })),
+            ..Default::default()
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h_a, &add_with_last),
+        "AddBlock last_block=B1 returns existing B2",
+    );
+    assert_eq!(
+        env.tm.cached_reserved_bytes("alpha"),
+        Some(1500),
+        "AddBlock with last_block=B1 must NEVER release B1's uncommitted grant"
+    );
+
+    // BLOCKER #A (2): CompleteFile(only_flush=true, release_block_id=Some(B1))
+    // where B1 is NOT in pre_alloc (so FsDir keeps B1 with len=0) MUST NOT release B1!
+    let fake_release = Builder::new_rpc(RpcCode::CompleteFile)
+        .proto_header(CompleteFileRequest {
+            path: "/tenants/alpha/f1.bin".to_string(),
+            inode_id: Some(f1_id),
+            len: 0,
+            client_name: "attacker".to_string(),
+            commit_blocks: vec![],
+            only_flush: true,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: Some(b1_id),
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h_a, &fake_release), "only_flush fake release");
+    assert_eq!(
+        env.tm.cached_reserved_bytes("alpha"),
+        Some(1500),
+        "CompleteFile(only_flush=true, release_block_id=B1) must keep B1 grant while B1 stays uncommitted"
+    );
+
+    // BLOCKER #A (3): CompleteFile(only_flush=false, len=100, commit_blocks=[B1(100)])
+    // releases ONLY committed B1(1000) while preserving lingering uncommitted B2(500)!
+    let partial_commit = Builder::new_rpc(RpcCode::CompleteFile)
+        .proto_header(CompleteFileRequest {
+            path: "/tenants/alpha/f1.bin".to_string(),
+            inode_id: Some(f1_id),
+            len: 100,
+            client_name: "writer".to_string(),
+            commit_blocks: vec![ProtoUtils::commit_block_to_pb(CommitBlock {
+                block_id: b1_id,
+                block_len: 100,
+                locations: vec![],
+            })],
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h_a, &partial_commit),
+        "commit B1 while B2 lingers",
+    );
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_bytes, 100);
+    assert_eq!(
+        env.tm.cached_reserved_bytes("alpha"),
+        Some(500),
+        "lingering uncommitted B2 must retain its 500B grant after CompleteFile"
+    );
+
+    // BLOCKER #C: Incremental Raft reload of `beta` MUST NOT wipe `alpha`'s
+    // active `reserved_bytes` or `block_grants`!
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "beta".to_string(),
+            root_prefix: Some("/tenants/beta".to_string()),
+            max_bytes: 4096,
+            max_inodes: 20,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(2),
+            token: None,
+        })
+        .unwrap();
+    env.tm.reload_tenant_from_store("beta").unwrap();
+    assert_eq!(
+        env.tm.cached_reserved_bytes("alpha"),
+        Some(500),
+        "reloading beta must never clear alpha's reserved_bytes"
+    );
+    assert_eq!(
+        env.tm.authorize_block("alpha", b2_id, true).unwrap(),
+        500,
+        "reloading beta must never clear alpha's block_grants"
+    );
+
+    // BLOCKER #B: Concurrent cross-tenant reserve_block_locked + release_blocks_locked
+    // stress test (8+8 threads x 500 iterations) must complete cleanly with zero AB-BA deadlock!
+    let mut stress_handles = Vec::new();
+    for tid_idx in 0..8usize {
+        let env_c = env.clone();
+        stress_handles.push(std::thread::spawn(move || {
+            for iter in 0..500i64 {
+                let bid = (f2_id << 24) | (((tid_idx as i64) + 1) * 1000 + iter);
+                let lock = env_c.tm.tenant_lock("alpha");
+                let _g = lock.lock();
+                let _ = env_c.tm.reserve_block_locked("alpha", bid, 1);
+                env_c.tm.release_blocks_locked("alpha", &[bid]);
+            }
+        }));
+    }
+    for tid_idx in 0..8usize {
+        let env_c = env.clone();
+        stress_handles.push(std::thread::spawn(move || {
+            for iter in 0..500i64 {
+                let bid = ((f2_id + 100) << 24) | (((tid_idx as i64) + 1) * 1000 + iter);
+                let lock = env_c.tm.tenant_lock("beta");
+                let _g = lock.lock();
+                env_c.tm.release_blocks_locked("beta", &[bid]);
+                let _ = env_c.tm.reserve_block_locked("beta", bid, 1);
+                env_c.tm.release_blocks_locked("beta", &[bid]);
+            }
+        }));
+    }
+    for h in stress_handles {
+        h.join().unwrap();
+    }
+
+    // HIGH #D: Pre-emptive cancellation tombstone blocks delayed upsert_tenant
+    // EVEN at a higher fencing_epoch, without creating /tenants/ghost on FsDir!
+    let ghost_snap = env
+        .tm
+        .suspend_tenant_fenced(
+            "ghost",
+            SuspendTenantRequest {
+                expected_epoch: None,
+                min_epoch: Some(1),
+            },
+        )
+        .unwrap()
+        .expect("fenced suspend with min_epoch must persist tombstone for unknown tenant");
+    assert!(ghost_snap.policy.suspended);
+    assert_eq!(ghost_snap.policy.fencing_epoch, 2);
+    assert!(
+        !env.fs.exists("/tenants/ghost").unwrap(),
+        "tombstone must not pollute FsDir with empty directory"
+    );
+    let err_same_epoch = env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "ghost".to_string(),
+            root_prefix: Some("/tenants/ghost".to_string()),
+            max_bytes: 2048,
+            max_inodes: 10,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some("rnx_ghost_delayed_1".to_string()),
+        })
+        .err()
+        .expect("delayed upsert at epoch 1 must be rejected by tombstone");
+    assert!(
+        err_same_epoch.to_string().contains("fencing_conflict:"),
+        "expected fencing_conflict error, got: {err_same_epoch}"
+    );
+    let err_higher_epoch = env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "ghost".to_string(),
+            root_prefix: Some("/tenants/ghost".to_string()),
+            max_bytes: 2048,
+            max_inodes: 10,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(99),
+            token: Some("rnx_ghost_delayed_99".to_string()),
+        })
+        .err()
+        .expect("delayed upsert at epoch 99 must be rejected by tombstone");
+    assert!(
+        err_higher_epoch.to_string().contains("fencing_conflict:"),
+        "upsert_tenant must never clear suspended tombstone even with higher epoch, got: {err_higher_epoch}"
+    );
+
+    // HIGH #F / L2: Validation errors in SetAttr, Symlink, and Link must mark
+    // FsRetryCache as Failed rather than leaving req_id wedged in Init!
+    let bad_set_attr = Builder::new_rpc(RpcCode::SetAttr)
+        .req_id(8801)
+        .proto_header(SetAttrRequest {
+            path: "/tenants/alpha/f2.bin".to_string(),
+            opts: SetAttrOptsProto {
+                replicas: Some(255),
+                ..Default::default()
+            },
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &bad_set_attr),
+        "replicas",
+        "SetAttr 1st fail",
+    );
+    let good_set_attr_same_id = Builder::new_rpc(RpcCode::SetAttr)
+        .req_id(8801)
+        .proto_header(SetAttrRequest {
+            path: "/tenants/alpha/f2.bin".to_string(),
+            opts: SetAttrOptsProto {
+                mode: Some(0o640),
+                ..Default::default()
+            },
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h_a, &good_set_attr_same_id),
+        "SetAttr retry with same req_id must not be stuck in Init",
+    );
+
+    let bad_symlink = Builder::new_rpc(RpcCode::Symlink)
+        .req_id(8802)
+        .proto_header(SymlinkRequest {
+            target: "../beta/secret".to_string(),
+            link: "/tenants/alpha/sym_ok".to_string(),
+            force: false,
+            mode: 0o777,
+            owner: None,
+            group: None,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &bad_symlink),
+        "forbidden",
+        "Symlink 1st fail",
+    );
+    let good_symlink_same_id = Builder::new_rpc(RpcCode::Symlink)
+        .req_id(8802)
+        .proto_header(SymlinkRequest {
+            target: "/tenants/alpha/f2.bin".to_string(),
+            link: "/tenants/alpha/sym_ok".to_string(),
+            force: false,
+            mode: 0o777,
+            owner: None,
+            group: None,
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h_a, &good_symlink_same_id),
+        "Symlink retry with same req_id must not be stuck in Init",
+    );
+
+    let bad_link = Builder::new_rpc(RpcCode::Link)
+        .req_id(8803)
+        .proto_header(LinkRequest {
+            src_path: "/tenants/alpha/sym_ok".to_string(),
+            dst_path: "/tenants/alpha/hardlink_ok".to_string(),
+        })
+        .build();
+    assert_rpc_err_contains(&dispatch(&h_a, &bad_link), "forbidden", "Link 1st fail");
+    let good_link_same_id = Builder::new_rpc(RpcCode::Link)
+        .req_id(8803)
+        .proto_header(LinkRequest {
+            src_path: "/tenants/alpha/f2.bin".to_string(),
+            dst_path: "/tenants/alpha/hardlink_ok".to_string(),
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h_a, &good_link_same_id),
+        "Link retry with same req_id must not be stuck in Init",
+    );
 }

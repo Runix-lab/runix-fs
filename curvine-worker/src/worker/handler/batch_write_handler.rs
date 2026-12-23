@@ -278,6 +278,7 @@ impl BatchWriteHandler {
         blocks: &[ExtendedBlockProto],
         files_len: usize,
         req_id: i64,
+        tenant_caps: Option<&[u64]>,
     ) -> FsResult<Vec<ExtendedBlock>> {
         if contexts.len() != blocks.len() || files_len != blocks.len() {
             return err_box!(
@@ -308,11 +309,15 @@ impl BatchWriteHandler {
                     block
                 );
             }
-            if block.len > context.block_size {
+            let effective_limit = tenant_caps
+                .and_then(|caps| caps.get(i).copied())
+                .map(|cap| context.block_size.min(cap.min(i64::MAX as u64) as i64))
+                .unwrap_or(context.block_size);
+            if block.len > effective_limit {
                 return err_box!(
                     "Invalid block length: {}, block size: {}",
                     block.len,
-                    context.block_size
+                    effective_limit
                 );
             }
             commit_blocks.push(block);
@@ -360,15 +365,19 @@ impl BatchWriteHandler {
         let Some(files) = self.file.as_mut() else {
             return err_box!("batch commit without open files");
         };
-        let commit_blocks =
-            match Self::validate_commit_blocks(contexts, &header.blocks, files.len(), msg.req_id())
-            {
-                Ok(blocks) => blocks,
-                Err(e) => {
-                    self.rollback_batch();
-                    return Err(e);
-                }
-            };
+        let commit_blocks = match Self::validate_commit_blocks(
+            contexts,
+            &header.blocks,
+            files.len(),
+            msg.req_id(),
+            self.tenant_block_caps.as_deref(),
+        ) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                self.rollback_batch();
+                return Err(e);
+            }
+        };
 
         let mut flush_error = None;
         for (file, context) in files.iter_mut().zip(contexts.iter()) {
@@ -1513,5 +1522,60 @@ mod tests {
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
         assert!(store.uncertain_unquarantined_for_test().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn validate_commit_blocks_enforces_tenant_byte_cap() {
+        let block = ExtendedBlock::new(42, 0, StorageType::Disk, FileType::File);
+        let ctx = WriteContext {
+            block,
+            req_id: 99,
+            chunk_size: 4096,
+            short_circuit: false,
+            off: 0,
+            block_size: 1024 * 1024,
+            dir_id: 0,
+            dir_metrics: None,
+        };
+        let over_cap = ExtendedBlockProto {
+            id: 42,
+            block_size: 5000,
+            storage_type: StorageType::Disk as i32,
+            file_type: FileType::File as i32,
+            alloc_opts: None,
+        };
+        let within_cap = ExtendedBlockProto {
+            block_size: 4096,
+            ..over_cap.clone()
+        };
+
+        let contexts = [ctx];
+        // Without tenant cap, 5000 <= 1 MiB succeeds.
+        assert!(BatchWriteHandler::validate_commit_blocks(
+            &contexts,
+            &[over_cap.clone()],
+            1,
+            99,
+            None,
+        )
+        .is_ok());
+        // With tenant cap = 4096, 5000 MUST be rejected even though 5000 <= 1 MiB.
+        assert!(BatchWriteHandler::validate_commit_blocks(
+            &contexts,
+            &[over_cap],
+            1,
+            99,
+            Some(&[4096]),
+        )
+        .is_err());
+        // Exact boundary 4096 <= 4096 succeeds.
+        assert!(BatchWriteHandler::validate_commit_blocks(
+            &contexts,
+            &[within_cap],
+            1,
+            99,
+            Some(&[4096]),
+        )
+        .is_ok());
     }
 }

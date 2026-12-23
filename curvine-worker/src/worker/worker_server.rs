@@ -42,7 +42,109 @@ use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
 
-type MasterAuthTargets = (Arc<Vec<(String, reqwest::Client)>>, Arc<String>);
+struct MasterAuthTarget {
+    base_url: String,
+    connect_host: String,
+    port: u16,
+    sni_override: Option<String>,
+    ca_cert: Option<reqwest::Certificate>,
+    mtls_identity_pem: Option<Vec<u8>>,
+    cached: parking_lot::RwLock<(Option<std::net::SocketAddr>, reqwest::Client)>,
+}
+
+impl MasterAuthTarget {
+    fn build_client(
+        ca_cert: Option<&reqwest::Certificate>,
+        mtls_identity_pem: Option<&[u8]>,
+        sni_resolve: Option<(&str, std::net::SocketAddr)>,
+    ) -> CommonResult<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(3));
+        if let Some(cert) = ca_cert {
+            builder = builder.add_root_certificate(cert.clone());
+        }
+        if let Some(pem) = mtls_identity_pem {
+            let id = reqwest::Identity::from_pem(pem)
+                .map_err(|e| CommonError::from(format!("invalid client mTLS identity: {e}")))?;
+            builder = builder.identity(id);
+        }
+        if let Some((sni, addr)) = sni_resolve {
+            builder = builder.resolve(sni, addr);
+        }
+        builder
+            .build()
+            .map_err(|e| CommonError::from(format!("failed to build master auth client: {e}")))
+    }
+
+    fn current_client(&self) -> reqwest::Client {
+        self.cached.read().1.clone()
+    }
+
+    /// Re-resolve `connect_host` when TLS SNI overrides a dynamic DNS name
+    /// (e.g. Docker/K8s Master pod restart with a new IP). Returns a refreshed
+    /// client if the resolved IP changed or was not yet pinned.
+    async fn refresh_sni_dns_if_changed(&self) -> Option<reqwest::Client> {
+        let sni = self.sni_override.as_deref()?;
+        if sni == self.connect_host || self.connect_host.parse::<std::net::IpAddr>().is_ok() {
+            return None;
+        }
+        let fresh_addr = tokio::net::lookup_host((self.connect_host.as_str(), self.port))
+            .await
+            .ok()?
+            .next()?;
+        {
+            let guard = self.cached.read();
+            if guard.0 == Some(fresh_addr) {
+                return None;
+            }
+        }
+        let new_client = Self::build_client(
+            self.ca_cert.as_ref(),
+            self.mtls_identity_pem.as_deref(),
+            Some((sni, fresh_addr)),
+        )
+        .ok()?;
+        let mut guard = self.cached.write();
+        *guard = (Some(fresh_addr), new_client.clone());
+        Some(new_client)
+    }
+
+    async fn post_json(
+        &self,
+        path: &str,
+        worker_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let url = format!("{}{}", self.base_url, path);
+        let client = self.current_client();
+        match client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", worker_token))
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                if let Some(refreshed) = self.refresh_sni_dns_if_changed().await {
+                    refreshed
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {}", worker_token))
+                        .json(body)
+                        .send()
+                        .await
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+type MasterAuthTargets = (Arc<Vec<MasterAuthTarget>>, Arc<String>);
 
 static CLUSTER_CONF: OnceCell<ClusterConf> = OnceCell::new();
 
@@ -512,47 +614,41 @@ impl Worker {
 
         let mut targets = Vec::with_capacity(hosts.len());
         for host in hosts {
-            let mut builder = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(2))
-                .timeout(std::time::Duration::from_secs(3));
-            if let Some(cert) = &ca_cert {
-                builder = builder.add_root_certificate(cert.clone());
-            }
-            if let Some(pem) = &mtls_identity_pem {
-                let id = reqwest::Identity::from_pem(pem)
-                    .map_err(|e| CommonError::from(format!("invalid client mTLS identity: {e}")))?;
-                builder = builder.identity(id);
-            }
-            let url_host = if let Some(sni) = &sni_override {
+            let (url_host, pinned_addr) = if let Some(sni) = &sni_override {
                 if sni != &host {
-                    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                        builder = builder.resolve(sni, std::net::SocketAddr::new(ip, web_port));
-                        sni.clone()
-                    } else if let Ok(mut addrs) =
-                        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), web_port))
-                    {
-                        if let Some(sock) = addrs.next() {
-                            builder = builder.resolve(sni, sock);
-                            sni.clone()
-                        } else {
-                            host.clone()
-                        }
+                    let initial_addr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                        Some(std::net::SocketAddr::new(ip, web_port))
                     } else {
-                        host.clone()
-                    }
+                        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), web_port))
+                            .ok()
+                            .and_then(|mut it| it.next())
+                    };
+                    (sni.clone(), initial_addr)
                 } else {
-                    host.clone()
+                    (host.clone(), None)
                 }
             } else {
-                host.clone()
+                (host.clone(), None)
             };
-            let client = builder.build().map_err(|e| {
-                CommonError::from(format!("failed to build master auth client: {e}"))
-            })?;
+            let sni_resolve = match (&sni_override, pinned_addr) {
+                (Some(sni), Some(addr)) if sni != &host => Some((sni.as_str(), addr)),
+                _ => None,
+            };
+            let client = MasterAuthTarget::build_client(
+                ca_cert.as_ref(),
+                mtls_identity_pem.as_deref(),
+                sni_resolve,
+            )?;
             let base_url = format!("{scheme}://{url_host}:{web_port}");
-            targets.push((base_url, client));
+            targets.push(MasterAuthTarget {
+                base_url,
+                connect_host: host,
+                port: web_port,
+                sni_override: sni_override.clone(),
+                ca_cert: ca_cert.clone(),
+                mtls_identity_pem: mtls_identity_pem.clone(),
+                cached: parking_lot::RwLock::new((pinned_addr, client)),
+            });
         }
 
         Ok(Some((Arc::new(targets), Arc::new(worker_token))))
@@ -578,13 +674,9 @@ impl Worker {
                 let worker_token = worker_token.clone();
                 Box::pin(async move {
                     let body = serde_json::json!({ "token": candidate });
-                    for (base_url, client) in targets.iter() {
-                        let url = format!("{base_url}/api/internal/auth/verify");
-                        let resp = match client
-                            .post(&url)
-                            .header("Authorization", format!("Bearer {}", worker_token))
-                            .json(&body)
-                            .send()
+                    for target in targets.iter() {
+                        let resp = match target
+                            .post_json("/api/internal/auth/verify", &worker_token, &body)
                             .await
                         {
                             Ok(resp) => resp,
@@ -632,13 +724,9 @@ impl Worker {
                 });
                 let mut last_err =
                     "no master endpoint reachable for block authorization".to_string();
-                for (base_url, client) in targets.iter() {
-                    let url = format!("{base_url}/api/internal/auth/authorize_block");
-                    let resp = match client
-                        .post(&url)
-                        .header("Authorization", format!("Bearer {}", worker_token))
-                        .json(&body)
-                        .send()
+                for target in targets.iter() {
+                    let resp = match target
+                        .post_json("/api/internal/auth/authorize_block", &worker_token, &body)
                         .await
                     {
                         Ok(resp) => resp,

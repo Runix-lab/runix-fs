@@ -1515,6 +1515,10 @@ impl InodeStore {
         self.store.put_tenant_raw(tenant_id, payload)
     }
 
+    pub fn get_tenant_raw(&self, tenant_id: &str) -> CommonResult<Option<Vec<u8>>> {
+        self.store.get_tenant_raw(tenant_id)
+    }
+
     pub fn delete_tenant_raw(&self, tenant_id: &str) -> CommonResult<()> {
         self.store.delete_tenant_raw(tenant_id)
     }

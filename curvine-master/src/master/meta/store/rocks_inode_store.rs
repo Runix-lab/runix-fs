@@ -345,6 +345,14 @@ impl RocksInodeStore {
         Ok(())
     }
 
+    pub fn get_tenant_raw(&self, tenant_id: &str) -> CommonResult<Option<Vec<u8>>> {
+        let mut key = Vec::with_capacity(1 + tenant_id.len());
+        key.push(Self::PREFIX_TENANT);
+        key.extend_from_slice(tenant_id.as_bytes());
+        let val = self.db.get_cf(Self::CF_COMMON, key)?;
+        Ok(val.map(|v| v.to_vec()))
+    }
+
     pub fn delete_tenant_raw(&self, tenant_id: &str) -> CommonResult<()> {
         let mut key = Vec::with_capacity(1 + tenant_id.len());
         key.push(Self::PREFIX_TENANT);

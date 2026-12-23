@@ -47,6 +47,10 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_GAP_SECONDS = 3600
 
 
+class FencingConflict(MarketplaceDenied):
+    """Raised when Runix FS Master rejects a mutation with HTTP 409 due to a newer fencing epoch or suspended tombstone."""
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise MarketplaceUnavailable("Admin API redirect rejected to protect credentials")
@@ -197,6 +201,8 @@ class RunixFsAdminClient:
             status = exc.code
             if status in (401, 403):
                 raise MarketplaceDenied(f"Runix FS Master Admin rejected credentials ({status})") from None
+            if status == 409:
+                raise FencingConflict(f"Runix FS Master Admin reported fencing conflict ({status})") from None
             if status == 400:
                 raise ValueError(f"Runix FS Master Admin rejected invalid request ({status})") from None
             if status == 404:
@@ -298,11 +304,22 @@ class RunixFsProvisioningDriver:
                     gap_start INTEGER NOT NULL,
                     gap_end INTEGER NOT NULL,
                     observed_bytes INTEGER NOT NULL,
+                    byte_seconds TEXT NOT NULL DEFAULT '0',
                     reason TEXT NOT NULL,
                     recorded_at INTEGER NOT NULL,
                     UNIQUE(license, gap_start, gap_end, reason)
                 )"""
             )
+            reconcile_cols = {
+                row[1]
+                for row in self.db.execute(
+                    "PRAGMA table_info(metering_manual_reconciliation)"
+                ).fetchall()
+            }
+            if "byte_seconds" not in reconcile_cols:
+                self.db.execute(
+                    "ALTER TABLE metering_manual_reconciliation ADD COLUMN byte_seconds TEXT NOT NULL DEFAULT '0'"
+                )
 
     def _purchase_for_license(self, license_arn: str) -> Purchase:
         row = self.db.execute(
@@ -338,12 +355,24 @@ class RunixFsProvisioningDriver:
         observed_bytes: int,
         reason: str,
         now_sec: int,
+        *,
+        byte_seconds: int = 0,
     ) -> bool:
         cur = self.db.execute(
             """INSERT OR IGNORE INTO metering_manual_reconciliation (
-                license, tenant_id, gap_start, gap_end, observed_bytes, reason, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (license_arn, tenant_id, gap_start, gap_end, observed_bytes, reason, now_sec),
+                license, tenant_id, gap_start, gap_end, observed_bytes,
+                byte_seconds, reason, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                license_arn,
+                tenant_id,
+                gap_start,
+                gap_end,
+                observed_bytes,
+                str(byte_seconds),
+                reason,
+                now_sec,
+            ),
         )
         return cur.rowcount > 0
 
@@ -388,15 +417,16 @@ class RunixFsProvisioningDriver:
 
         try:
             snap = self.admin.suspend_tenant(tenant_id, expected_epoch=lease_epoch)
-        except ValueError:
-            # Master rejected rollback because a newer lease epoch already owns
-            # this tenant — leave the newer lease untouched!
+        except FencingConflict:
+            # Master rejected rollback with HTTP 409 because a newer lease epoch
+            # already owns this tenant — leave the newer lease untouched!
             return
         except KeyError:
             # Tenant never existed on Master.
             snap = {"policy": {"suspended": True}, "usage": {"used_bytes": 0, "used_inodes": 0}}
         except Exception:
-            # Leave row in 'rollback_needed' so reconcile_revocations retries.
+            # Transient error or unexpected HTTP 400: leave row in
+            # 'rollback_needed' so reconcile_revocations retries cleanly.
             return
 
         if isinstance(snap, dict) and isinstance(snap.get("policy"), dict) and snap["policy"].get("suspended") is True:
@@ -597,7 +627,9 @@ class RunixFsProvisioningDriver:
                     (purchase.license_arn, hour_idx),
                 ).fetchone()
                 byte_secs = int(hour_row[0]) if hour_row else 0
-                approx_bytes = byte_secs // 3600
+                carry_remainder = int(stream["remainder"])
+                total_byte_secs = carry_remainder + byte_secs
+                approx_bytes = total_byte_secs // 3600
                 if self._record_manual_reconciliation(
                     purchase.license_arn,
                     tenant_id,
@@ -606,9 +638,10 @@ class RunixFsProvisioningDriver:
                     approx_bytes,
                     "aws_reporting_deadline_passed",
                     now_sec,
+                    byte_seconds=total_byte_secs,
                 ):
                     manual_count += 1
-                new_waived = int(stream["waived"]) + int(stream["remainder"]) + byte_secs
+                new_waived = int(stream["waived"]) + total_byte_secs
                 self.db.execute(
                     """UPDATE storage_streams
                        SET sealed=?, remainder='0', waived=?

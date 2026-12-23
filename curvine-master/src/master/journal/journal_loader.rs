@@ -56,7 +56,7 @@ const UFS_SNAPSHOT_OWED_ENTRIES: &str = "snapshot_owed_entries";
 const UFS_SNAPSHOT_OWED_BYTES: &str = "snapshot_owed_bytes";
 
 // Replay the master metadata operation log.
-type TenantReloadHook = Arc<dyn Fn() + Send + Sync>;
+type TenantReloadHook = Arc<dyn Fn(Option<&str>) -> CommonResult<()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct JournalLoader {
@@ -919,7 +919,7 @@ impl JournalLoader {
 
         self.mnt_mgr.restore_best_effort();
         if let Some(hook) = self.tenant_reload_hook.read().clone() {
-            hook();
+            hook(None)?;
         }
         let mount_ms = spend.used_ms();
 
@@ -1225,7 +1225,7 @@ impl JournalLoader {
         Ok(())
     }
 
-    pub fn set_tenant_reload_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    pub fn set_tenant_reload_hook(&self, hook: TenantReloadHook) {
         *self.tenant_reload_hook.write() = Some(hook);
     }
 
@@ -1238,7 +1238,7 @@ impl JournalLoader {
             }
         }
         if let Some(hook) = self.tenant_reload_hook.read().clone() {
-            hook();
+            hook(Some(&entry.tenant_id))?;
         }
         Ok(())
     }

@@ -361,18 +361,27 @@ fn tenant_principal_name(tenant_id: &str) -> String {
     format!("tenant:{tenant_id}")
 }
 
+#[derive(Default)]
+struct TenantState {
+    tenants: HashMap<String, TenantEntry>,
+    block_grants: HashMap<i64, BlockGrant>,
+}
+
 /// Manages multi-tenant policies, live credential binding, per-tenant write
 /// serialization, uncommitted block budget reservations, and Raft-replicated
 /// RocksDB persistence.
+///
+/// Both `tenants` and `block_grants` live under a single `RwLock<TenantState>`,
+/// making AB-BA lock-order deadlocks between tenant policies and block grants
+/// structurally impossible.
 pub struct TenantManager {
     fs: MasterFilesystem,
     auth_registry: AuthRegistry,
     /// Global lock serializing tenant creation/update/delete/reload so
     /// concurrent `upsert_tenant` calls can never race past `roots_overlap`.
     admin_lock: Mutex<()>,
-    tenants: RwLock<HashMap<String, TenantEntry>>,
+    state: RwLock<TenantState>,
     locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
-    block_grants: RwLock<HashMap<i64, BlockGrant>>,
 }
 
 impl TenantManager {
@@ -381,18 +390,18 @@ impl TenantManager {
             fs,
             auth_registry,
             admin_lock: Mutex::new(()),
-            tenants: RwLock::new(HashMap::new()),
+            state: RwLock::new(TenantState::default()),
             locks: RwLock::new(HashMap::new()),
-            block_grants: RwLock::new(HashMap::new()),
         }
     }
 
     /// Restore all persisted tenant policies and active tokens from RocksDB
     /// `CF_COMMON` and reconcile exact usage directly from `FsDir`.
     ///
+    /// Used at Master startup and on Raft snapshot restore (`apply_snapshot0`).
     /// Atomically replaces all `AuthRole::Tenant` entries in `auth_registry` so
-    /// suspended or deleted tenants from a Raft replay or snapshot restore can
-    /// never retain stale credentials.
+    /// suspended or deleted tenants from a snapshot restore can never retain
+    /// stale credentials.
     pub fn load_from_store(&self) -> FsResult<()> {
         let _admin_guard = self.admin_lock.lock();
         let rows = {
@@ -436,8 +445,96 @@ impl TenantManager {
         self.auth_registry
             .replace_tenant_principal_hashes(active_principals)
             .map_err(|e| FsError::common(e.to_string()))?;
-        self.block_grants.write().clear();
-        *self.tenants.write() = loaded;
+        let mut state = self.state.write();
+        state.block_grants.clear();
+        state.tenants = loaded;
+        Ok(())
+    }
+
+    /// Incrementally reload a single tenant from RocksDB `CF_COMMON` after a
+    /// Raft `JournalEntry::TenantState` replay.
+    ///
+    /// Never clears unrelated tenants' `reserved_bytes` or `block_grants`, and
+    /// preserves the target tenant's own active `reserved_bytes` /
+    /// `block_grants` across non-suspending policy updates.
+    pub fn reload_tenant_from_store(&self, tenant_id: &str) -> FsResult<()> {
+        let _admin_guard = self.admin_lock.lock();
+        let lock = self.tenant_lock(tenant_id);
+        let _tenant_guard = lock.lock();
+
+        let raw = {
+            let fs_dir = self.fs.fs_dir.read();
+            fs_dir.store.get_tenant_raw(tenant_id)?
+        };
+        let Some(payload) = raw else {
+            self.auth_registry
+                .revoke_tenant(tenant_id)
+                .map_err(|e| FsError::common(e.to_string()))?;
+            let mut state = self.state.write();
+            state
+                .block_grants
+                .retain(|_, grant| grant.tenant_id != tenant_id);
+            state.tenants.remove(tenant_id);
+            return Ok(());
+        };
+
+        let record: PersistedTenantRecord = serde_json::from_slice(&payload).map_err(|e| {
+            FsError::common(format!(
+                "failed to decode persisted tenant '{}': {}",
+                tenant_id, e
+            ))
+        })?;
+        let usage = Self::compute_subtree_usage(&self.fs, &record.policy.root_prefix)?;
+        if record.policy.suspended {
+            self.auth_registry
+                .revoke_tenant(tenant_id)
+                .map_err(|e| FsError::common(e.to_string()))?;
+            let mut state = self.state.write();
+            state
+                .block_grants
+                .retain(|_, grant| grant.tenant_id != tenant_id);
+            state.tenants.insert(
+                record.policy.tenant_id.clone(),
+                TenantEntry {
+                    record,
+                    usage,
+                    reserved_bytes: 0,
+                },
+            );
+            return Ok(());
+        }
+
+        if let Some(hex_digest) = &record.token_sha256 {
+            let digest = decode_token_sha256_hex(hex_digest).ok_or_else(|| {
+                FsError::common(format!(
+                    "corrupted token_sha256 for persisted tenant '{}'",
+                    record.policy.tenant_id
+                ))
+            })?;
+            self.auth_registry
+                .upsert_principal_hash(
+                    tenant_principal_name(&record.policy.tenant_id),
+                    digest,
+                    AuthRole::Tenant,
+                    Some(record.policy.tenant_id.clone()),
+                )
+                .map_err(|e| FsError::common(e.to_string()))?;
+        }
+
+        let mut state = self.state.write();
+        let preserved_reserved = state
+            .tenants
+            .get(&record.policy.tenant_id)
+            .map(|e| e.reserved_bytes)
+            .unwrap_or(0);
+        state.tenants.insert(
+            record.policy.tenant_id.clone(),
+            TenantEntry {
+                record,
+                usage,
+                reserved_bytes: preserved_reserved,
+            },
+        );
         Ok(())
     }
 
@@ -458,8 +555,8 @@ impl TenantManager {
     /// Returns the active policy for `tenant_id`, or `PermissionDenied` if the
     /// tenant does not exist or is currently suspended.
     pub fn active_policy(&self, tenant_id: &str) -> FsResult<TenantPolicy> {
-        let guard = self.tenants.read();
-        let entry = guard.get(tenant_id).ok_or_else(|| {
+        let state = self.state.read();
+        let entry = state.tenants.get(tenant_id).ok_or_else(|| {
             permission_denied(format!("tenant '{}' is not registered", tenant_id))
         })?;
         if entry.record.policy.suspended {
@@ -472,12 +569,25 @@ impl TenantManager {
     }
 
     pub fn cached_usage(&self, tenant_id: &str) -> Option<TenantUsage> {
-        self.tenants.read().get(tenant_id).map(|e| e.usage.clone())
+        self.state
+            .read()
+            .tenants
+            .get(tenant_id)
+            .map(|e| e.usage.clone())
+    }
+
+    pub fn cached_reserved_bytes(&self, tenant_id: &str) -> Option<u64> {
+        self.state
+            .read()
+            .tenants
+            .get(tenant_id)
+            .map(|e| e.reserved_bytes)
     }
 
     pub fn policy(&self, tenant_id: &str) -> Option<TenantPolicy> {
-        self.tenants
+        self.state
             .read()
+            .tenants
             .get(tenant_id)
             .map(|e| e.record.policy.clone())
     }
@@ -531,39 +641,45 @@ impl TenantManager {
         block_id: i64,
         requested_block_size: u64,
     ) -> FsResult<u64> {
-        let mut tenants = self.tenants.write();
-        let entry = tenants.get_mut(tenant_id).ok_or_else(|| {
-            permission_denied(format!("tenant '{}' is not registered", tenant_id))
-        })?;
-        let total_accounted = entry.usage.used_bytes.saturating_add(entry.reserved_bytes);
-        let remaining = entry
-            .record
-            .policy
-            .max_bytes
-            .saturating_sub(total_accounted);
+        let mut state = self.state.write();
+        if let Some(existing_grant) = state.block_grants.get(&block_id) {
+            if existing_grant.tenant_id == tenant_id {
+                return Ok(existing_grant.max_bytes);
+            }
+            return Err(permission_denied(format!(
+                "block {} is already reserved by another tenant",
+                block_id
+            )));
+        }
+        let (max_bytes, used_bytes, reserved_bytes) = {
+            let entry = state.tenants.get(tenant_id).ok_or_else(|| {
+                permission_denied(format!("tenant '{}' is not registered", tenant_id))
+            })?;
+            (
+                entry.record.policy.max_bytes,
+                entry.usage.used_bytes,
+                entry.reserved_bytes,
+            )
+        };
+        let total_accounted = used_bytes.saturating_add(reserved_bytes);
+        let remaining = max_bytes.saturating_sub(total_accounted);
         if remaining == 0 {
             return Err(quota_exceeded(format!(
                 "tenant '{}' storage quota exhausted (used={} + reserved={} >= max_bytes={})",
-                tenant_id,
-                entry.usage.used_bytes,
-                entry.reserved_bytes,
-                entry.record.policy.max_bytes
+                tenant_id, used_bytes, reserved_bytes, max_bytes
             )));
         }
         let grant_bytes = requested_block_size.max(1).min(remaining);
-        let mut grants = self.block_grants.write();
-        if let Some(prev) = grants.insert(
+        state.block_grants.insert(
             block_id,
             BlockGrant {
                 tenant_id: tenant_id.to_string(),
                 max_bytes: grant_bytes,
             },
-        ) {
-            if prev.tenant_id == tenant_id {
-                entry.reserved_bytes = entry.reserved_bytes.saturating_sub(prev.max_bytes);
-            }
+        );
+        if let Some(entry) = state.tenants.get_mut(tenant_id) {
+            entry.reserved_bytes = entry.reserved_bytes.saturating_add(grant_bytes);
         }
-        entry.reserved_bytes = entry.reserved_bytes.saturating_add(grant_bytes);
         Ok(grant_bytes)
     }
 
@@ -575,42 +691,122 @@ impl TenantManager {
         if block_ids.is_empty() {
             return;
         }
-        let mut grants = self.block_grants.write();
+        let mut state = self.state.write();
         let mut released: u64 = 0;
         for id in block_ids {
-            if grants
+            if state
+                .block_grants
                 .get(id)
                 .is_some_and(|grant| grant.tenant_id == tenant_id)
             {
-                if let Some(grant) = grants.remove(id) {
+                if let Some(grant) = state.block_grants.remove(id) {
                     released = released.saturating_add(grant.max_bytes);
                 }
             }
         }
         if released > 0 {
-            if let Some(entry) = self.tenants.write().get_mut(tenant_id) {
+            if let Some(entry) = state.tenants.get_mut(tenant_id) {
                 entry.reserved_bytes = entry.reserved_bytes.saturating_sub(released);
             }
         }
     }
 
+    /// Reconcile uncommitted block reservations for a single inode against the
+    /// authoritative block list in `FsDir`.
+    ///
+    /// Only releases grants whose block is either absent from `file.blocks`
+    /// (deleted, truncated, or removed via `release_unwritten_block`) or
+    /// committed with `len > 0`. Any lingering uncommitted `len <= 0` block
+    /// keeps its grant and `reserved_bytes` intact.
+    ///
+    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
+    pub fn reconcile_inode_block_grants_locked(&self, tenant_id: &str, inode_id: i64) {
+        if inode_id <= 0 {
+            return;
+        }
+        // Inspect FsDir BEFORE acquiring `self.state` to preserve strict lock order.
+        let uncommitted_ids: HashSet<i64> = {
+            let fs_dir = self.fs.fs_dir.read();
+            match fs_dir.store.get_inode(inode_id, None) {
+                Ok(Some(inode)) => match inode.as_file_ref() {
+                    Ok(file) => file
+                        .blocks
+                        .iter()
+                        .filter(|b| b.len == 0)
+                        .map(|b| b.id)
+                        .collect(),
+                    Err(_) => HashSet::new(),
+                },
+                Ok(None) => HashSet::new(),
+                // Fail-closed on transient metadata read error: keep grants intact.
+                Err(_) => return,
+            }
+        };
+        let mut state = self.state.write();
+        let mut released: u64 = 0;
+        state.block_grants.retain(|&bid, grant| {
+            if grant.tenant_id == tenant_id
+                && InodeId::get_id(bid) == inode_id
+                && !uncommitted_ids.contains(&bid)
+            {
+                released = released.saturating_add(grant.max_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if released > 0 {
+            if let Some(entry) = state.tenants.get_mut(tenant_id) {
+                entry.reserved_bytes = entry.reserved_bytes.saturating_sub(released);
+            }
+        }
+    }
+
+    /// Reconcile all block grants belonging to `tenant_id` after a recursive
+    /// directory delete, releasing only grants whose inode no longer exists or
+    /// whose block was removed/committed.
+    ///
+    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
+    pub fn reconcile_tenant_orphaned_grants_locked(&self, tenant_id: &str) {
+        let inode_ids: Vec<i64> = {
+            let state = self.state.read();
+            let mut set = HashSet::new();
+            for (&bid, grant) in &state.block_grants {
+                if grant.tenant_id == tenant_id {
+                    set.insert(InodeId::get_id(bid));
+                }
+            }
+            set.into_iter().collect()
+        };
+        for inode_id in inode_ids {
+            self.reconcile_inode_block_grants_locked(tenant_id, inode_id);
+        }
+    }
+
     /// Release all uncommitted block reservations belonging to a single inode
-    /// (used when a file is completed, overwritten, resized, or deleted).
+    /// unconditionally (use only when the inode is known to be deleted or
+    /// truncated).
     ///
     /// Caller MUST hold `self.tenant_lock(tenant_id)`.
     pub fn release_inode_blocks_locked(&self, tenant_id: &str, inode_id: i64) {
         if inode_id <= 0 {
             return;
         }
-        let matching: Vec<i64> = self
-            .block_grants
-            .read()
-            .iter()
-            .filter_map(|(&bid, grant)| {
-                (grant.tenant_id == tenant_id && InodeId::get_id(bid) == inode_id).then_some(bid)
-            })
-            .collect();
-        self.release_blocks_locked(tenant_id, &matching);
+        let mut state = self.state.write();
+        let mut released: u64 = 0;
+        state.block_grants.retain(|&bid, grant| {
+            if grant.tenant_id == tenant_id && InodeId::get_id(bid) == inode_id {
+                released = released.saturating_add(grant.max_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if released > 0 {
+            if let Some(entry) = state.tenants.get_mut(tenant_id) {
+                entry.reserved_bytes = entry.reserved_bytes.saturating_sub(released);
+            }
+        }
     }
 
     /// Authorize a Worker data-plane `ReadBlock` / `WriteBlock` /
@@ -642,7 +838,7 @@ impl TenantManager {
         self.check_inode_within_root(&policy.root_prefix, Some(inode_id))?;
 
         // Cross-check in-memory block grants first.
-        if let Some(grant) = self.block_grants.read().get(&block_id) {
+        if let Some(grant) = self.state.read().block_grants.get(&block_id) {
             if grant.tenant_id != tenant_id {
                 return Err(permission_denied(format!(
                     "block {} does not belong to tenant '{}'",
@@ -711,8 +907,8 @@ impl TenantManager {
         let _tenant_guard = lock.lock();
 
         let existing_record = {
-            let guard = self.tenants.read();
-            for (other_id, entry) in guard.iter() {
+            let state = self.state.read();
+            for (other_id, entry) in state.tenants.iter() {
                 if other_id != &tenant_id
                     && roots_overlap(&entry.record.policy.root_prefix, &root_prefix)
                 {
@@ -722,7 +918,7 @@ impl TenantManager {
                     )));
                 }
             }
-            guard.get(&tenant_id).map(|e| e.record.clone())
+            state.tenants.get(&tenant_id).map(|e| e.record.clone())
         };
 
         if let Some(existing) = &existing_record {
@@ -732,20 +928,20 @@ impl TenantManager {
                     tenant_id, existing.policy.root_prefix, root_prefix
                 )));
             }
+            // A suspended tenant (including a durable cancellation tombstone)
+            // may NEVER be reactivated via `upsert_tenant`; reactivation must
+            // go through the explicit `resume_tenant` endpoint.
+            if existing.policy.suspended && !req.suspended {
+                return Err(FsError::invalid_argument(format!(
+                    "fencing_conflict: suspended tenant '{}' cannot be reactivated via upsert_tenant; use resume endpoint",
+                    tenant_id
+                )));
+            }
             if let Some(incoming_epoch) = req.fencing_epoch {
                 if incoming_epoch < existing.policy.fencing_epoch {
                     return Err(FsError::invalid_argument(format!(
-                        "stale fencing_epoch {} < current {} for tenant '{}'",
+                        "fencing_conflict: stale fencing_epoch {} < current {} for tenant '{}'",
                         incoming_epoch, existing.policy.fencing_epoch, tenant_id
-                    )));
-                }
-                if existing.policy.suspended
-                    && !req.suspended
-                    && incoming_epoch <= existing.policy.fencing_epoch
-                {
-                    return Err(FsError::invalid_argument(format!(
-                        "refusing stale reactivation of suspended tenant '{}' at epoch {} <= {}",
-                        tenant_id, incoming_epoch, existing.policy.fencing_epoch
                     )));
                 }
             }
@@ -865,13 +1061,20 @@ impl TenantManager {
         }
 
         let usage = Self::compute_subtree_usage(&self.fs, &root_prefix)?;
-        let prev_reserved = self
-            .tenants
-            .read()
-            .get(&tenant_id)
-            .map(|e| e.reserved_bytes)
-            .unwrap_or(0);
-        self.tenants.write().insert(
+        let mut state = self.state.write();
+        let prev_reserved = if policy.suspended {
+            state
+                .block_grants
+                .retain(|_, grant| grant.tenant_id != tenant_id);
+            0
+        } else {
+            state
+                .tenants
+                .get(&tenant_id)
+                .map(|e| e.reserved_bytes)
+                .unwrap_or(0)
+        };
+        state.tenants.insert(
             tenant_id,
             TenantEntry {
                 record,
@@ -903,14 +1106,75 @@ impl TenantManager {
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
-        let mut record = match self.tenants.read().get(&tenant_id) {
-            Some(entry) => entry.record.clone(),
-            None => return Ok(None),
+        let existing = self
+            .state
+            .read()
+            .tenants
+            .get(&tenant_id)
+            .map(|entry| entry.record.clone());
+
+        let Some(mut record) = existing else {
+            // When cancellation arrives before a delayed `upsert_tenant`
+            // reaches Master (`min_epoch.is_some()`), persist a durable
+            // suspended tombstone without creating any filesystem directory so
+            // delayed provisioning calls can never resurrect the tenant.
+            let Some(min_ep) = req.min_epoch else {
+                return Ok(None);
+            };
+            let root_prefix = normalize_tenant_root(&format!("/tenants/{tenant_id}"))?;
+            {
+                let state = self.state.read();
+                for (other_id, entry) in state.tenants.iter() {
+                    if other_id != &tenant_id
+                        && roots_overlap(&entry.record.policy.root_prefix, &root_prefix)
+                    {
+                        return Err(FsError::invalid_argument(format!(
+                            "tenant tombstone root_prefix '{}' overlaps with existing tenant '{}' ('{}')",
+                            root_prefix, other_id, entry.record.policy.root_prefix
+                        )));
+                    }
+                }
+            }
+            let now_ms = LocalTime::mills() as i64;
+            let policy = TenantPolicy {
+                tenant_id: tenant_id.clone(),
+                root_prefix,
+                max_bytes: 0,
+                max_inodes: 0,
+                read_only: true,
+                suspended: true,
+                fencing_epoch: min_ep.saturating_add(1),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            let tombstone = PersistedTenantRecord {
+                policy: policy.clone(),
+                token_sha256: None,
+            };
+            self.persist_record(&tombstone)?;
+            self.auth_registry
+                .revoke_tenant(&tenant_id)
+                .map_err(|e| FsError::common(e.to_string()))?;
+            let usage = TenantUsage::default();
+            let mut state = self.state.write();
+            state
+                .block_grants
+                .retain(|_, grant| grant.tenant_id != tenant_id);
+            state.tenants.insert(
+                tenant_id,
+                TenantEntry {
+                    record: tombstone,
+                    usage: usage.clone(),
+                    reserved_bytes: 0,
+                },
+            );
+            return Ok(Some(TenantSnapshot { policy, usage }));
         };
+
         if let Some(expected) = req.expected_epoch {
             if record.policy.fencing_epoch > expected {
                 return Err(FsError::invalid_argument(format!(
-                    "stale rollback expected_epoch {} < current {} for tenant '{}'",
+                    "fencing_conflict: stale rollback expected_epoch {} < current {} for tenant '{}'",
                     expected, record.policy.fencing_epoch, tenant_id
                 )));
             }
@@ -933,7 +1197,11 @@ impl TenantManager {
             policy: record.policy.clone(),
             usage: usage.clone(),
         };
-        self.tenants.write().insert(
+        let mut state = self.state.write();
+        state
+            .block_grants
+            .retain(|_, grant| grant.tenant_id != tenant_id);
+        state.tenants.insert(
             tenant_id,
             TenantEntry {
                 record,
@@ -964,10 +1232,13 @@ impl TenantManager {
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
-        let mut record = match self.tenants.read().get(&tenant_id) {
+        let mut record = match self.state.read().tenants.get(&tenant_id) {
             Some(entry) => entry.record.clone(),
             None => return Ok(None),
         };
+        if !self.fs.exists(&record.policy.root_prefix)? {
+            let _ = self.fs.mkdir(&record.policy.root_prefix, true)?;
+        }
         record.policy.suspended = false;
         record.policy.fencing_epoch = record.policy.fencing_epoch.saturating_add(1);
         record.policy.updated_at_ms = LocalTime::mills() as i64;
@@ -1003,7 +1274,7 @@ impl TenantManager {
             usage: usage.clone(),
             token: returned_token,
         };
-        self.tenants.write().insert(
+        self.state.write().tenants.insert(
             tenant_id,
             TenantEntry {
                 record,
@@ -1025,7 +1296,7 @@ impl TenantManager {
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
-        if !self.tenants.read().contains_key(&tenant_id) {
+        if !self.state.read().tenants.contains_key(&tenant_id) {
             return Ok(false);
         }
         {
@@ -1038,10 +1309,11 @@ impl TenantManager {
         self.auth_registry
             .revoke_tenant(&tenant_id)
             .map_err(|e| FsError::common(e.to_string()))?;
-        self.block_grants
-            .write()
+        let mut state = self.state.write();
+        state
+            .block_grants
             .retain(|_, grant| grant.tenant_id != tenant_id);
-        self.tenants.write().remove(&tenant_id);
+        state.tenants.remove(&tenant_id);
         Ok(true)
     }
 
@@ -1052,13 +1324,13 @@ impl TenantManager {
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
-        let root_prefix = match self.tenants.read().get(&tenant_id) {
+        let root_prefix = match self.state.read().tenants.get(&tenant_id) {
             Some(entry) => entry.record.policy.root_prefix.clone(),
             None => return Ok(None),
         };
         let usage = Self::compute_subtree_usage(&self.fs, &root_prefix)?;
-        let mut guard = self.tenants.write();
-        if let Some(entry) = guard.get_mut(&tenant_id) {
+        let mut state = self.state.write();
+        if let Some(entry) = state.tenants.get_mut(&tenant_id) {
             entry.usage = usage.clone();
             return Ok(Some(TenantSnapshot {
                 policy: entry.record.policy.clone(),
@@ -1069,7 +1341,7 @@ impl TenantManager {
     }
 
     pub fn list_tenants_reconciled(&self) -> FsResult<Vec<TenantSnapshot>> {
-        let mut ids: Vec<String> = self.tenants.read().keys().cloned().collect();
+        let mut ids: Vec<String> = self.state.read().tenants.keys().cloned().collect();
         ids.sort();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -1085,8 +1357,8 @@ impl TenantManager {
         if add_inodes == 0 {
             return Ok(());
         }
-        let guard = self.tenants.read();
-        let entry = guard.get(tenant_id).ok_or_else(|| {
+        let state = self.state.read();
+        let entry = state.tenants.get(tenant_id).ok_or_else(|| {
             permission_denied(format!("tenant '{}' is not registered", tenant_id))
         })?;
         let projected = entry.usage.used_inodes.saturating_add(add_inodes);
@@ -1110,8 +1382,8 @@ impl TenantManager {
         add_bytes: u64,
         committing_block_ids: &[i64],
     ) -> FsResult<()> {
-        let guard = self.tenants.read();
-        let entry = guard.get(tenant_id).ok_or_else(|| {
+        let state = self.state.read();
+        let entry = state.tenants.get(tenant_id).ok_or_else(|| {
             permission_denied(format!("tenant '{}' is not registered", tenant_id))
         })?;
         let max_bytes = entry.record.policy.max_bytes;
@@ -1122,10 +1394,13 @@ impl TenantManager {
                 tenant_id, entry.usage.used_bytes, add_bytes, max_bytes
             )));
         }
-        let grants = self.block_grants.read();
+        let mut seen = HashSet::with_capacity(committing_block_ids.len());
         let mut releasing = 0u64;
-        for bid in committing_block_ids {
-            if let Some(grant) = grants.get(bid) {
+        for &bid in committing_block_ids {
+            if !seen.insert(bid) {
+                continue;
+            }
+            if let Some(grant) = state.block_grants.get(&bid) {
                 if grant.tenant_id == tenant_id {
                     releasing = releasing.saturating_add(grant.max_bytes);
                 }
@@ -1192,35 +1467,55 @@ impl TenantManager {
         Ok(Some((bytes, inodes)))
     }
 
+    /// Verify storage quota headroom including active uncommitted
+    /// `reserved_bytes` (minus grants for `releasing_block_ids` being
+    /// committed in this exact operation).
+    ///
     /// Caller MUST hold `self.tenant_lock(tenant_id)`.
     pub fn check_bytes_locked(
         &self,
         tenant_id: &str,
         add_bytes: u64,
         require_headroom_when_zero: bool,
+        releasing_block_ids: &[i64],
     ) -> FsResult<()> {
-        let guard = self.tenants.read();
-        let entry = guard.get(tenant_id).ok_or_else(|| {
+        let state = self.state.read();
+        let entry = state.tenants.get(tenant_id).ok_or_else(|| {
             permission_denied(format!("tenant '{}' is not registered", tenant_id))
         })?;
         let max_bytes = entry.record.policy.max_bytes;
         let used_bytes = entry.usage.used_bytes;
+        let mut seen = HashSet::with_capacity(releasing_block_ids.len());
+        let mut releasing = 0u64;
+        for &bid in releasing_block_ids {
+            if !seen.insert(bid) {
+                continue;
+            }
+            if let Some(grant) = state.block_grants.get(&bid) {
+                if grant.tenant_id == tenant_id {
+                    releasing = releasing.saturating_add(grant.max_bytes);
+                }
+            }
+        }
+        let effective_reserved = entry.reserved_bytes.saturating_sub(releasing);
         if add_bytes == 0 {
             if require_headroom_when_zero
-                && used_bytes.saturating_add(entry.reserved_bytes) >= max_bytes
+                && used_bytes.saturating_add(effective_reserved) >= max_bytes
             {
                 return Err(quota_exceeded(format!(
                     "tenant '{}' storage quota reached: used_bytes={} + reserved={} >= max_bytes={}",
-                    tenant_id, used_bytes, entry.reserved_bytes, max_bytes
+                    tenant_id, used_bytes, effective_reserved, max_bytes
                 )));
             }
             return Ok(());
         }
-        let projected = used_bytes.saturating_add(add_bytes);
+        let projected = used_bytes
+            .saturating_add(effective_reserved)
+            .saturating_add(add_bytes);
         if projected > max_bytes {
             return Err(quota_exceeded(format!(
-                "tenant '{}' storage quota exceeded: used_bytes={} + delta={} > max_bytes={}",
-                tenant_id, used_bytes, add_bytes, max_bytes
+                "tenant '{}' storage quota exceeded: used_bytes={} + reserved={} + delta={} > max_bytes={}",
+                tenant_id, used_bytes, effective_reserved, add_bytes, max_bytes
             )));
         }
         Ok(())
@@ -1228,8 +1523,8 @@ impl TenantManager {
 
     /// Caller MUST hold `self.tenant_lock(tenant_id)`.
     pub fn apply_usage_delta_locked(&self, tenant_id: &str, bytes_delta: i128, inodes_delta: i128) {
-        let mut guard = self.tenants.write();
-        if let Some(entry) = guard.get_mut(tenant_id) {
+        let mut state = self.state.write();
+        if let Some(entry) = state.tenants.get_mut(tenant_id) {
             entry.usage.used_bytes = apply_signed_delta(entry.usage.used_bytes, bytes_delta);
             entry.usage.used_inodes = apply_signed_delta(entry.usage.used_inodes, inodes_delta);
         }
@@ -1239,7 +1534,7 @@ impl TenantManager {
     /// `self.tenant_lock(tenant_id)`.
     pub fn reconcile_locked(&self, tenant_id: &str, root_prefix: &str) -> FsResult<TenantUsage> {
         let usage = Self::compute_subtree_usage(&self.fs, root_prefix)?;
-        if let Some(entry) = self.tenants.write().get_mut(tenant_id) {
+        if let Some(entry) = self.state.write().tenants.get_mut(tenant_id) {
             entry.usage = usage.clone();
         }
         Ok(usage)

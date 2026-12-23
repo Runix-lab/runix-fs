@@ -28,6 +28,7 @@ use crate::master::{
     check_tenant_glob_pattern, check_tenant_symlink_target, is_within_root, permission_denied,
     Master, MasterMetrics, MountManager, RpcContext, TenantManager, TenantPolicy,
 };
+use crate::meta::InodeId;
 use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_data_transfer::transfer::EmbeddedTransfer;
@@ -613,7 +614,7 @@ impl MasterHandler {
                 self.create_file0(ctx.msg.req_id(), 0, norm.clone(), opts, flags)?;
             if !replayed {
                 if let Some(old) = &existing {
-                    tm.release_inode_blocks_locked(&policy.tenant_id, old.id);
+                    tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old.id);
                 }
                 let bytes_delta = match existing {
                     Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
@@ -623,7 +624,9 @@ impl MasterHandler {
             }
             let first_block = if !replayed
                 && status.len == 0
-                && tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok()
+                && tm
+                    .check_bytes_locked(&policy.tenant_id, 0, true, &[])
+                    .is_ok()
             {
                 if let Some(client) = first_block_client {
                     self.fs
@@ -703,7 +706,7 @@ impl MasterHandler {
                 if !replayed {
                     if let Some(old) = &existing {
                         if flags.truncate() {
-                            tm.release_inode_blocks_locked(&policy.tenant_id, old.id);
+                            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old.id);
                         }
                     }
                     let bytes_delta = match existing {
@@ -717,7 +720,9 @@ impl MasterHandler {
                     && (flags.create() || flags.truncate())
                     && blocks.status.len == 0
                     && blocks.block_locs.is_empty()
-                    && tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok();
+                    && tm
+                        .check_bytes_locked(&policy.tenant_id, 0, true, &[])
+                        .is_ok();
                 let first_block = match first_block_client {
                     Some(client) if wants_first_block => self
                         .fs
@@ -890,12 +895,19 @@ impl MasterHandler {
             header.async_delete = Some(false);
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            let before_inode = self.file_status_optional(&norm)?.map(|st| st.id);
+            let before_status = self.file_status_optional(&norm)?;
             let deleted_delta = TenantManager::compute_deleted_subtree_delta(&self.fs, &norm)?;
             let (res, replayed) = self.delete0(ctx.msg.req_id(), header)?;
-            if !replayed {
-                if let Some(id) = before_inode {
-                    tm.release_inode_blocks_locked(&policy.tenant_id, id);
+            // Only reclaim quota immediately when the delete actually purged
+            // synchronously (`!res.purge_pending`). Staged recursive purges
+            // remain accounted until reconciliation observes them gone.
+            if !replayed && !res.purge_pending {
+                if let Some(before) = &before_status {
+                    if before.is_dir {
+                        tm.reconcile_tenant_orphaned_grants_locked(&policy.tenant_id);
+                    } else {
+                        tm.reconcile_inode_block_grants_locked(&policy.tenant_id, before.id);
+                    }
                 }
                 match deleted_delta {
                     Some((bytes, inodes)) => {
@@ -1199,15 +1211,19 @@ impl MasterHandler {
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
             let file_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+            let target_inode_id = file_status.id;
             let old_len = file_status.len.max(0) as u64;
             let file_block_size = file_status.block_size.max(1) as u64;
             let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
             let delta = proposed_len.saturating_sub(old_len);
-            let mut committing_ids: Vec<i64> =
-                req.commit_blocks.iter().map(|b| b.block_id).collect();
-            if let Some(lb) = &req.last_block {
-                committing_ids.push(lb.id);
-            }
+            // Only count blocks that genuinely belong to this inode and carry
+            // non-zero committed length; NEVER treat `last_block` as committed.
+            let committing_ids: Vec<i64> = req
+                .commit_blocks
+                .iter()
+                .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                .map(|b| b.block_id)
+                .collect();
             tm.check_add_block_headroom_locked(&policy.tenant_id, delta, &committing_ids)?;
 
             let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
@@ -1226,7 +1242,7 @@ impl MasterHandler {
                 req.file_len,
                 last_block,
             )?;
-            tm.release_blocks_locked(&policy.tenant_id, &committing_ids);
+            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
             let new_len = self
                 .file_len_by_path_or_id(&norm, req.inode_id)?
                 .max(proposed_len);
@@ -1290,21 +1306,25 @@ impl MasterHandler {
             let old_len = old_status.len.max(0) as u64;
             let target_inode_id = old_status.id;
             let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
+            let committing_ids: Vec<i64> = req
+                .commit_blocks
+                .iter()
+                .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                .map(|b| b.block_id)
+                .collect();
             if proposed_len > old_len {
-                tm.check_bytes_locked(&policy.tenant_id, proposed_len - old_len, false)?;
+                tm.check_bytes_locked(
+                    &policy.tenant_id,
+                    proposed_len - old_len,
+                    false,
+                    &committing_ids,
+                )?;
             }
-            let mut release_ids: Vec<i64> = req.commit_blocks.iter().map(|b| b.block_id).collect();
-            if let Some(rb) = req.release_block_id {
-                release_ids.push(rb);
-            }
-            let only_flush = req.only_flush;
             let inode_id = req.inode_id;
             let blocks = self.complete_file0(req, return_file_blocks)?;
-            if only_flush {
-                tm.release_blocks_locked(&policy.tenant_id, &release_ids);
-            } else {
-                tm.release_inode_blocks_locked(&policy.tenant_id, target_inode_id);
-            }
+            // Reconcile against authoritative FsDir blocks so any lingering
+            // uncommitted `len == 0` block retains its grant and reservation.
+            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
             let final_len = self.file_len_by_path_or_id(&norm, inode_id)?;
             if final_len != old_len {
                 tm.apply_usage_delta_locked(
@@ -1437,15 +1457,17 @@ impl MasterHandler {
             let _guard = lock.lock();
             for (norm, req) in normalized {
                 let file_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+                let target_inode_id = file_status.id;
                 let old_len = file_status.len.max(0) as u64;
                 let file_block_size = file_status.block_size.max(1) as u64;
                 let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
                 let delta = proposed_len.saturating_sub(old_len);
-                let mut committing_ids: Vec<i64> =
-                    req.commit_blocks.iter().map(|b| b.block_id).collect();
-                if let Some(lb) = &req.last_block {
-                    committing_ids.push(lb.id);
-                }
+                let committing_ids: Vec<i64> = req
+                    .commit_blocks
+                    .iter()
+                    .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                    .map(|b| b.block_id)
+                    .collect();
                 tm.check_add_block_headroom_locked(&policy.tenant_id, delta, &committing_ids)?;
                 let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
                 let commit_blocks = req
@@ -1463,7 +1485,7 @@ impl MasterHandler {
                     req.file_len,
                     last_block,
                 )?;
-                tm.release_blocks_locked(&policy.tenant_id, &committing_ids);
+                tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
                 let new_len = self
                     .file_len_by_path_or_id(&norm, req.inode_id)?
                     .max(proposed_len);
@@ -1540,9 +1562,20 @@ impl MasterHandler {
                 let old_len = old_status.len.max(0) as u64;
                 let target_inode_id = old_status.id;
                 let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
+                let committing_ids: Vec<i64> = req
+                    .commit_blocks
+                    .iter()
+                    .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                    .map(|b| b.block_id)
+                    .collect();
                 if proposed_len > old_len
                     && tm
-                        .check_bytes_locked(&policy.tenant_id, proposed_len - old_len, false)
+                        .check_bytes_locked(
+                            &policy.tenant_id,
+                            proposed_len - old_len,
+                            false,
+                            &committing_ids,
+                        )
                         .is_err()
                 {
                     results.push(false);
@@ -1551,7 +1584,7 @@ impl MasterHandler {
                 let inode_id = req.inode_id;
                 let ok = self.complete_file0(req, false).is_ok();
                 if ok {
-                    tm.release_inode_blocks_locked(&policy.tenant_id, target_inode_id);
+                    tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
                     if let Ok(final_len) = self.file_len_by_path_or_id(&norm, inode_id) {
                         if final_len != old_len {
                             tm.apply_usage_delta_locked(
@@ -2222,35 +2255,33 @@ impl MasterHandler {
             return ctx.response(SetAttrResponse::default());
         }
 
-        let header: SetAttrRequest = ctx.parse_header()?;
-        ctx.set_audit(Some(header.path.to_string()), None);
+        let res: FsResult<FileStatus> = (|| {
+            let header: SetAttrRequest = ctx.parse_header()?;
+            ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
-            if policy.read_only {
-                return Err(FsError::read_only_msg(format!(
-                    "tenant '{}' is read-only",
-                    policy.tenant_id
-                )));
-            }
-            let max_replicas = self.max_tenant_replicas() as i32;
-            if opts.replicas.is_some_and(|r| r <= 0 || r > max_replicas) {
-                return Err(permission_denied(format!(
-                    "replicas must be within 1..={} for tenant '{}'",
-                    max_replicas, policy.tenant_id
-                )));
-            }
-            tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
-        } else {
-            header.path
-        };
+            let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
+            let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let max_replicas = self.max_tenant_replicas() as i32;
+                if opts.replicas.is_some_and(|r| r <= 0 || r > max_replicas) {
+                    return Err(permission_denied(format!(
+                        "replicas must be within 1..={} for tenant '{}'",
+                        max_replicas, policy.tenant_id
+                    )));
+                }
+                tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
+            } else {
+                header.path
+            };
 
-        let status = self.set_req_cache_scoped(
-            RpcCode::SetAttr,
-            ctx.msg.req_id(),
-            0,
-            self.fs.set_attr(path, opts),
-        )?;
+            self.fs.set_attr(path, opts)
+        })();
+        let status = self.set_req_cache_scoped(RpcCode::SetAttr, ctx.msg.req_id(), 0, res)?;
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -2268,45 +2299,47 @@ impl MasterHandler {
             return ctx.response(SymlinkResponse::default());
         }
 
-        if let Some((tm, policy)) = self.active_tenant_context()? {
-            if policy.read_only {
-                return Err(FsError::read_only_msg(format!(
-                    "tenant '{}' is read-only",
-                    policy.tenant_id
-                )));
+        let res: FsResult<()> = (|| {
+            if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let norm_link =
+                    tm.check_resolved_within_root(&policy.root_prefix, &header.link, false)?;
+                check_tenant_symlink_target(&policy.root_prefix, &norm_link, &header.target)?;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                let existed = self.fs.exists(&norm_link)?;
+                if !existed {
+                    tm.check_inodes_locked(&policy.tenant_id, 1)?;
+                }
+                self.fs.symlink_with_owner_group(
+                    &header.target,
+                    &norm_link,
+                    header.force,
+                    header.mode,
+                    header.owner,
+                    header.group,
+                )?;
+                if !existed {
+                    tm.apply_usage_delta_locked(&policy.tenant_id, 0, 1);
+                }
+                Ok(())
+            } else {
+                self.fs.symlink_with_owner_group(
+                    &header.target,
+                    &header.link,
+                    header.force,
+                    header.mode,
+                    header.owner,
+                    header.group,
+                )
             }
-            let norm_link =
-                tm.check_resolved_within_root(&policy.root_prefix, &header.link, false)?;
-            check_tenant_symlink_target(&policy.root_prefix, &norm_link, &header.target)?;
-            let lock = tm.tenant_lock(&policy.tenant_id);
-            let _guard = lock.lock();
-            let existed = self.fs.exists(&norm_link)?;
-            if !existed {
-                tm.check_inodes_locked(&policy.tenant_id, 1)?;
-            }
-            let res = self.fs.symlink_with_owner_group(
-                &header.target,
-                &norm_link,
-                header.force,
-                header.mode,
-                header.owner,
-                header.group,
-            );
-            self.set_req_cache_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0, res)?;
-            if !existed {
-                tm.apply_usage_delta_locked(&policy.tenant_id, 0, 1);
-            }
-        } else {
-            let res = self.fs.symlink_with_owner_group(
-                &header.target,
-                &header.link,
-                header.force,
-                header.mode,
-                header.owner,
-                header.group,
-            );
-            self.set_req_cache_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0, res)?;
-        }
+        })();
+        self.set_req_cache_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0, res)?;
 
         ctx.response(SymlinkResponse::default())
     }
@@ -2430,35 +2463,37 @@ impl MasterHandler {
             return ctx.response(LinkResponse::default());
         }
 
-        if let Some((tm, policy)) = self.active_tenant_context()? {
-            if policy.read_only {
-                return Err(FsError::read_only_msg(format!(
-                    "tenant '{}' is read-only",
-                    policy.tenant_id
-                )));
+        let res: FsResult<()> = (|| {
+            if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let src =
+                    tm.check_resolved_within_root(&policy.root_prefix, &header.src_path, false)?;
+                let dst =
+                    tm.check_resolved_within_root(&policy.root_prefix, &header.dst_path, false)?;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                if self.fs.file_status(&src)?.file_type == FileType::Link {
+                    return Err(permission_denied(
+                        "hard-linking symlinks is forbidden in tenant namespaces",
+                    ));
+                }
+                // FsDir::link auto-creates missing parent directories along `dst`,
+                // so count the destination link PLUS all missing parent directories.
+                let missing = tm.count_missing_inodes(&policy.root_prefix, &dst, true)?;
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                self.fs.link(&src, &dst)?;
+                tm.apply_usage_delta_locked(&policy.tenant_id, 0, missing as i128);
+                Ok(())
+            } else {
+                self.fs.link(&header.src_path, &header.dst_path)
             }
-            let src =
-                tm.check_resolved_within_root(&policy.root_prefix, &header.src_path, false)?;
-            let dst =
-                tm.check_resolved_within_root(&policy.root_prefix, &header.dst_path, false)?;
-            let lock = tm.tenant_lock(&policy.tenant_id);
-            let _guard = lock.lock();
-            if self.fs.file_status(&src)?.file_type == FileType::Link {
-                return Err(permission_denied(
-                    "hard-linking symlinks is forbidden in tenant namespaces",
-                ));
-            }
-            // FsDir::link auto-creates missing parent directories along `dst`,
-            // so count the destination link PLUS all missing parent directories.
-            let missing = tm.count_missing_inodes(&policy.root_prefix, &dst, true)?;
-            tm.check_inodes_locked(&policy.tenant_id, missing)?;
-            let res = self.fs.link(&src, &dst);
-            self.set_req_cache_scoped(RpcCode::Link, ctx.msg.req_id(), 0, res)?;
-            tm.apply_usage_delta_locked(&policy.tenant_id, 0, missing as i128);
-        } else {
-            let res = self.fs.link(&header.src_path, &header.dst_path);
-            self.set_req_cache_scoped(RpcCode::Link, ctx.msg.req_id(), 0, res)?;
-        }
+        })();
+        self.set_req_cache_scoped(RpcCode::Link, ctx.msg.req_id(), 0, res)?;
 
         ctx.response(LinkResponse::default())
     }
@@ -2484,10 +2519,10 @@ impl MasterHandler {
             let target_inode_id = old_status.id;
             let target_len = opts.len.max(0) as u64;
             if target_len > old_len {
-                tm.check_bytes_locked(&policy.tenant_id, target_len - old_len, false)?;
+                tm.check_bytes_locked(&policy.tenant_id, target_len - old_len, false, &[])?;
             }
             let blocks = self.fs.resize_by_id(&norm, header.inode_id, opts)?;
-            tm.release_inode_blocks_locked(&policy.tenant_id, target_inode_id);
+            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
             let final_len = blocks.status.len.max(0) as u64;
             if final_len != old_len {
                 tm.apply_usage_delta_locked(

@@ -13,6 +13,7 @@ from marketplace_payg_license import PaygLicenseState
 from marketplace_provisioning import LocalProfile, ProvisioningJournal
 from marketplace_registration import Principal, RegistrationRegistry
 from marketplace_runixfs_driver import (
+    FencingConflict,
     RunixFsAdminClient,
     RunixFsProvisioningDriver,
     derive_tenant_id,
@@ -64,14 +65,22 @@ class _StubReader:
 
 
 class _FakeAdminClient:
-    """Faithful in-memory mirror of Runix FS Master fencing & suspension semantics."""
+    """Faithful in-memory mirror of Runix FS Master fencing, tombstone & HTTP 409 semantics."""
 
-    def __init__(self, *, on_upsert=None, fail_suspend_for=None, lie_unsuspended_for=None):
+    def __init__(
+        self,
+        *,
+        on_upsert=None,
+        fail_suspend_for=None,
+        lie_unsuspended_for=None,
+        bad_request_suspend_for=None,
+    ):
         self.tenants = {}
         self.suspend_calls = []
         self._on_upsert = on_upsert
         self._fail_suspend_for = set(fail_suspend_for or ())
         self._lie_unsuspended_for = set(lie_unsuspended_for or ())
+        self._bad_request_suspend_for = set(bad_request_suspend_for or ())
 
     def upsert_tenant(
         self,
@@ -86,12 +95,11 @@ class _FakeAdminClient:
         fencing_epoch=None,
     ):
         existing = self.tenants.get(tenant_id)
-        if existing is not None and fencing_epoch is not None:
-            cur_epoch = existing["policy"]["fencing_epoch"]
-            if fencing_epoch < cur_epoch:
-                raise ValueError("stale fencing_epoch")
-            if existing["policy"]["suspended"] and not suspended and fencing_epoch <= cur_epoch:
-                raise ValueError("refusing stale reactivation of suspended tenant")
+        if existing is not None:
+            if existing["policy"]["suspended"] and not suspended:
+                raise FencingConflict("suspended tenant cannot be reactivated via upsert_tenant")
+            if fencing_epoch is not None and fencing_epoch < existing["policy"]["fencing_epoch"]:
+                raise FencingConflict("stale fencing_epoch")
         root = root_prefix or f"/tenants/{tenant_id}"
         next_epoch = max(
             existing["policy"]["fencing_epoch"] if existing else 0,
@@ -132,11 +140,27 @@ class _FakeAdminClient:
         self.suspend_calls.append((tenant_id, expected_epoch, min_epoch))
         if tenant_id in self._fail_suspend_for:
             raise MarketplaceUnavailable(f"simulated master timeout for {tenant_id}")
+        if tenant_id in self._bad_request_suspend_for:
+            raise ValueError(f"simulated HTTP 400 validation error for {tenant_id}")
         if tenant_id not in self.tenants:
+            if min_epoch is not None:
+                self.tenants[tenant_id] = {
+                    "policy": {
+                        "tenant_id": tenant_id,
+                        "root_prefix": f"/tenants/{tenant_id}",
+                        "max_bytes": 0,
+                        "max_inodes": 0,
+                        "read_only": True,
+                        "suspended": True,
+                        "fencing_epoch": min_epoch + 1,
+                    },
+                    "usage": {"used_bytes": 0, "used_inodes": 0},
+                }
+                return self.get_tenant(tenant_id)
             raise KeyError(tenant_id)
         pol = self.tenants[tenant_id]["policy"]
         if expected_epoch is not None and pol["fencing_epoch"] > expected_epoch:
-            raise ValueError("stale rollback expected_epoch < current fencing_epoch")
+            raise FencingConflict("stale rollback expected_epoch < current fencing_epoch")
         if tenant_id in self._lie_unsuspended_for:
             return self.get_tenant(tenant_id)
         pol["suspended"] = True
@@ -451,6 +475,77 @@ class RunixFsDriverTests(unittest.TestCase):
         self.assertEqual([r.tenant_id for r in revoked_retry], [tid1])
         self.assertEqual(driver.last_revocation_errors, [])
         self.assertEqual(driver.inspect_tenant(LICENSE).state, "suspended")
+
+    def test_fenced_rollback_distinguishes_http409_from_generic_http400_and_tombstone_blocks_delayed_upsert(self):
+        t0 = datetime(2026, 12, 23, 15, 0, 0, tzinfo=UTC)
+        org, lease = self._prepare_lease(t0)
+        tid = derive_tenant_id(org, LICENSE)
+
+        # 1. Generic ValueError (HTTP 400) during rollback MUST leave row in 'rollback_needed'
+        #    so reconcile_revocations retries instead of silently assuming newer-lease ownership!
+        fake_admin = _FakeAdminClient(bad_request_suspend_for={tid})
+        driver = RunixFsProvisioningDriver(self.journal, self.ledger, fake_admin)
+        with self.outbox.transaction():
+            self.db_exec_insert_provisioning(
+                driver, lease.operation_key, org, tid, lease.epoch, int(t0.timestamp())
+            )
+        driver._fenced_rollback(LICENSE, tid, lease.epoch, int(t0.timestamp()))
+        self.assertEqual(driver.inspect_tenant(LICENSE).state, "rollback_needed")
+
+        # 2. Now clear HTTP 400 and run reconcile_revocations BEFORE delayed upsert arrives:
+        #    Master persists a durable tombstone at epoch = lease.epoch + 1!
+        fake_admin._bad_request_suspend_for.clear()
+        revoked = driver.reconcile_revocations(clock=lambda: t0)
+        self.assertEqual([r.tenant_id for r in revoked], [tid])
+        self.assertTrue(fake_admin.tenants[tid]["policy"]["suspended"])
+
+        # Delayed upsert_tenant (even at higher epoch) MUST be rejected with FencingConflict!
+        with self.assertRaises(FencingConflict):
+            fake_admin.upsert_tenant(
+                tid, max_bytes=1 << 30, max_inodes=100, suspended=False, fencing_epoch=99
+            )
+
+    def test_expired_hour_remainder_is_preserved_verbatim_in_manual_reconciliation(self):
+        t0 = datetime(2026, 12, 23, 0, 0, 0, tzinfo=UTC)
+        _org, lease = self._prepare_lease(t0)
+        fake_admin = _FakeAdminClient()
+        driver = RunixFsProvisioningDriver(self.journal, self.ledger, fake_admin)
+        provisioned = driver.provision(
+            lease, max_bytes=20 * (1 << 30), max_inodes=10_000, clock=lambda: t0
+        )
+
+        # Hour 0..1: store 0.5 GiB so sealing hour 0 produces 0 whole GiB-hours
+        # and leaves remainder = 0.5 * 2^30 * 3600 byte-seconds carried forward!
+        half_gib = 1 << 29
+        fake_admin.tenants[provisioned.tenant_id]["usage"] = {
+            "used_bytes": half_gib,
+            "used_inodes": 1,
+        }
+        t1 = t0 + timedelta(hours=1)
+        driver.sample_and_meter(LICENSE, clock=lambda: t1)
+        before_stream = self.ledger.status(self.purchase)
+        expected_remainder = half_gib * 3600
+        self.assertEqual(int(before_stream["remainder"]), expected_remainder)
+
+        # Now simulate a 30-hour outage so hour 1..2 expires past AWS's 24h deadline
+        # while carrying `expected_remainder` into waived!
+        t_after = t1 + timedelta(hours=30)
+        driver.sample_and_meter(LICENSE, clock=lambda: t_after)
+        after_stream = self.ledger.status(self.purchase)
+        self.assertEqual(int(after_stream["waived"]), expected_remainder)
+
+        deadline_rows = [
+            r
+            for r in driver.list_manual_reconciliations(LICENSE)
+            if r["reason"] == "aws_reporting_deadline_passed"
+        ]
+        self.assertGreater(len(deadline_rows), 0)
+        recorded_total = sum(int(r["byte_seconds"]) for r in deadline_rows)
+        self.assertEqual(
+            recorded_total,
+            expected_remainder,
+            "manual reconciliation byte_seconds must exactly account for swept remainder + expired hour bytes",
+        )
 
 
 if __name__ == "__main__":

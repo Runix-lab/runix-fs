@@ -15,7 +15,7 @@
 // Modification notice: Runix Lab enforced Admin-role authorization on Master
 // Web API endpoints when Web authentication is enabled, 2026-12-23.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -121,6 +121,9 @@ pub struct MasterRouterHandler {
     /// Live shared authentication registry used by internal Worker->Master
     /// token verification (`POST /api/internal/auth/verify`).
     auth_registry: curvine_rpc::security::AuthRegistry,
+    /// Cached HTTP/HTTPS client for standby-to-leader forwarding so TLS CA/mTLS
+    /// files are loaded once at startup and connections are pooled across calls.
+    forward_http_client: Result<reqwest::Client, String>,
 }
 
 impl MasterRouterHandler {
@@ -162,6 +165,11 @@ impl MasterRouterHandler {
                 None
             }
         };
+        let forward_http_client = build_forward_client_with_security(
+            FORWARD_CONNECT_TIMEOUT,
+            FORWARD_REQUEST_TIMEOUT,
+            &conf.security,
+        );
         Self {
             fs,
             mount_manager,
@@ -176,6 +184,7 @@ impl MasterRouterHandler {
             transfer,
             tenant_manager: None,
             auth_registry: curvine_rpc::security::AuthRegistry::disabled(),
+            forward_http_client,
         }
     }
 
@@ -682,6 +691,7 @@ const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// mutation synchronously, so the bound is deliberately loose.
 const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
 fn build_forward_client(
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -741,28 +751,6 @@ fn build_forward_client_with_security(
     builder.build().map_err(|err| err.to_string())
 }
 
-/// Shared client for standby-to-active forwarding: one connection pool for all
-/// forwarded requests instead of a client per request.
-fn forward_client(security: &curvine_config::SecurityConf) -> Result<reqwest::Client, String> {
-    let has_tls_custom = security
-        .client_tls_ca_path
-        .as_deref()
-        .or(security.tls_ca_path.as_deref())
-        .or(security.client_tls_cert_path.as_deref())
-        .is_some_and(|p| !p.trim().is_empty());
-    if has_tls_custom {
-        return build_forward_client_with_security(
-            FORWARD_CONNECT_TIMEOUT,
-            FORWARD_REQUEST_TIMEOUT,
-            security,
-        );
-    }
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| build_forward_client(FORWARD_CONNECT_TIMEOUT, FORWARD_REQUEST_TIMEOUT))
-        .clone()
-}
-
 /// Standbys cannot apply mutations or authoritatively serve tenant/auth state,
 /// so proxy those requests to the active leader instead of returning stale
 /// results or a misleading error.
@@ -807,7 +795,7 @@ async fn forward_mutation_to_leader(
                 .into_response()
         }
     };
-    let client = match forward_client(&instance.conf.security) {
+    let client = match instance.forward_http_client.clone() {
         Ok(client) => client,
         Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     };
@@ -1491,6 +1479,18 @@ async fn admin_list_tenants(Extension(instance): Extension<Arc<MasterRouterHandl
     }
 }
 
+fn tenant_admin_err_response(err: curvine_error::FsError) -> Response {
+    let msg = err.to_string();
+    if msg.contains("fencing_conflict:") {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "fencing_conflict", "message": msg })),
+        )
+            .into_response();
+    }
+    err.into_response()
+}
+
 async fn admin_upsert_tenant(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Json(body): Json<UpsertTenantRequest>,
@@ -1501,7 +1501,7 @@ async fn admin_upsert_tenant(
     };
     match tm.upsert_tenant(body) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => err.into_response(),
+        Err(err) => tenant_admin_err_response(err),
     }
 }
 
@@ -1541,7 +1541,7 @@ async fn admin_suspend_tenant(
             Json(json!({"error": "not_found", "message": format!("tenant '{}' not found", tenant_id)})),
         )
             .into_response(),
-        Err(err) => err.into_response(),
+        Err(err) => tenant_admin_err_response(err),
     }
 }
 
@@ -1786,6 +1786,11 @@ worker_num{tag=\"lost\"} 1
             transfer: None,
             tenant_manager: None,
             auth_registry: curvine_rpc::security::AuthRegistry::disabled(),
+            forward_http_client: build_forward_client_with_security(
+                FORWARD_CONNECT_TIMEOUT,
+                FORWARD_REQUEST_TIMEOUT,
+                &conf.security,
+            ),
         }
     }
 

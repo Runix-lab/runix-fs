@@ -248,13 +248,19 @@ impl Master {
             let reload_tm = tenant_manager.clone();
             journal_system
                 .journal_loader()
-                .set_tenant_reload_hook(Arc::new(move || {
-                    if let Err(e) = reload_tm.load_from_store() {
+                .set_tenant_reload_hook(Arc::new(move |opt_tenant_id| {
+                    let res = match opt_tenant_id {
+                        Some(tid) => reload_tm.reload_tenant_from_store(tid),
+                        None => reload_tm.load_from_store(),
+                    };
+                    if let Err(e) = res {
                         error!(
-                            "failed to reload tenant policies after Raft apply/snapshot: {}",
-                            e
+                            "failed to reload tenant policies after Raft apply/snapshot ({:?}): {}",
+                            opt_tenant_id, e
                         );
+                        return Err(CommonError::from(e.to_string()));
                     }
+                    Ok(())
                 }));
         }
         let retry_cache = FsRetryCache::with_conf(&conf.master)?;
