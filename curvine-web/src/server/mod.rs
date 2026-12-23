@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported require_admin_when_authenticated for
+// shared admin Web route enforcement across Master, Worker, and Transfer,
+// 2026-12-23.
 mod web_server;
 
-pub use self::web_server::{WebHandlerService, WebServer};
+pub use self::web_server::{require_admin_when_authenticated, WebHandlerService, WebServer};

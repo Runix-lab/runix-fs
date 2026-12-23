@@ -1563,8 +1563,6 @@ impl InodeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Modification notice: Runix Lab exposed tenant persistence helpers backed by
-    // RocksInodeStore::CF_COMMON (`PREFIX_TENANT`), 2026-12-23.
     use crate::master::meta::inode::ttl::TtlBucketList;
     use crate::master::meta::inode::{Inode, InodeDir, InodeFile, ROOT_INODE_ID};
     use crate::master::Master;

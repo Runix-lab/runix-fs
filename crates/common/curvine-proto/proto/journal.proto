@@ -50,7 +50,16 @@ message JournalEntryProto {
         // required so an N-1 master fails closed (empty oneof) instead of
         // decoding a root view and silently dropping `bind_sub_path`.
         MountEntryProto bind_mount_sub = 24;
+        // Runix Lab multi-tenant policy/credential Raft replication entry.
+        TenantStateEntryProto tenant_state = 25;
     }
+}
+
+message TenantStateEntryProto {
+    required uint64 op_id = 1;
+    required int64 rpc_id = 2;
+    required string tenant_id = 3;
+    optional bytes payload = 4;
 }
 
 message MkdirEntryProto {

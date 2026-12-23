@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added Raft replay and snapshot-restore
+// hooks for multi-tenant policies in JournalLoader, 2026-12-23.
 #![allow(clippy::needless_range_loop)]
 
 use crate::common::UfsFactory;
@@ -54,6 +56,8 @@ const UFS_SNAPSHOT_OWED_ENTRIES: &str = "snapshot_owed_entries";
 const UFS_SNAPSHOT_OWED_BYTES: &str = "snapshot_owed_bytes";
 
 // Replay the master metadata operation log.
+type TenantReloadHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct JournalLoader {
     node_id: u64,
@@ -73,6 +77,10 @@ pub struct JournalLoader {
     /// instead of process start (#1883 review).
     term: Arc<AtomicU64>,
     applied_term: Arc<AtomicCounter>,
+    /// Hook invoked after applying a replicated `TenantState` journal entry or
+    /// restoring a Raft snapshot so `TenantManager` & `AuthRegistry` stay in
+    /// sync across HA failovers.
+    tenant_reload_hook: Arc<parking_lot::RwLock<Option<TenantReloadHook>>>,
 }
 
 impl JournalLoader {
@@ -177,6 +185,7 @@ impl JournalLoader {
             follower_readiness,
             term,
             applied_term,
+            tenant_reload_hook: Arc::new(parking_lot::RwLock::new(None)),
         };
 
         loader.refresh_metrics()?;
@@ -909,6 +918,9 @@ impl JournalLoader {
         spend.reset();
 
         self.mnt_mgr.restore_best_effort();
+        if let Some(hook) = self.tenant_reload_hook.read().clone() {
+            hook();
+        }
         let mount_ms = spend.used_ms();
 
         // Restore both watermarks as the snapshot recorded them. `ufs_applied`
@@ -975,6 +987,8 @@ impl JournalLoader {
             JournalEntry::ReleaseWriter(e) => self.release_writer(e),
 
             JournalEntry::BindMount(e) => self.bind_mount(e),
+
+            JournalEntry::TenantState(e) => self.tenant_state(e),
 
             JournalEntry::UfsApplied(e) => self.ufs_applied(e),
 
@@ -1208,6 +1222,24 @@ impl JournalLoader {
 
         let mut fs_dir = self.fs_dir.write();
         fs_dir.unprotected_store_bind_mount(entry.info)?;
+        Ok(())
+    }
+
+    pub fn set_tenant_reload_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.tenant_reload_hook.write() = Some(hook);
+    }
+
+    pub fn tenant_state(&self, entry: TenantStateEntry) -> CommonResult<()> {
+        {
+            let fs_dir = self.fs_dir.write();
+            match entry.payload {
+                Some(payload) => fs_dir.store.put_tenant_raw(&entry.tenant_id, &payload)?,
+                None => fs_dir.store.delete_tenant_raw(&entry.tenant_id)?,
+            }
+        }
+        if let Some(hook) = self.tenant_reload_hook.read().clone() {
+            hook();
+        }
         Ok(())
     }
 

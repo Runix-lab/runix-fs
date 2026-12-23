@@ -12,17 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab enforced tenant role authorization,
+// Master-backed per-block ownership verification, and hard byte caps on
+// WorkerHandler data and control RPCs, 2026-12-23.
 use crate::worker::block::BlockStore;
 use crate::worker::handler::BlockHandler;
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::task::TaskManager;
 use curvine_core_error::err_box;
-use curvine_error::FsError;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
 use curvine_model::{
     CompatibilityPolicy, CompatibilityVerdict, TransferKind, TransferTaskInfo, TransferTaskResult,
 };
+use curvine_net::net::{AuthIdentity, AuthRole};
 use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
@@ -31,6 +34,11 @@ use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
 use std::sync::Arc;
+
+/// Callback invoked by WorkerHandler to verify with Master that `tenant_id` is
+/// active (not suspended) and owns `block_id`, returning the maximum allowed
+/// byte length for this block operation.
+pub type BlockAuthorizer = Arc<dyn Fn(String, i64, bool) -> Result<u64, String> + Send + Sync>;
 
 /// Connection-level peer metadata for a data connection, resolved exactly once
 /// from the first data-plane open frame.
@@ -77,6 +85,8 @@ pub struct WorkerHandler {
     /// without explicit configuration.
     pub compatibility_policy: Arc<CompatibilityPolicy>,
     pub client_addr: String,
+    pub auth_identity: Option<AuthIdentity>,
+    pub block_authorizer: Option<BlockAuthorizer>,
 }
 
 impl MessageHandler for WorkerHandler {
@@ -102,21 +112,48 @@ impl MessageHandler for WorkerHandler {
         // rejected here, on the first data-plane open frame.
         self.record_peer_component_info(msg)?;
 
+        let caller_tenant = self.caller_tenant_id().map(ToString::to_string);
+
         match code {
-            RpcCode::SubmitTask => self.task_submit(msg),
-
-            RpcCode::QueryTransferTask => self.query_transfer_task(msg),
-
-            RpcCode::CancelJob => self.cancel_job(msg),
-
-            RpcCode::SubmitBlockReplicationJob
+            RpcCode::SubmitTask
+            | RpcCode::QueryTransferTask
+            | RpcCode::CancelJob
+            | RpcCode::SubmitBlockReplicationJob
             | RpcCode::SubmitFencedReplication
             | RpcCode::PrepareReplication
             | RpcCode::ReconcileReplication
-            | RpcCode::WriteReplicationBlock => self.replication_handler.handle(msg),
+            | RpcCode::WriteReplicationBlock => {
+                if let Some(tid) = caller_tenant {
+                    return Err(FsError::io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("worker RPC {:?} is forbidden for tenant '{}'", code, tid),
+                    )));
+                }
+                match code {
+                    RpcCode::SubmitTask => self.task_submit(msg),
+                    RpcCode::QueryTransferTask => self.query_transfer_task(msg),
+                    RpcCode::CancelJob => self.cancel_job(msg),
+                    _ => self.replication_handler.handle(msg),
+                }
+            }
 
             _ => {
                 let mut handler = self.handler.lock();
+                if let Some(tid) = caller_tenant.as_deref() {
+                    let h = self.authorize_and_get_tenant_handler(tid, code, msg, &mut handler)?;
+                    let res = h.handle(msg);
+                    if res
+                        .as_ref()
+                        .is_ok_and(|msg| msg.response_status() == ResponseStatus::Success)
+                        && matches!(
+                            msg.request_status(),
+                            RequestStatus::Cancel | RequestStatus::Complete
+                        )
+                    {
+                        let _ = handler.take();
+                    }
+                    return res;
+                }
                 let h = self.get_handler(msg, &mut handler)?;
                 let res = h.handle(msg);
 
@@ -142,6 +179,118 @@ impl MessageHandler for WorkerHandler {
 }
 
 impl WorkerHandler {
+    fn caller_tenant_id(&self) -> Option<&str> {
+        let identity = self.auth_identity.as_ref()?;
+        if identity.role == AuthRole::Tenant {
+            Some(identity.tenant_id.as_deref().unwrap_or(""))
+        } else {
+            None
+        }
+    }
+
+    fn authorize_tenant_block(
+        &self,
+        tenant_id: &str,
+        block_id: i64,
+        is_write: bool,
+    ) -> FsResult<u64> {
+        let authorizer = self.block_authorizer.as_ref().ok_or_else(|| {
+            FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "worker block authorizer is not configured",
+            ))
+        })?;
+        (authorizer)(tenant_id.to_string(), block_id, is_write).map_err(|reason| {
+            FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ))
+        })
+    }
+
+    /// Enforce tenant block ownership, suspension status, and hard byte caps
+    /// before dispatching any data-plane frame on WorkerHandler.
+    ///
+    /// - Non-`Open` frames (`Running`/`Complete`/`Cancel`) MUST match an
+    ///   already-authorized active session on this connection (blocking
+    ///   unsolicited `Complete`/`Cancel` probes against arbitrary block IDs).
+    /// - `Open` frames verify every requested `block_id` against Master and
+    ///   attach hard byte caps + disable local short-circuit paths.
+    fn authorize_and_get_tenant_handler<'a>(
+        &self,
+        tenant_id: &str,
+        code: RpcCode,
+        msg: &Message,
+        handler: &'a mut Option<(i64, BlockHandler)>,
+    ) -> FsResult<&'a mut BlockHandler> {
+        if !Self::is_data_plane_code(code) {
+            return Err(FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "worker RPC {:?} is forbidden for tenant '{}'",
+                    code, tenant_id
+                ),
+            )));
+        }
+
+        if msg.request_status() != RequestStatus::Open {
+            let valid_session = handler.as_ref().is_some_and(|(req_id, h)| {
+                *req_id == msg.req_id() && Self::handler_matches_code(h, code)
+            });
+            if !valid_session {
+                return Err(FsError::io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "tenant '{}' data-plane {:?} requires an authorized Open session",
+                        tenant_id,
+                        msg.request_status()
+                    ),
+                )));
+            }
+            return self.get_handler(msg, handler);
+        }
+
+        // Authorize on Master BEFORE mutating/opening the block handler.
+        match code {
+            RpcCode::WriteBlock => {
+                let req: BlockWriteRequest = msg.parse_header()?;
+                let cap = self.authorize_tenant_block(tenant_id, req.block.id, true)?;
+                let h = self.get_handler(msg, handler)?;
+                if let BlockHandler::Writer(w) = h {
+                    w.set_tenant_policy(cap);
+                }
+                Ok(h)
+            }
+            RpcCode::ReadBlock => {
+                let req: BlockReadRequest = msg.parse_header()?;
+                let cap = self.authorize_tenant_block(tenant_id, req.id, false)?;
+                let h = self.get_handler(msg, handler)?;
+                if let BlockHandler::Reader(r) = h {
+                    r.set_tenant_policy(cap);
+                }
+                Ok(h)
+            }
+            RpcCode::WriteBlocksBatch => {
+                let req: BlocksBatchWriteRequest = msg.parse_header()?;
+                let mut caps = Vec::with_capacity(req.blocks.len());
+                for blk in &req.blocks {
+                    caps.push(self.authorize_tenant_block(tenant_id, blk.id, true)?);
+                }
+                let h = self.get_handler(msg, handler)?;
+                if let BlockHandler::BatchWriter(b) = h {
+                    b.set_tenant_caps(caps);
+                }
+                Ok(h)
+            }
+            _ => Err(FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "worker RPC {:?} is forbidden for tenant '{}'",
+                    code, tenant_id
+                ),
+            ))),
+        }
+    }
     /// Whether the RPC code belongs to the block data plane (the only codes
     /// whose open frames carry peer metadata). Transfer/task control RPCs are
     /// excluded so they never resolve the connection peer.
@@ -1149,6 +1298,142 @@ mod tests {
             !has_handler(&worker),
             "mismatched non-Open frame must drop the active handler"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_worker_authz_blocks_control_rpcs_cross_tenant_blocks_and_enforces_byte_cap(
+    ) -> FsResult<()> {
+        use curvine_net::net::{AuthIdentity, AuthRole};
+        use curvine_proto::BlockWriteResponse;
+        use curvine_rpc::message::ResponseStatus;
+
+        let mut worker = worker_handler("tenant-authz-byte-cap")?;
+        worker.auth_identity = Some(AuthIdentity {
+            principal: "tenant:alpha".to_string(),
+            role: AuthRole::Tenant,
+            tenant_id: Some("alpha".to_string()),
+        });
+        let allowed_block_id = 701i64;
+        let foreign_block_id = 702i64;
+        worker.block_authorizer = Some(Arc::new(move |tid, bid, _is_write| {
+            if tid == "alpha" && bid == allowed_block_id {
+                Ok(16)
+            } else {
+                Err(format!("block {bid} denied for tenant '{tid}'"))
+            }
+        }));
+
+        // 1. Privileged control & replication RPCs are denied for tenants.
+        for code in [
+            RpcCode::SubmitTask,
+            RpcCode::QueryTransferTask,
+            RpcCode::CancelJob,
+            RpcCode::SubmitBlockReplicationJob,
+        ] {
+            let msg = Builder::new_rpc(code).build();
+            let err = worker.handle(&msg).unwrap_err();
+            assert!(
+                err.to_string().contains("forbidden for tenant"),
+                "expected tenant denial for {code:?}, got: {err}"
+            );
+        }
+
+        // 2. Unsolicited Complete/Cancel without an authorized Open session is denied.
+        let foreign_block =
+            ExtendedBlock::new(foreign_block_id, 0, StorageType::Disk, FileType::File);
+        let unsolicited = write_frame(&foreign_block, RequestStatus::Cancel, 1);
+        let err = worker.handle(&unsolicited).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("requires an authorized Open session"));
+
+        // 3. Cross-tenant Open (WriteBlock or ReadBlock) is denied by block_authorizer.
+        let cross_write = write_frame(&foreign_block, RequestStatus::Open, 2);
+        let err = worker.handle(&cross_write).unwrap_err();
+        assert!(err.to_string().contains("denied for tenant 'alpha'"));
+
+        let cross_read = Builder::new_rpc(RpcCode::ReadBlock)
+            .request(RequestStatus::Open)
+            .req_id(800)
+            .seq_id(3)
+            .proto_header(BlockReadRequest {
+                id: foreign_block_id,
+                off: 0,
+                len: 16,
+                chunk_size: 16,
+                short_circuit: true,
+                enable_read_ahead: false,
+                read_ahead_len: 0,
+                drop_cache_len: 0,
+                component_info: None,
+            })
+            .build();
+        let err = worker.handle(&cross_read).unwrap_err();
+        assert!(err.to_string().contains("denied for tenant 'alpha'"));
+
+        // 4. Authorized block write enforces hard 16-byte cap even when client
+        //    requests block_size=1MiB & short_circuit=true!
+        let owned_block = ExtendedBlock::new(
+            allowed_block_id,
+            1024 * 1024,
+            StorageType::Disk,
+            FileType::File,
+        );
+        let open_msg = Builder::new_rpc(RpcCode::WriteBlock)
+            .request(RequestStatus::Open)
+            .req_id(900)
+            .seq_id(1)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(owned_block.clone()),
+                off: 0,
+                block_size: 1024 * 1024,
+                short_circuit: true,
+                client_name: "tenant-cli".to_string(),
+                chunk_size: 64,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        let open_resp = worker.handle(&open_msg)?;
+        assert_eq!(open_resp.response_status(), ResponseStatus::Success);
+        let open_hdr: BlockWriteResponse = open_resp.parse_header()?;
+        assert_eq!(
+            open_hdr.block_size,
+            1024 * 1024,
+            "wire block_size stays aligned with client protocol while Worker enforces byte cap"
+        );
+        assert!(
+            open_hdr.path.is_none(),
+            "short-circuit local disk path must be disabled for tenants"
+        );
+
+        // First 10 bytes succeed (10 <= 16).
+        let chunk1 = Builder::new_rpc(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(900)
+            .seq_id(2)
+            .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
+                b"0123456789",
+            )))
+            .build();
+        send(&worker, &chunk1)?;
+
+        // Next 10 bytes exceed 16-byte hard cap (20 > 16) -> REJECTED before touching disk!
+        let chunk2 = Builder::new_rpc(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(900)
+            .seq_id(3)
+            .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
+                b"ABCDEFGHIJ",
+            )))
+            .build();
+        let err = send(&worker, &chunk2).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds authorized byte quota"),
+            "expected hard worker byte quota rejection, got: {err}"
+        );
+
         Ok(())
     }
 }

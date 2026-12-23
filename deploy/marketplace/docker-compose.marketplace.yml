@@ -1,40 +1,62 @@
 # Production deployment stack for Runix FS Cloud Service (AWS Marketplace SaaS).
 #
-# Network security boundary:
-# - Only `proxy` listens publicly on 443 (`fs.runixcloud.io`), forwarding ONLY
-#   `/marketplace/register`, `/api/*`, and `/health/live` to `controlplane`.
+# Network & secret isolation boundaries:
+# - Each service mounts ONLY its own secret directory (`/etc/runixfs/master`,
+#   `/etc/runixfs/worker`, `/etc/runixfs/controlplane`). `runixfs-worker` NEVER
+#   receives `admin_token`, Master private TLS keys, or AWS Marketplace creds.
 # - `runixfs-master` Web Admin (`:9001`) stays strictly on the private internal
 #   Docker network and requires Admin Bearer authentication + TLS.
-# - `runixfs-master` RPC (`:8995`) and `runixfs-worker` (`:8997`) enforce
-#   constant-time token auth, optional rustls TLS/mTLS, and per-tenant
-#   namespace isolation + hard byte/inode quotas.
+# - Only `proxy` listens publicly on 443 (`fs.runixcloud.io`), forwarding ONLY
+#   `/marketplace/register`, `/api/*`, and `/health/live` to `controlplane`.
+# - All application containers run as non-root with read-only rootfs, dropped
+#   Linux capabilities, and `no-new-privileges`.
 
 services:
   runixfs-master:
     image: ${RUNIXFS_IMAGE:-ghcr.io/runix-lab/runix-fs:latest}
-    command: ["curvine-server", "--service", "master", "--conf", "/etc/runixfs/runix-enterprise.toml"]
+    command: ["curvine-server", "--service", "master", "--conf", "/etc/runixfs/master/master.toml"]
     restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ORPC_BIND_HOSTNAME: "0.0.0.0"
+    tmpfs:
+      - /tmp
     volumes:
-      - /etc/runixfs:/etc/runixfs:ro
+      - /etc/runixfs/master:/etc/runixfs/master:ro
       - runixfs_meta:/var/lib/runixfs/meta
       - runixfs_journal:/var/lib/runixfs/journal
     networks:
       - runixfs_internal
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "--cacert", "/etc/runixfs/tls/ca.crt", "https://127.0.0.1:9001/healthz"]
+      test: ["CMD", "curl", "-fsS", "--cacert", "/etc/runixfs/master/tls/ca.crt", "https://runixfs-master:9001/healthz"]
       interval: 15s
       timeout: 5s
       retries: 3
 
   runixfs-worker:
     image: ${RUNIXFS_IMAGE:-ghcr.io/runix-lab/runix-fs:latest}
-    command: ["curvine-server", "--service", "worker", "--conf", "/etc/runixfs/runix-enterprise.toml"]
+    command: ["curvine-server", "--service", "worker", "--conf", "/etc/runixfs/worker/worker.toml"]
     restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ORPC_BIND_HOSTNAME: "0.0.0.0"
+    tmpfs:
+      - /tmp
     depends_on:
       runixfs-master:
         condition: service_healthy
     volumes:
-      - /etc/runixfs:/etc/runixfs:ro
+      - /etc/runixfs/worker:/etc/runixfs/worker:ro
       - runixfs_data:/var/lib/runixfs/data
     networks:
       - runixfs_internal
@@ -44,18 +66,24 @@ services:
     restart: unless-stopped
     user: "1000:1000"
     read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
-      RUNIXFS_SELLER_ACCOUNT: "712565469991"
-      RUNIXFS_PRODUCT_ID: "prod-xw6kihs3wveu2"
-      RUNIXFS_PRODUCT_CODE: "m9i25gk20n1l4tvuild27fwd"
+      RUNIXFS_SELLER_ACCOUNT: "${RUNIX_MARKETPLACE_SELLER_ACCOUNT:?set RUNIX_MARKETPLACE_SELLER_ACCOUNT}"
+      RUNIXFS_PRODUCT_ID: "${RUNIX_MARKETPLACE_PRODUCT_ID:-prod-xw6kihs3wveu2}"
+      RUNIXFS_PRODUCT_CODE: "${RUNIX_MARKETPLACE_PRODUCT_CODE:-m9i25gk20n1l4tvuild27fwd}"
       RUNIXFS_PUBLIC_ORIGIN: "https://fs.runixcloud.io"
       RUNIXFS_MASTER_ADMIN_URL: "https://runixfs-master:9001"
-      RUNIXFS_MASTER_CA_FILE: "/etc/runixfs/tls/ca.crt"
+      RUNIXFS_MASTER_CA_FILE: "/etc/runixfs/controlplane/ca.crt"
       RUNIXFS_METERING_DB: "/var/lib/runixfs-cp/marketplace.db"
     env_file:
-      - /etc/runixfs/controlplane.env
+      - /etc/runixfs/controlplane/controlplane.env
     volumes:
-      - /etc/runixfs/tls/ca.crt:/etc/runixfs/tls/ca.crt:ro
+      - /etc/runixfs/controlplane/ca.crt:/etc/runixfs/controlplane/ca.crt:ro
       - runixfs_cp_state:/var/lib/runixfs-cp
     networks:
       - runixfs_internal

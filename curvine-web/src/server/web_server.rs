@@ -28,16 +28,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Json;
 use curvine_core_error::CommonResult;
-use curvine_net::net::{InetAddr, NetUtils};
+use curvine_net::net::{AuthIdentity, AuthRole, InetAddr, NetUtils};
 use curvine_rpc::security::{build_tls_acceptor, AuthRegistry};
 use curvine_rpc::server::{ServerConf, ServerMonitor, ServerStateListener};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
 use log::{error, info, warn};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 use tower::ServiceBuilder;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -46,6 +48,28 @@ use crate::router::{RouterHandler, TestHandler};
 
 const WEBUI_DIR: &str = "webui";
 const WEB_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WEB_HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WEB_MAX_CONCURRENT_TLS_CONNS: usize = 1024;
+
+/// Enforce `AuthRole::Admin` whenever `web_auth_middleware` authenticated a
+/// request. When authentication is disabled (legacy dev mode), no
+/// `AuthIdentity` is inserted into request extensions and requests pass
+/// through unchanged.
+pub async fn require_admin_when_authenticated(req: Request, next: Next) -> Response {
+    if let Some(identity) = req.extensions().get::<AuthIdentity>() {
+        if identity.role != AuthRole::Admin {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "message": "admin role required"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
 
 fn extract_web_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     if let Some(auth_val) = headers.get(header::AUTHORIZATION) {
@@ -193,6 +217,22 @@ where
 
     async fn start0(server: Self) {
         let bind_addr = server.get_bind_addr();
+        let tls_acceptor = match &server.conf.tls {
+            Some(tls_conf) => match build_tls_acceptor(tls_conf) {
+                Ok(acceptor) => Some(acceptor),
+                Err(e) => {
+                    error!(
+                        "WebServer [{}] failed to initialize TLS on {}: {}",
+                        server.conf.name, bind_addr, e
+                    );
+                    server.monitor.advance_shutdown();
+                    server.monitor.advance_stop();
+                    tokio::task::spawn_blocking(move || drop(server)).await.ok();
+                    return;
+                }
+            },
+            None => None,
+        };
         let listener = match server.bind_listener().await {
             Ok(listener) => listener,
             Err(e) => {
@@ -208,12 +248,14 @@ where
         };
 
         info!(
-            "WebServer [{}] start successfully, bind address: {}",
-            server.conf.name, bind_addr
+            "WebServer [{}] start successfully, bind address: {}, tls: {}",
+            server.conf.name,
+            bind_addr,
+            tls_acceptor.is_some()
         );
         server.monitor.advance_running();
 
-        if let Err(e) = server.serve_listener(listener).await {
+        if let Err(e) = server.serve_listener(listener, tls_acceptor).await {
             error!(
                 "WebServer [{}] exited with error on address {}: {}",
                 server.conf.name, bind_addr, e
@@ -246,7 +288,11 @@ where
         }
     }
 
-    async fn serve_listener(&self, listener: TcpListener) -> CommonResult<()> {
+    async fn serve_listener(
+        &self,
+        listener: TcpListener,
+        tls_acceptor: Option<TlsAcceptor>,
+    ) -> CommonResult<()> {
         let webui_path = Path::new(WEBUI_DIR);
         // Hashed build assets must keep returning 404 when a file is missing,
         // so they are served from their own route instead of the SPA fallback.
@@ -281,9 +327,9 @@ where
                         )
                     })),
             );
-        if let Some(tls_conf) = &self.conf.tls {
-            let acceptor = build_tls_acceptor(tls_conf)?;
+        if let Some(acceptor) = tls_acceptor {
             let server_name = self.conf.name.clone();
+            let conn_permits = Arc::new(Semaphore::new(WEB_MAX_CONCURRENT_TLS_CONNS));
             loop {
                 let (tcp_stream, peer_addr) = match listener.accept().await {
                     Ok(conn) => conn,
@@ -292,10 +338,14 @@ where
                         continue;
                     }
                 };
+                let Ok(permit) = conn_permits.clone().acquire_owned().await else {
+                    break;
+                };
                 let acceptor = acceptor.clone();
                 let service = TowerToHyperService::new(app.clone());
                 let server_name = server_name.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let tls_stream = match tokio::time::timeout(
                         WEB_TLS_HANDSHAKE_TIMEOUT,
                         acceptor.accept(tcp_stream),
@@ -317,10 +367,12 @@ where
                         }
                     };
                     let io = TokioIo::new(tls_stream);
-                    if let Err(e) = AutoHttpBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, service)
-                        .await
-                    {
+                    let mut http_builder = AutoHttpBuilder::new(TokioExecutor::new());
+                    http_builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(WEB_HTTP_HEADER_READ_TIMEOUT);
+                    if let Err(e) = http_builder.serve_connection(io, service).await {
                         warn!("WebServer [{server_name}] HTTPS connection error from {peer_addr}: {e}");
                     }
                 });
@@ -333,13 +385,19 @@ where
 
     pub async fn run(&self) -> CommonResult<()> {
         let bind_addr = self.get_bind_addr();
+        let tls_acceptor = match &self.conf.tls {
+            Some(tls_conf) => Some(build_tls_acceptor(tls_conf)?),
+            None => None,
+        };
         let listener = self.bind_listener().await?;
         info!(
-            "WebServer [{}] start successfully, bind address: {}",
-            self.conf.name, bind_addr
+            "WebServer [{}] start successfully, bind address: {}, tls: {}",
+            self.conf.name,
+            bind_addr,
+            tls_acceptor.is_some()
         );
         self.monitor.advance_running();
-        self.serve_listener(listener).await
+        self.serve_listener(listener, tls_acceptor).await
     }
 }
 

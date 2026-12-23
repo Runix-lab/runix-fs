@@ -82,6 +82,7 @@ impl WriteFrame {
                 self.buf.extend_from_slice(data);
             }
             self.io.write_all(&self.buf.split()).await?;
+            self.io.flush().await?;
         } else {
             if !self.buf.is_empty() {
                 self.io.write_all(&self.buf.split()).await?;
@@ -133,6 +134,7 @@ impl WriteFrame {
         if !self.buf.is_empty() {
             self.io.write_all(&self.buf.split()).await?;
         }
+        self.io.flush().await?;
         Ok(())
     }
 

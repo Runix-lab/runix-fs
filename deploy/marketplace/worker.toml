@@ -1,0 +1,48 @@
+# Container-ready least-privilege Worker configuration for Runix FS Cloud Service.
+# Install to `/etc/runixfs/worker/worker.toml` (mode 0600, owned by uid 1000).
+# Notice: Worker NEVER receives `admin_token` or Master TLS private keys.
+
+format_master = false
+format_worker = false
+testing = false
+cluster_id = "runixfs"
+
+[master]
+hostname = "runixfs-master"
+rpc_port = 8995
+web_port = 9001
+
+[worker]
+hostname = "runixfs-worker"
+rpc_port = 8997
+web_port = 9002
+data_dir = ["[DISK]/var/lib/runixfs/data"]
+# Sendfile / splice are automatically disabled when RPC TLS is enabled.
+enable_send_file = false
+enable_splice = false
+
+[client]
+hostname = "runixfs-worker"
+master_addrs = [
+    { hostname = "runixfs-master", port = 8995 },
+]
+
+[security]
+auth_enabled = true
+web_auth_enabled = true
+# Worker receives ONLY worker_token (never admin_token).
+worker_token = "REPLACE_WITH_64_HEX_WORKER_TOKEN"
+client_auth_token = "REPLACE_WITH_64_HEX_WORKER_TOKEN"
+
+tls_enabled = true
+tls_cert_path = "/etc/runixfs/worker/tls/worker.crt"
+tls_key_path = "/etc/runixfs/worker/tls/worker.key"
+tls_ca_path = "/etc/runixfs/worker/tls/ca.crt"
+tls_require_client_cert = false
+
+web_tls_enabled = true
+web_tls_cert_path = "/etc/runixfs/worker/tls/worker.crt"
+web_tls_key_path = "/etc/runixfs/worker/tls/worker.key"
+
+client_tls_ca_path = "/etc/runixfs/worker/tls/ca.crt"
+client_tls_server_name = "master.fs.runixcloud.io"

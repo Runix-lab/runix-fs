@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added JournalWriter::log_tenant_state for
+// Raft replication of tenant lifecycle mutations, 2026-12-23.
 #![allow(clippy::result_large_err)]
 
 use crate::master::journal::*;
@@ -434,6 +436,21 @@ impl JournalWriter {
             id,
         };
         self.send(fs_dir, JournalEntry::UnMount(entry))
+    }
+
+    pub fn log_tenant_state(
+        &self,
+        fs_dir: &FsDir,
+        tenant_id: String,
+        payload: Option<Vec<u8>>,
+    ) -> FsResult<()> {
+        let entry = TenantStateEntry {
+            op_id: fs_dir.next_op_id(),
+            rpc_id: 0,
+            tenant_id,
+            payload,
+        };
+        self.send(fs_dir, JournalEntry::TenantState(entry))
     }
 
     pub fn log_set_attr(&self, fs_dir: &FsDir, inp: &InodePath, opts: SetAttrOpts) -> FsResult<()> {

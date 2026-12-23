@@ -12,15 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Multi-tenant namespace isolation, hard byte/inode quota enforcement, and
-//! RocksDB-backed tenant lifecycle management for Runix FS.
+//! Multi-tenant namespace isolation, hard byte/inode quota enforcement,
+//! block-level authorization & uncommitted budget reservation, monotonic
+//! fencing epochs, and Raft-replicated RocksDB persistence for Runix FS.
 
 use crate::master::fs::MasterFilesystem;
+use crate::master::meta::InodeId;
 use curvine_core_error::ErrorImpl;
 use curvine_error::{FsError, FsResult};
 use curvine_model::FileType;
 use curvine_net::net::AuthRole;
-use curvine_rpc::security::{AuthPrincipal, AuthRegistry, RPC_AUTH_MAX_TOKEN_LEN};
+use curvine_rpc::security::{
+    decode_token_sha256_hex, hash_token_sha256, hash_token_sha256_hex, AuthRegistry,
+    RPC_AUTH_MAX_TOKEN_LEN,
+};
 use curvine_runtime::common::LocalTime;
 use parking_lot::{Mutex, RwLock};
 use rand::rngs::OsRng;
@@ -42,6 +47,11 @@ pub struct TenantPolicy {
     pub read_only: bool,
     #[serde(default)]
     pub suspended: bool,
+    /// Monotonic fencing epoch preventing stale provisioning retries or
+    /// delayed rollbacks from resurrecting a cancelled tenant or killing a
+    /// newer paid lease.
+    #[serde(default)]
+    pub fencing_epoch: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -73,6 +83,10 @@ pub struct UpsertTenantRequest {
     pub read_only: bool,
     #[serde(default)]
     pub suspended: bool,
+    /// Optional monotonic fencing epoch (e.g. Marketplace lease epoch). When
+    /// provided, stale epochs are rejected and cannot clear a suspended state.
+    #[serde(default)]
+    pub fencing_epoch: Option<u64>,
     /// Optional explicit token. When omitted on initial tenant creation, the
     /// Master generates a cryptographically random token and returns it once.
     #[serde(default)]
@@ -88,9 +102,23 @@ impl fmt::Debug for UpsertTenantRequest {
             .field("max_inodes", &self.max_inodes)
             .field("read_only", &self.read_only)
             .field("suspended", &self.suspended)
+            .field("fencing_epoch", &self.fencing_epoch)
             .field("token", &self.token.as_ref().map(|_| "***"))
             .finish()
     }
+}
+
+/// Optional payload for `POST /api/admin/tenants/:tenant_id/suspend`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SuspendTenantRequest {
+    /// Rollback-fencing guard: if set and the tenant's current `fencing_epoch`
+    /// is strictly greater than `expected_epoch`, the suspend is rejected so a
+    /// stale worker cannot kill a newer lease's active tenant.
+    #[serde(default)]
+    pub expected_epoch: Option<u64>,
+    /// Floor for advancing `fencing_epoch` on cancellation suspend.
+    #[serde(default)]
+    pub min_epoch: Option<u64>,
 }
 
 /// Response payload for tenant create/update/resume operations.
@@ -106,23 +134,32 @@ pub struct UpsertTenantResponse {
 #[derive(Clone, Serialize, Deserialize)]
 struct PersistedTenantRecord {
     policy: TenantPolicy,
+    /// Hex-encoded SHA-256 digest of the tenant bearer token. Plaintext tokens
+    /// are NEVER written to RocksDB or Raft journal entries.
     #[serde(default)]
-    token: Option<String>,
+    token_sha256: Option<String>,
 }
 
 impl fmt::Debug for PersistedTenantRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PersistedTenantRecord")
             .field("policy", &self.policy)
-            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("token_sha256", &self.token_sha256.as_ref().map(|_| "***"))
             .finish()
     }
+}
+
+#[derive(Clone)]
+struct BlockGrant {
+    tenant_id: String,
+    max_bytes: u64,
 }
 
 #[derive(Clone)]
 struct TenantEntry {
     record: PersistedTenantRecord,
     usage: TenantUsage,
+    reserved_bytes: u64,
 }
 
 pub fn permission_denied(msg: impl Into<String>) -> FsError {
@@ -185,6 +222,11 @@ pub fn normalize_strict_path(raw: &str) -> FsResult<String> {
 
 /// Normalize and validate a tenant's namespace root prefix.
 pub fn normalize_tenant_root(raw: &str) -> FsResult<String> {
+    if raw.contains(['*', '?', '[', ']', '{', '}']) {
+        return Err(FsError::invalid_argument(
+            "tenant root_prefix cannot contain glob metacharacters",
+        ));
+    }
     let norm = normalize_strict_path(raw)
         .map_err(|e| FsError::invalid_argument(format!("invalid tenant root_prefix: {e}")))?;
     if norm == "/" {
@@ -238,43 +280,27 @@ pub fn check_tenant_path(root: &str, raw_path: &str, allow_root: bool) -> FsResu
 }
 
 /// Validate a symlink target created at `link_path` so it can never resolve
-/// outside `root` (whether absolute or relative).
+/// outside `root` — even if the symlink or an ancestor directory is later
+/// renamed or hard-linked to a shallower depth within `root`.
+///
+/// Absolute targets must stay strictly within `root` without `.`/`..`;
+/// relative targets must not contain `..` segments.
 pub fn check_tenant_symlink_target(root: &str, link_path: &str, target: &str) -> FsResult<()> {
     if target.is_empty() || target.contains('\0') {
         return Err(permission_denied("invalid symlink target"));
     }
+    let _ = check_tenant_path(root, link_path, false)?;
     if target.starts_with('/') {
         let _ = check_tenant_path(root, target, true)?;
         return Ok(());
     }
-    let norm_link = check_tenant_path(root, link_path, false)?;
-    let parent = match norm_link.rfind('/') {
-        Some(0) | None => "/",
-        Some(idx) => &norm_link[..idx],
-    };
-    let mut stack: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
-    let root_depth = root.split('/').filter(|s| !s.is_empty()).count();
     for seg in target.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                if stack.len() <= root_depth {
-                    return Err(permission_denied(format!(
-                        "relative symlink target '{}' escapes tenant root '{}'",
-                        target, root
-                    )));
-                }
-                stack.pop();
-            }
-            other => stack.push(other),
+        if seg == ".." {
+            return Err(permission_denied(format!(
+                "relative symlink target '{}' containing '..' is forbidden in tenant namespace '{}'",
+                target, root
+            )));
         }
-    }
-    let resolved = format!("/{}", stack.join("/"));
-    if !is_within_root(root, &resolved) {
-        return Err(permission_denied(format!(
-            "symlink target '{}' resolves outside tenant root '{}'",
-            target, root
-        )));
     }
     Ok(())
 }
@@ -336,12 +362,17 @@ fn tenant_principal_name(tenant_id: &str) -> String {
 }
 
 /// Manages multi-tenant policies, live credential binding, per-tenant write
-/// serialization, and RocksDB-backed crash-consistent quota accounting.
+/// serialization, uncommitted block budget reservations, and Raft-replicated
+/// RocksDB persistence.
 pub struct TenantManager {
     fs: MasterFilesystem,
     auth_registry: AuthRegistry,
+    /// Global lock serializing tenant creation/update/delete/reload so
+    /// concurrent `upsert_tenant` calls can never race past `roots_overlap`.
+    admin_lock: Mutex<()>,
     tenants: RwLock<HashMap<String, TenantEntry>>,
     locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+    block_grants: RwLock<HashMap<i64, BlockGrant>>,
 }
 
 impl TenantManager {
@@ -349,19 +380,27 @@ impl TenantManager {
         Self {
             fs,
             auth_registry,
+            admin_lock: Mutex::new(()),
             tenants: RwLock::new(HashMap::new()),
             locks: RwLock::new(HashMap::new()),
+            block_grants: RwLock::new(HashMap::new()),
         }
     }
 
     /// Restore all persisted tenant policies and active tokens from RocksDB
     /// `CF_COMMON` and reconcile exact usage directly from `FsDir`.
+    ///
+    /// Atomically replaces all `AuthRole::Tenant` entries in `auth_registry` so
+    /// suspended or deleted tenants from a Raft replay or snapshot restore can
+    /// never retain stale credentials.
     pub fn load_from_store(&self) -> FsResult<()> {
+        let _admin_guard = self.admin_lock.lock();
         let rows = {
             let fs_dir = self.fs.fs_dir.read();
             fs_dir.store.list_tenants_raw()?
         };
         let mut loaded = HashMap::with_capacity(rows.len());
+        let mut active_principals = Vec::new();
         for (tenant_id, payload) in rows {
             let record: PersistedTenantRecord = serde_json::from_slice(&payload).map_err(|e| {
                 FsError::common(format!(
@@ -371,24 +410,33 @@ impl TenantManager {
             })?;
             let usage = Self::compute_subtree_usage(&self.fs, &record.policy.root_prefix)?;
             if !record.policy.suspended {
-                if let Some(token) = &record.token {
-                    self.auth_registry
-                        .upsert_principal(AuthPrincipal {
-                            principal: tenant_principal_name(&record.policy.tenant_id),
-                            token: token.clone(),
-                            role: AuthRole::Tenant,
-                            tenant_id: Some(record.policy.tenant_id.clone()),
-                        })
-                        .map_err(|e| FsError::common(e.to_string()))?;
+                if let Some(hex_digest) = &record.token_sha256 {
+                    let digest = decode_token_sha256_hex(hex_digest).ok_or_else(|| {
+                        FsError::common(format!(
+                            "corrupted token_sha256 for persisted tenant '{}'",
+                            record.policy.tenant_id
+                        ))
+                    })?;
+                    active_principals.push((
+                        tenant_principal_name(&record.policy.tenant_id),
+                        digest,
+                        record.policy.tenant_id.clone(),
+                    ));
                 }
-            } else {
-                let _ = self.auth_registry.revoke_tenant(&record.policy.tenant_id);
             }
             loaded.insert(
                 record.policy.tenant_id.clone(),
-                TenantEntry { record, usage },
+                TenantEntry {
+                    record,
+                    usage,
+                    reserved_bytes: 0,
+                },
             );
         }
+        self.auth_registry
+            .replace_tenant_principal_hashes(active_principals)
+            .map_err(|e| FsError::common(e.to_string()))?;
+        self.block_grants.write().clear();
         *self.tenants.write() = loaded;
         Ok(())
     }
@@ -434,9 +482,8 @@ impl TenantManager {
             .map(|e| e.record.policy.clone())
     }
 
-    /// Verify that a candidate inode_id actually resolves to a path strictly
-    /// inside `root_prefix`. Prevents cross-tenant `*_by_id` bypasses where a
-    /// tenant submits a benign path with another tenant's `inode_id`.
+    /// Verify that a candidate `inode_id` resolves to a path strictly inside
+    /// `root_prefix`. Prevents cross-tenant `*_by_id` bypasses.
     pub fn check_inode_within_root(
         &self,
         root_prefix: &str,
@@ -459,8 +506,184 @@ impl TenantManager {
         Ok(())
     }
 
+    /// Verify that a path does not resolve through a bind-view mount pointing
+    /// outside `root_prefix`.
+    pub fn check_resolved_within_root(
+        &self,
+        root_prefix: &str,
+        raw_path: &str,
+        allow_root: bool,
+    ) -> FsResult<String> {
+        let norm = check_tenant_path(root_prefix, raw_path, allow_root)?;
+        let resolved = self.fs.canonical_cv_path_for(&norm)?;
+        let _ = check_tenant_path(root_prefix, &resolved, allow_root)?;
+        Ok(norm)
+    }
+
+    /// Reserve uncommitted byte budget for a newly allocated block `block_id`
+    /// so a tenant cannot write unbounded data directly to Workers without
+    /// calling `CompleteFile`.
+    ///
+    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
+    pub fn reserve_block_locked(
+        &self,
+        tenant_id: &str,
+        block_id: i64,
+        requested_block_size: u64,
+    ) -> FsResult<u64> {
+        let mut tenants = self.tenants.write();
+        let entry = tenants.get_mut(tenant_id).ok_or_else(|| {
+            permission_denied(format!("tenant '{}' is not registered", tenant_id))
+        })?;
+        let total_accounted = entry.usage.used_bytes.saturating_add(entry.reserved_bytes);
+        let remaining = entry
+            .record
+            .policy
+            .max_bytes
+            .saturating_sub(total_accounted);
+        if remaining == 0 {
+            return Err(quota_exceeded(format!(
+                "tenant '{}' storage quota exhausted (used={} + reserved={} >= max_bytes={})",
+                tenant_id,
+                entry.usage.used_bytes,
+                entry.reserved_bytes,
+                entry.record.policy.max_bytes
+            )));
+        }
+        let grant_bytes = requested_block_size.max(1).min(remaining);
+        let mut grants = self.block_grants.write();
+        if let Some(prev) = grants.insert(
+            block_id,
+            BlockGrant {
+                tenant_id: tenant_id.to_string(),
+                max_bytes: grant_bytes,
+            },
+        ) {
+            if prev.tenant_id == tenant_id {
+                entry.reserved_bytes = entry.reserved_bytes.saturating_sub(prev.max_bytes);
+            }
+        }
+        entry.reserved_bytes = entry.reserved_bytes.saturating_add(grant_bytes);
+        Ok(grant_bytes)
+    }
+
+    /// Release uncommitted block reservations once blocks are committed,
+    /// truncated, or deleted.
+    ///
+    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
+    pub fn release_blocks_locked(&self, tenant_id: &str, block_ids: &[i64]) {
+        if block_ids.is_empty() {
+            return;
+        }
+        let mut grants = self.block_grants.write();
+        let mut released: u64 = 0;
+        for id in block_ids {
+            if grants
+                .get(id)
+                .is_some_and(|grant| grant.tenant_id == tenant_id)
+            {
+                if let Some(grant) = grants.remove(id) {
+                    released = released.saturating_add(grant.max_bytes);
+                }
+            }
+        }
+        if released > 0 {
+            if let Some(entry) = self.tenants.write().get_mut(tenant_id) {
+                entry.reserved_bytes = entry.reserved_bytes.saturating_sub(released);
+            }
+        }
+    }
+
+    /// Release all uncommitted block reservations belonging to a single inode
+    /// (used when a file is completed, overwritten, resized, or deleted).
+    ///
+    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
+    pub fn release_inode_blocks_locked(&self, tenant_id: &str, inode_id: i64) {
+        if inode_id <= 0 {
+            return;
+        }
+        let matching: Vec<i64> = self
+            .block_grants
+            .read()
+            .iter()
+            .filter_map(|(&bid, grant)| {
+                (grant.tenant_id == tenant_id && InodeId::get_id(bid) == inode_id).then_some(bid)
+            })
+            .collect();
+        self.release_blocks_locked(tenant_id, &matching);
+    }
+
+    /// Authorize a Worker data-plane `ReadBlock` / `WriteBlock` /
+    /// `WriteBlocksBatch` request for `tenant_id` on `block_id`.
+    ///
+    /// Enforces:
+    /// 1. Tenant exists and is NOT suspended (instant revocation even on
+    ///    long-lived keep-alive Worker TCP connections).
+    /// 2. Write rejected if `policy.read_only`.
+    /// 3. `block_id` deterministically maps via `InodeId::get_id(block_id)` to
+    ///    an inode strictly inside `policy.root_prefix` (zero cross-tenant
+    ///    block read or overwrite).
+    /// 4. Returns the hard maximum bytes the Worker may accept for this block.
+    pub fn authorize_block(&self, tenant_id: &str, block_id: i64, is_write: bool) -> FsResult<u64> {
+        let policy = self.active_policy(tenant_id)?;
+        if is_write && policy.read_only {
+            return Err(FsError::read_only_msg(format!(
+                "tenant '{}' is read-only",
+                tenant_id
+            )));
+        }
+        let inode_id = InodeId::get_id(block_id);
+        if inode_id <= 0 {
+            return Err(permission_denied(format!(
+                "invalid block_id {} for tenant '{}'",
+                block_id, tenant_id
+            )));
+        }
+        self.check_inode_within_root(&policy.root_prefix, Some(inode_id))?;
+
+        // Cross-check in-memory block grants first.
+        if let Some(grant) = self.block_grants.read().get(&block_id) {
+            if grant.tenant_id != tenant_id {
+                return Err(permission_denied(format!(
+                    "block {} does not belong to tenant '{}'",
+                    block_id, tenant_id
+                )));
+            }
+            return Ok(grant.max_bytes);
+        }
+
+        // Committed or post-restart block: verify the inode actually exists in
+        // FsDir and derive the safe byte cap from remaining tenant quota.
+        let file_block_size = {
+            let fs_dir = self.fs.fs_dir.read();
+            let inode = fs_dir.store.get_inode(inode_id, None)?.ok_or_else(|| {
+                permission_denied(format!(
+                    "inode {} for block {} not found",
+                    inode_id, block_id
+                ))
+            })?;
+            let file = inode.as_file_ref()?;
+            if !file.blocks.iter().any(|b| b.id == block_id) {
+                return Err(permission_denied(format!(
+                    "block {} is not allocated to inode {}",
+                    block_id, inode_id
+                )));
+            }
+            if !is_write {
+                return Ok(file.block_size as u64);
+            }
+            file.block_size as u64
+        };
+
+        // Write path without an active in-memory grant (e.g. Master restarted
+        // mid-write): bound by remaining tenant quota.
+        let lock = self.tenant_lock(tenant_id);
+        let _guard = lock.lock();
+        self.reserve_block_locked(tenant_id, block_id, file_block_size)
+    }
+
     /// Create or update a tenant, create its isolated namespace root directory,
-    /// persist to RocksDB, and sync live `AuthRegistry` credentials.
+    /// replicate via Raft + RocksDB, and sync live `AuthRegistry` credentials.
     pub fn upsert_tenant(&self, req: UpsertTenantRequest) -> FsResult<UpsertTenantResponse> {
         let tenant_id = validate_tenant_id(&req.tenant_id)?.to_string();
         let requested_root = req
@@ -481,11 +704,12 @@ impl TenantManager {
             }
         }
 
+        // Global admin_lock prevents concurrent `upsert_tenant` calls from
+        // racing past the `roots_overlap` check.
+        let _admin_guard = self.admin_lock.lock();
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
-        // Reject root prefix collisions with any OTHER tenant, and prevent
-        // silently reparenting an existing tenant to a different root.
         let existing_record = {
             let guard = self.tenants.read();
             for (other_id, entry) in guard.iter() {
@@ -508,11 +732,36 @@ impl TenantManager {
                     tenant_id, existing.policy.root_prefix, root_prefix
                 )));
             }
+            if let Some(incoming_epoch) = req.fencing_epoch {
+                if incoming_epoch < existing.policy.fencing_epoch {
+                    return Err(FsError::invalid_argument(format!(
+                        "stale fencing_epoch {} < current {} for tenant '{}'",
+                        incoming_epoch, existing.policy.fencing_epoch, tenant_id
+                    )));
+                }
+                if existing.policy.suspended
+                    && !req.suspended
+                    && incoming_epoch <= existing.policy.fencing_epoch
+                {
+                    return Err(FsError::invalid_argument(format!(
+                        "refusing stale reactivation of suspended tenant '{}' at epoch {} <= {}",
+                        tenant_id, incoming_epoch, existing.policy.fencing_epoch
+                    )));
+                }
+            }
         }
 
         // Ensure the tenant root directory exists in the filesystem.
+        // Refuse creating a brand-new tenant on a non-empty existing directory
+        // so a newly provisioned tenant can never silently inherit retained
+        // data from a previously deleted tenant.
         if !self.fs.exists(&root_prefix)? {
             let _ = self.fs.mkdir(&root_prefix, true)?;
+        } else if existing_record.is_none() && !self.fs.list_status(&root_prefix)?.is_empty() {
+            return Err(FsError::invalid_argument(format!(
+                "refusing to create new tenant '{}' on non-empty directory '{}'",
+                tenant_id, root_prefix
+            )));
         }
 
         let now_ms = LocalTime::mills() as i64;
@@ -520,14 +769,40 @@ impl TenantManager {
             .as_ref()
             .map(|r| r.policy.created_at_ms)
             .unwrap_or(now_ms);
-        let (stored_token, returned_token) = match (&existing_record, req.token) {
-            (_, Some(explicit)) => (Some(explicit.clone()), Some(explicit)),
-            (Some(existing), None) => (existing.token.clone(), None),
-            (None, None) => {
-                let generated = generate_tenant_token();
-                (Some(generated.clone()), Some(generated))
-            }
+        let next_epoch = match (&existing_record, req.fencing_epoch) {
+            (Some(existing), Some(incoming)) => existing.policy.fencing_epoch.max(incoming),
+            (Some(existing), None) => existing.policy.fencing_epoch,
+            (None, Some(incoming)) => incoming,
+            (None, None) => 0,
         };
+
+        let (stored_hash_hex, stored_hash_bytes, returned_token) =
+            match (&existing_record, req.token) {
+                (_, Some(explicit)) => {
+                    let bytes = hash_token_sha256(&explicit);
+                    (
+                        Some(hash_token_sha256_hex(&explicit)),
+                        Some(bytes),
+                        Some(explicit),
+                    )
+                }
+                (Some(existing), None) => {
+                    let bytes = existing
+                        .token_sha256
+                        .as_deref()
+                        .and_then(decode_token_sha256_hex);
+                    (existing.token_sha256.clone(), bytes, None)
+                }
+                (None, None) => {
+                    let generated = generate_tenant_token();
+                    let bytes = hash_token_sha256(&generated);
+                    (
+                        Some(hash_token_sha256_hex(&generated)),
+                        Some(bytes),
+                        Some(generated),
+                    )
+                }
+            };
 
         let policy = TenantPolicy {
             tenant_id: tenant_id.clone(),
@@ -536,37 +811,72 @@ impl TenantManager {
             max_inodes: req.max_inodes,
             read_only: req.read_only,
             suspended: req.suspended,
+            fencing_epoch: next_epoch,
             created_at_ms,
             updated_at_ms: now_ms,
         };
         let record = PersistedTenantRecord {
             policy: policy.clone(),
-            token: stored_token.clone(),
+            token_sha256: stored_hash_hex,
         };
 
-        self.persist_record(&record)?;
+        // Validate credential uniqueness BEFORE persisting so a duplicate token
+        // cannot write a half-active record to Raft/RocksDB.
+        if !policy.suspended {
+            if let Some(digest) = stored_hash_bytes {
+                self.auth_registry
+                    .upsert_principal_hash(
+                        tenant_principal_name(&tenant_id),
+                        digest,
+                        AuthRole::Tenant,
+                        Some(tenant_id.clone()),
+                    )
+                    .map_err(|e| FsError::invalid_argument(e.to_string()))?;
+            }
+        }
+
+        if let Err(err) = self.persist_record(&record) {
+            // Roll back auth_registry on persistence failure.
+            if let Some(prev) = &existing_record {
+                if prev.policy.suspended {
+                    let _ = self.auth_registry.revoke_tenant(&tenant_id);
+                } else if let Some(prev_bytes) = prev
+                    .token_sha256
+                    .as_deref()
+                    .and_then(decode_token_sha256_hex)
+                {
+                    let _ = self.auth_registry.upsert_principal_hash(
+                        tenant_principal_name(&tenant_id),
+                        prev_bytes,
+                        AuthRole::Tenant,
+                        Some(tenant_id.clone()),
+                    );
+                }
+            } else {
+                let _ = self.auth_registry.revoke_tenant(&tenant_id);
+            }
+            return Err(err);
+        }
 
         if policy.suspended {
             self.auth_registry
                 .revoke_tenant(&tenant_id)
                 .map_err(|e| FsError::common(e.to_string()))?;
-        } else if let Some(token) = &stored_token {
-            self.auth_registry
-                .upsert_principal(AuthPrincipal {
-                    principal: tenant_principal_name(&tenant_id),
-                    token: token.clone(),
-                    role: AuthRole::Tenant,
-                    tenant_id: Some(tenant_id.clone()),
-                })
-                .map_err(|e| FsError::common(e.to_string()))?;
         }
 
         let usage = Self::compute_subtree_usage(&self.fs, &root_prefix)?;
+        let prev_reserved = self
+            .tenants
+            .read()
+            .get(&tenant_id)
+            .map(|e| e.reserved_bytes)
+            .unwrap_or(0);
         self.tenants.write().insert(
             tenant_id,
             TenantEntry {
                 record,
                 usage: usage.clone(),
+                reserved_bytes: prev_reserved,
             },
         );
 
@@ -580,7 +890,16 @@ impl TenantManager {
     /// Immediately suspend a tenant and revoke all live credentials without
     /// deleting any tenant data.
     pub fn suspend_tenant(&self, tenant_id: &str) -> FsResult<Option<TenantSnapshot>> {
+        self.suspend_tenant_fenced(tenant_id, SuspendTenantRequest::default())
+    }
+
+    pub fn suspend_tenant_fenced(
+        &self,
+        tenant_id: &str,
+        req: SuspendTenantRequest,
+    ) -> FsResult<Option<TenantSnapshot>> {
         let tenant_id = validate_tenant_id(tenant_id)?.to_string();
+        let _admin_guard = self.admin_lock.lock();
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
@@ -588,7 +907,20 @@ impl TenantManager {
             Some(entry) => entry.record.clone(),
             None => return Ok(None),
         };
+        if let Some(expected) = req.expected_epoch {
+            if record.policy.fencing_epoch > expected {
+                return Err(FsError::invalid_argument(format!(
+                    "stale rollback expected_epoch {} < current {} for tenant '{}'",
+                    expected, record.policy.fencing_epoch, tenant_id
+                )));
+            }
+        }
         record.policy.suspended = true;
+        record.policy.fencing_epoch = record
+            .policy
+            .fencing_epoch
+            .max(req.min_epoch.unwrap_or(0))
+            .saturating_add(1);
         record.policy.updated_at_ms = LocalTime::mills() as i64;
         self.persist_record(&record)?;
 
@@ -601,9 +933,14 @@ impl TenantManager {
             policy: record.policy.clone(),
             usage: usage.clone(),
         };
-        self.tenants
-            .write()
-            .insert(tenant_id, TenantEntry { record, usage });
+        self.tenants.write().insert(
+            tenant_id,
+            TenantEntry {
+                record,
+                usage,
+                reserved_bytes: 0,
+            },
+        );
         Ok(Some(snapshot))
     }
 
@@ -623,6 +960,7 @@ impl TenantManager {
                 )));
             }
         }
+        let _admin_guard = self.admin_lock.lock();
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
@@ -631,24 +969,32 @@ impl TenantManager {
             None => return Ok(None),
         };
         record.policy.suspended = false;
+        record.policy.fencing_epoch = record.policy.fencing_epoch.saturating_add(1);
         record.policy.updated_at_ms = LocalTime::mills() as i64;
-        let returned_token = if let Some(tok) = new_token {
-            record.token = Some(tok.clone());
-            Some(tok)
+        let (returned_token, hash_bytes) = if let Some(tok) = new_token {
+            let bytes = hash_token_sha256(&tok);
+            record.token_sha256 = Some(hash_token_sha256_hex(&tok));
+            (Some(tok), Some(bytes))
         } else {
-            None
+            let bytes = record
+                .token_sha256
+                .as_deref()
+                .and_then(decode_token_sha256_hex);
+            (None, bytes)
         };
-        self.persist_record(&record)?;
-
-        if let Some(token) = &record.token {
+        if let Some(digest) = hash_bytes {
             self.auth_registry
-                .upsert_principal(AuthPrincipal {
-                    principal: tenant_principal_name(&tenant_id),
-                    token: token.clone(),
-                    role: AuthRole::Tenant,
-                    tenant_id: Some(tenant_id.clone()),
-                })
-                .map_err(|e| FsError::common(e.to_string()))?;
+                .upsert_principal_hash(
+                    tenant_principal_name(&tenant_id),
+                    digest,
+                    AuthRole::Tenant,
+                    Some(tenant_id.clone()),
+                )
+                .map_err(|e| FsError::invalid_argument(e.to_string()))?;
+        }
+        if let Err(err) = self.persist_record(&record) {
+            let _ = self.auth_registry.revoke_tenant(&tenant_id);
+            return Err(err);
         }
 
         let usage = Self::compute_subtree_usage(&self.fs, &record.policy.root_prefix)?;
@@ -657,30 +1003,45 @@ impl TenantManager {
             usage: usage.clone(),
             token: returned_token,
         };
-        self.tenants
-            .write()
-            .insert(tenant_id, TenantEntry { record, usage });
+        self.tenants.write().insert(
+            tenant_id,
+            TenantEntry {
+                record,
+                usage,
+                reserved_bytes: 0,
+            },
+        );
         Ok(Some(resp))
     }
 
     /// Remove tenant policy & revoke its credentials (data is retained on disk
     /// for safety / audit / customer export).
+    ///
+    /// Persists deletion to RocksDB + Raft FIRST before removing in-memory
+    /// state so a storage failure never produces split-brain revival on restart.
     pub fn delete_tenant(&self, tenant_id: &str) -> FsResult<bool> {
         let tenant_id = validate_tenant_id(tenant_id)?.to_string();
+        let _admin_guard = self.admin_lock.lock();
         let lock = self.tenant_lock(&tenant_id);
         let _tenant_guard = lock.lock();
 
-        let existed = self.tenants.write().remove(&tenant_id).is_some();
-        if !existed {
+        if !self.tenants.read().contains_key(&tenant_id) {
             return Ok(false);
         }
         {
-            let fs_dir = self.fs.fs_dir.read();
+            let fs_dir = self.fs.fs_dir.write();
             fs_dir.store.delete_tenant_raw(&tenant_id)?;
+            fs_dir
+                .journal_writer
+                .log_tenant_state(&fs_dir, tenant_id.clone(), None)?;
         }
         self.auth_registry
             .revoke_tenant(&tenant_id)
             .map_err(|e| FsError::common(e.to_string()))?;
+        self.block_grants
+            .write()
+            .retain(|_, grant| grant.tenant_id != tenant_id);
+        self.tenants.write().remove(&tenant_id);
         Ok(true)
     }
 
@@ -738,6 +1099,99 @@ impl TenantManager {
         Ok(())
     }
 
+    /// Verify that a tenant has enough remaining quota to commit `add_bytes`
+    /// (releasing reservations for `committing_block_ids`) AND still has at
+    /// least 1 byte of headroom left to allocate a new block.
+    ///
+    /// Caller MUST hold `self.tenant_lock(tenant_id)`.
+    pub fn check_add_block_headroom_locked(
+        &self,
+        tenant_id: &str,
+        add_bytes: u64,
+        committing_block_ids: &[i64],
+    ) -> FsResult<()> {
+        let guard = self.tenants.read();
+        let entry = guard.get(tenant_id).ok_or_else(|| {
+            permission_denied(format!("tenant '{}' is not registered", tenant_id))
+        })?;
+        let max_bytes = entry.record.policy.max_bytes;
+        let projected_used = entry.usage.used_bytes.saturating_add(add_bytes);
+        if projected_used > max_bytes {
+            return Err(quota_exceeded(format!(
+                "tenant '{}' storage quota exceeded: used_bytes={} + delta={} > max_bytes={}",
+                tenant_id, entry.usage.used_bytes, add_bytes, max_bytes
+            )));
+        }
+        let grants = self.block_grants.read();
+        let mut releasing = 0u64;
+        for bid in committing_block_ids {
+            if let Some(grant) = grants.get(bid) {
+                if grant.tenant_id == tenant_id {
+                    releasing = releasing.saturating_add(grant.max_bytes);
+                }
+            }
+        }
+        let remaining_reserved = entry.reserved_bytes.saturating_sub(releasing);
+        if projected_used.saturating_add(remaining_reserved) >= max_bytes {
+            return Err(quota_exceeded(format!(
+                "tenant '{}' storage quota exhausted: used={} + delta={} + reserved={} >= max_bytes={}",
+                tenant_id, entry.usage.used_bytes, add_bytes, remaining_reserved, max_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compute exact `(bytes, inodes)` removed by deleting `target_path`
+    /// without scanning the entire tenant root. Returns `Ok(None)` if any
+    /// entry inside the subtree has `nlink > 1` (hard-linked file whose
+    /// bytes might still be referenced elsewhere in the tenant namespace),
+    /// signaling the caller to fall back to `reconcile_locked`.
+    pub fn compute_deleted_subtree_delta(
+        fs: &MasterFilesystem,
+        target_path: &str,
+    ) -> FsResult<Option<(u64, u64)>> {
+        let root_status = match fs.file_status(target_path) {
+            Ok(st) => st,
+            Err(e) if matches!(e.kind(), curvine_error::ErrorKind::FileNotFound) => {
+                return Ok(Some((0, 0)));
+            }
+            Err(e) => return Err(e),
+        };
+        if !root_status.is_dir || root_status.file_type == FileType::Link {
+            if root_status.nlink > 1 {
+                return Ok(None);
+            }
+            let bytes = if root_status.file_type == FileType::Link {
+                0
+            } else {
+                root_status.len.max(0) as u64
+            };
+            return Ok(Some((bytes, 1)));
+        }
+
+        let mut queue = VecDeque::new();
+        queue.push_back(root_status.path);
+        let mut bytes: u64 = 0;
+        let mut inodes: u64 = 1; // the directory itself
+        while let Some(dir) = queue.pop_front() {
+            let children = fs.list_status(&dir)?;
+            for child in children {
+                inodes = inodes.saturating_add(1);
+                if child.is_dir && child.file_type != FileType::Link {
+                    queue.push_back(child.path);
+                } else if child.file_type != FileType::Link {
+                    if child.nlink > 1 {
+                        return Ok(None);
+                    }
+                    if child.len > 0 {
+                        bytes = bytes.saturating_add(child.len as u64);
+                    }
+                }
+            }
+        }
+        Ok(Some((bytes, inodes)))
+    }
+
     /// Caller MUST hold `self.tenant_lock(tenant_id)`.
     pub fn check_bytes_locked(
         &self,
@@ -752,10 +1206,12 @@ impl TenantManager {
         let max_bytes = entry.record.policy.max_bytes;
         let used_bytes = entry.usage.used_bytes;
         if add_bytes == 0 {
-            if require_headroom_when_zero && used_bytes >= max_bytes {
+            if require_headroom_when_zero
+                && used_bytes.saturating_add(entry.reserved_bytes) >= max_bytes
+            {
                 return Err(quota_exceeded(format!(
-                    "tenant '{}' storage quota reached: used_bytes={} >= max_bytes={}",
-                    tenant_id, used_bytes, max_bytes
+                    "tenant '{}' storage quota reached: used_bytes={} + reserved={} >= max_bytes={}",
+                    tenant_id, used_bytes, entry.reserved_bytes, max_bytes
                 )));
             }
             return Ok(());
@@ -790,7 +1246,7 @@ impl TenantManager {
     }
 
     /// Count how many missing directory/file segments under `root_prefix` will
-    /// be created by a `mkdir(..., create_parent)` or `create_file(..., create_parent)`.
+    /// be created by a `mkdir`, `create_file`, or `link`.
     pub fn count_missing_inodes(
         &self,
         root_prefix: &str,
@@ -824,10 +1280,7 @@ impl TenantManager {
     /// Walk `root_prefix` iteratively without following symlinks and compute
     /// exact `(used_bytes, used_inodes)` from `FsDir`.
     ///
-    /// - `used_inodes` counts every directory entry strictly below `root_prefix`
-    ///   (prevents hard-link/dentry bombs).
-    /// - `used_bytes` deduplicates regular files by `inode_id` so hard links do
-    ///   not double-charge physical storage bytes.
+    /// Fails closed on metadata errors (never silently skips subtrees).
     pub fn compute_subtree_usage(
         fs: &MasterFilesystem,
         root_prefix: &str,
@@ -842,10 +1295,7 @@ impl TenantManager {
         let mut used_inodes: u64 = 0;
 
         while let Some(dir) = queue.pop_front() {
-            let children = match fs.list_status(&dir) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
+            let children = fs.list_status(&dir)?;
             for child in children {
                 used_inodes = used_inodes.saturating_add(1);
                 if child.is_dir && child.file_type != FileType::Link {
@@ -867,10 +1317,15 @@ impl TenantManager {
     fn persist_record(&self, record: &PersistedTenantRecord) -> FsResult<()> {
         let payload = serde_json::to_vec(record)
             .map_err(|e| FsError::common(format!("failed to encode tenant record: {e}")))?;
-        let fs_dir = self.fs.fs_dir.read();
+        let fs_dir = self.fs.fs_dir.write();
         fs_dir
             .store
             .put_tenant_raw(&record.policy.tenant_id, &payload)?;
+        fs_dir.journal_writer.log_tenant_state(
+            &fs_dir,
+            record.policy.tenant_id.clone(),
+            Some(payload),
+        )?;
         Ok(())
     }
 }
@@ -921,12 +1376,18 @@ mod tests {
     fn symlink_and_glob_validation_block_escapes() {
         let root = "/tenants/alpha";
         assert!(check_tenant_symlink_target(root, "/tenants/alpha/l", "/tenants/alpha/f").is_ok());
-        assert!(check_tenant_symlink_target(root, "/tenants/alpha/d/l", "../f").is_ok());
+        assert!(check_tenant_symlink_target(root, "/tenants/alpha/d/l", "sub/f").is_ok());
+        // Relative '..' is rejected so Rename/Link to shallower depth can never escape.
+        assert!(check_tenant_symlink_target(root, "/tenants/alpha/d/l", "../f").is_err());
         assert!(check_tenant_symlink_target(root, "/tenants/alpha/l", "../beta/f").is_err());
         assert!(check_tenant_symlink_target(root, "/tenants/alpha/l", "/tenants/beta/f").is_err());
         assert!(
             check_tenant_symlink_target(root, "/tenants/alpha/l", "/tenants/alpha2/f").is_err()
         );
+
+        assert!(normalize_tenant_root("/tenants/alpha*").is_err());
+        assert!(normalize_tenant_root("/tenants/alpha?").is_err());
+        assert!(normalize_tenant_root("/tenants/[a]").is_err());
 
         assert!(check_tenant_glob_pattern(root, "/tenants/alpha/*.parquet").is_ok());
         assert!(check_tenant_glob_pattern(root, "/tenants/alpha/sub/*").is_ok());

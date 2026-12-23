@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exposed lock-free bind-view canonical path
+// resolution for TenantManager isolation checks, 2026-12-23.
 use crate::master::fs::context::ValidateAddBlock;
 use crate::master::fs::follower_block_report::{
     DeferredBlockReport, FollowerBlockReportState, MAX_DEFERRED_FOLLOWER_REPORTS,
@@ -1814,6 +1816,13 @@ impl MasterFilesystem {
             inp.set_display_alias(alias);
         }
         Ok(inp)
+    }
+
+    /// Resolve any bind-view alias on `path` to its canonical Curvine path
+    /// using the lock-free mount-table snapshot (used by `TenantManager` to
+    /// ensure bind views cannot redirect a tenant outside its `root_prefix`).
+    pub(crate) fn canonical_cv_path_for(&self, path: &str) -> FsResult<String> {
+        self.canonical_for(path).map(|(canonical, _)| canonical)
     }
 
     /// Map a view path to the source path. The mount table is read from its

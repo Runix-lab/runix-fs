@@ -8,17 +8,20 @@ from botocore.stub import Stubber
 
 from marketplace_submit import (
     CATALOG,
-    PRODUCT_CODE,
-    PRODUCT_ID,
-    SELLER_ACCOUNT_ID,
+    DEFAULT_PRODUCT_CODE,
+    DEFAULT_PRODUCT_ID,
     MarketplaceSubmitError,
     apply_changeset,
     build_changeset,
+    compute_client_request_token,
     inspect_product,
     validate_fulfillment_url,
     validate_positive_price,
+    validate_region,
     validate_seller_identity,
 )
+
+TEST_SELLER_ACCOUNT = "111122223333"
 
 
 class MarketplaceSubmitTests(unittest.TestCase):
@@ -28,39 +31,39 @@ class MarketplaceSubmitTests(unittest.TestCase):
             stub.add_response(
                 "get_caller_identity",
                 {
-                    "Account": SELLER_ACCOUNT_ID,
-                    "Arn": f"arn:aws:iam::{SELLER_ACCOUNT_ID}:root",
-                    "UserId": SELLER_ACCOUNT_ID,
+                    "Account": TEST_SELLER_ACCOUNT,
+                    "Arn": f"arn:aws:iam::{TEST_SELLER_ACCOUNT}:root",
+                    "UserId": TEST_SELLER_ACCOUNT,
                 },
             )
             with self.assertRaises(MarketplaceSubmitError):
-                validate_seller_identity(sts)
+                validate_seller_identity(sts, TEST_SELLER_ACCOUNT)
 
         with Stubber(sts) as stub:
             stub.add_response(
                 "get_caller_identity",
                 {
-                    "Account": "314694590859",
-                    "Arn": "arn:aws:iam::314694590859:user/kiro",
+                    "Account": "999988887777",
+                    "Arn": "arn:aws:iam::999988887777:user/other",
                     "UserId": "AIDAEXAMPLE",
                 },
             )
             with self.assertRaises(MarketplaceSubmitError):
-                validate_seller_identity(sts)
+                validate_seller_identity(sts, TEST_SELLER_ACCOUNT)
 
         with Stubber(sts) as stub:
             stub.add_response(
                 "get_caller_identity",
                 {
-                    "Account": SELLER_ACCOUNT_ID,
-                    "Arn": f"arn:aws:iam::{SELLER_ACCOUNT_ID}:user/marketplace-deployer",
+                    "Account": TEST_SELLER_ACCOUNT,
+                    "Arn": f"arn:aws:iam::{TEST_SELLER_ACCOUNT}:user/marketplace-deployer",
                     "UserId": "AIDAEXAMPLE",
                 },
             )
-            ident = validate_seller_identity(sts)
-            self.assertEqual(ident["account"], SELLER_ACCOUNT_ID)
+            ident = validate_seller_identity(sts, TEST_SELLER_ACCOUNT)
+            self.assertEqual(ident["account"], TEST_SELLER_ACCOUNT)
 
-    def test_validation_rejects_bad_urls_hyphen_domains_and_zero_price(self):
+    def test_validation_rejects_bad_urls_hyphen_domains_zero_price_and_wrong_region(self):
         with self.assertRaises(MarketplaceSubmitError):
             validate_fulfillment_url("http://fs.runixcloud.io/marketplace/register")
         with self.assertRaises(MarketplaceSubmitError):
@@ -69,6 +72,9 @@ class MarketplaceSubmitTests(unittest.TestCase):
             validate_positive_price("0")
         with self.assertRaises(MarketplaceSubmitError):
             validate_positive_price("-0.01")
+        with self.assertRaises(MarketplaceSubmitError):
+            validate_region("us-west-2")
+        self.assertEqual(validate_region("us-east-1"), "us-east-1")
         self.assertEqual(validate_positive_price("0.001"), "0.001")
 
     def test_build_changeset_targets_existing_staging_product_and_optional_targeting(self):
@@ -89,17 +95,49 @@ class MarketplaceSubmitTests(unittest.TestCase):
             ],
         )
         for ch in cs["ChangeSet"]:
-            self.assertEqual(ch["Entity"]["Identifier"], PRODUCT_ID)
+            self.assertEqual(ch["Entity"]["Identifier"], DEFAULT_PRODUCT_ID)
         self.assertEqual(cs["OfferPricingDraft"]["RatePerUnit"], "0.001")
 
-    def test_inspect_and_gated_apply_with_botocore_stubber(self):
+    def test_apply_rejects_offer_pricing_draft_tampered_entity_and_unapproved(self):
+        sts = boto3.client("sts", region_name="us-east-1")
+        catalog = boto3.client("marketplace-catalog", region_name="us-east-1")
+
+        # Refuses to silently drop OfferPricingDraft on --apply!
+        draft_with_price = build_changeset(price_per_gib_hour="0.002")
+        with self.assertRaises(MarketplaceSubmitError):
+            apply_changeset(
+                sts,
+                catalog,
+                draft_with_price,
+                seller_account_id=TEST_SELLER_ACCOUNT,
+                confirm_product_id=DEFAULT_PRODUCT_ID,
+                approved_by_owner=True,
+            )
+
+        # Refuses tampered Catalog or mismatched Entity.Identifier!
+        tampered = build_changeset()
+        tampered["ChangeSet"][0]["Entity"] = {
+            "Type": "SaaSProduct@1.0",
+            "Identifier": "prod-otherproduct123",
+        }
+        with self.assertRaises(MarketplaceSubmitError):
+            apply_changeset(
+                sts,
+                catalog,
+                tampered,
+                seller_account_id=TEST_SELLER_ACCOUNT,
+                confirm_product_id=DEFAULT_PRODUCT_ID,
+                approved_by_owner=True,
+            )
+
+    def test_inspect_and_gated_apply_with_deterministic_client_request_token(self):
         sts = boto3.client("sts", region_name="us-east-1")
         catalog = boto3.client("marketplace-catalog", region_name="us-east-1")
         details = json.dumps(
             {
                 "Description": {
                     "ProductTitle": "Runix FS Cloud Service",
-                    "ProductCode": PRODUCT_CODE,
+                    "ProductCode": DEFAULT_PRODUCT_CODE,
                     "Visibility": "Draft",
                 },
                 "Dimensions": [],
@@ -111,24 +149,24 @@ class MarketplaceSubmitTests(unittest.TestCase):
                 "describe_entity",
                 {
                     "EntityType": "SaaSProduct@1.0",
-                    "EntityIdentifier": f"{PRODUCT_ID}@2",
-                    "EntityArn": f"arn:aws:aws-marketplace:us-east-1:{SELLER_ACCOUNT_ID}:AWSMarketplace/SaaSProduct/{PRODUCT_ID}",
+                    "EntityIdentifier": f"{DEFAULT_PRODUCT_ID}@2",
+                    "EntityArn": f"arn:aws:aws-marketplace:us-east-1:{TEST_SELLER_ACCOUNT}:AWSMarketplace/SaaSProduct/{DEFAULT_PRODUCT_ID}",
                     "LastModifiedDate": "2026-10-26T03:17:00Z",
                     "Details": details,
                 },
-                {"Catalog": CATALOG, "EntityId": PRODUCT_ID},
+                {"Catalog": CATALOG, "EntityId": DEFAULT_PRODUCT_ID},
             )
             stub.add_response(
                 "list_change_sets",
                 {"ChangeSetSummaryList": []},
                 {
                     "Catalog": CATALOG,
-                    "FilterList": [{"Name": "EntityId", "ValueList": [PRODUCT_ID]}],
+                    "FilterList": [{"Name": "EntityId", "ValueList": [DEFAULT_PRODUCT_ID]}],
                     "MaxResults": 10,
                 },
             )
             report = inspect_product(catalog)
-            self.assertEqual(report["product_code"], PRODUCT_CODE)
+            self.assertEqual(report["product_code"], DEFAULT_PRODUCT_CODE)
             self.assertEqual(report["visibility"], "Draft")
 
         payload = build_changeset()
@@ -137,16 +175,20 @@ class MarketplaceSubmitTests(unittest.TestCase):
                 sts,
                 catalog,
                 payload,
-                confirm_product_id=PRODUCT_ID,
+                seller_account_id=TEST_SELLER_ACCOUNT,
+                confirm_product_id=DEFAULT_PRODUCT_ID,
                 approved_by_owner=False,
             )
+
+        expected_token = compute_client_request_token(payload)
+        self.assertEqual(expected_token, compute_client_request_token(payload))
 
         with Stubber(sts) as sts_stub, Stubber(catalog) as cat_stub:
             sts_stub.add_response(
                 "get_caller_identity",
                 {
-                    "Account": SELLER_ACCOUNT_ID,
-                    "Arn": f"arn:aws:iam::{SELLER_ACCOUNT_ID}:role/marketplace-ops",
+                    "Account": TEST_SELLER_ACCOUNT,
+                    "Arn": f"arn:aws:iam::{TEST_SELLER_ACCOUNT}:role/marketplace-ops",
                     "UserId": "AROAEXAMPLE",
                 },
             )
@@ -154,17 +196,25 @@ class MarketplaceSubmitTests(unittest.TestCase):
                 "start_change_set",
                 {
                     "ChangeSetId": "cs-test123",
-                    "ChangeSetArn": f"arn:aws:aws-marketplace:us-east-1:{SELLER_ACCOUNT_ID}:AWSMarketplace/ChangeSet/cs-test123",
+                    "ChangeSetArn": f"arn:aws:aws-marketplace:us-east-1:{TEST_SELLER_ACCOUNT}:AWSMarketplace/ChangeSet/cs-test123",
+                },
+                {
+                    "Catalog": CATALOG,
+                    "ChangeSetName": payload["ChangeSetName"],
+                    "ChangeSet": payload["ChangeSet"],
+                    "ClientRequestToken": expected_token,
                 },
             )
             result = apply_changeset(
                 sts,
                 catalog,
                 payload,
-                confirm_product_id=PRODUCT_ID,
+                seller_account_id=TEST_SELLER_ACCOUNT,
+                confirm_product_id=DEFAULT_PRODUCT_ID,
                 approved_by_owner=True,
             )
             self.assertEqual(result["change_set_id"], "cs-test123")
+            self.assertEqual(result["client_request_token"], expected_token)
 
 
 if __name__ == "__main__":

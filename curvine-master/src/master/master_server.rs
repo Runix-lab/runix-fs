@@ -244,6 +244,19 @@ impl Master {
         let auth_registry = conf.security.build_auth_registry();
         let tenant_manager = Arc::new(TenantManager::new(fs.clone(), auth_registry.clone()));
         tenant_manager.load_from_store()?;
+        {
+            let reload_tm = tenant_manager.clone();
+            journal_system
+                .journal_loader()
+                .set_tenant_reload_hook(Arc::new(move || {
+                    if let Err(e) = reload_tm.load_from_store() {
+                        error!(
+                            "failed to reload tenant policies after Raft apply/snapshot: {}",
+                            e
+                        );
+                    }
+                }));
+        }
         let retry_cache = FsRetryCache::with_conf(&conf.master)?;
         let service = MasterService::new(
             conf.clone(),

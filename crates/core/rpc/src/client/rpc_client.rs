@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab propagated client TLS and token
+// authentication settings through RpcClient connections, 2026-12-23.
 use crate::client::client_state::InnerState;
 use crate::client::dispatch::Envelope;
 use crate::client::{BufferClient, ClientConf, ClientState, RawClient};

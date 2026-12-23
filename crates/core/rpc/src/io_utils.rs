@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab ensured vectored writes flush buffered TLS
+// ciphertext records under backpressure, 2026-12-23.
 use crate::handler::{FrameBuf, FrameSate};
 use crate::message::{self, Message};
 use bytes::Buf;
@@ -67,6 +69,7 @@ impl IOUtils {
             }
             IoSlice::advance_slices(&mut window, n);
         }
+        io.flush().await?;
         Ok(())
     }
 

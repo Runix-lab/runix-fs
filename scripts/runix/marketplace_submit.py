@@ -1,19 +1,27 @@
 """AWS Marketplace Catalog inspector & ChangeSet builder for Runix FS Cloud Service.
 
-Targets ONLY the existing Staging SaaS product (`prod-xw6kihs3wveu2`, product code
-`m9i25gk20n1l4tvuild27fwd`) in seller account `712565469991` (Runix AI Inc).
+Targets ONLY an existing Staging SaaS product (configured via
+`RUNIX_MARKETPLACE_SELLER_ACCOUNT` / `--seller-account` and `--product-id`)
+in the AWS Marketplace Catalog (`us-east-1`).
 
 Hard safety gates:
 - Refuses root AWS credentials (`:root` ARN); requires a least-privilege IAM user/role
-  in account `712565469991`.
-- Never creates a duplicate Marketplace product.
+  in the configured 12-digit Marketplace seller account.
+- Pins region strictly to `us-east-1` (AWS Marketplace Catalog API endpoint).
+- Never creates a duplicate Marketplace product; re-validates `Catalog` and every
+  `Entity.Identifier` inside `apply_changeset`.
+- Uses deterministic `ClientRequestToken` for idempotent ChangeSet retries.
 - Refuses non-HTTPS fulfillment URLs and hyphenated hostnames.
 - Refuses zero/negative unit prices (AWS permanently converts all-zero SaaS listings to Free).
-- `--apply` requires BOTH `--confirm-product-id prod-xw6kihs3wveu2` AND `--approved-by-owner`.
+- Refuses to silently drop `OfferPricingDraft` when `--apply` is called with
+  `--price-per-gib-hour` (Offer pricing must be submitted separately on the Offer entity).
+- `--apply` requires BOTH `--confirm-product-id <product_id>` AND `--approved-by-owner`.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import sys
 from decimal import Decimal, InvalidOperation
@@ -21,9 +29,9 @@ from urllib.parse import urlsplit
 
 import boto3
 
-SELLER_ACCOUNT_ID = "712565469991"
-PRODUCT_ID = "prod-xw6kihs3wveu2"
-PRODUCT_CODE = "m9i25gk20n1l4tvuild27fwd"
+REQUIRED_REGION = "us-east-1"
+DEFAULT_PRODUCT_ID = os.environ.get("RUNIX_MARKETPLACE_PRODUCT_ID", "prod-xw6kihs3wveu2")
+DEFAULT_PRODUCT_CODE = os.environ.get("RUNIX_MARKETPLACE_PRODUCT_CODE", "m9i25gk20n1l4tvuild27fwd")
 CATALOG = "AWSMarketplace"
 ENTITY_TYPE = "SaaSProduct@1.0"
 DEFAULT_DIMENSION_KEY = "storage_gib_hour"
@@ -34,19 +42,38 @@ class MarketplaceSubmitError(ValueError):
     pass
 
 
-def validate_seller_identity(sts_client, expected_account: str = SELLER_ACCOUNT_ID) -> dict:
+def validate_account_id(account_id: str, label: str = "AWS account ID") -> str:
+    val = (account_id or "").strip()
+    if not re.fullmatch(r"[0-9]{12}", val):
+        raise MarketplaceSubmitError(
+            f"Invalid 12-digit {label}: {account_id!r}. "
+            "Set RUNIX_MARKETPLACE_SELLER_ACCOUNT or pass --seller-account."
+        )
+    return val
+
+
+def validate_region(region: str) -> str:
+    if region != REQUIRED_REGION:
+        raise MarketplaceSubmitError(
+            f"AWS Marketplace Catalog API requires region '{REQUIRED_REGION}', got '{region}'"
+        )
+    return region
+
+
+def validate_seller_identity(sts_client, expected_account: str) -> dict:
     """Verify non-root IAM identity in the exact Marketplace seller account."""
+    expected = validate_account_id(expected_account, "Marketplace seller account ID")
     ident = sts_client.get_caller_identity()
     account = ident.get("Account", "")
     arn = ident.get("Arn", "")
-    if account != expected_account:
+    if account != expected:
         raise MarketplaceSubmitError(
-            f"Wrong AWS account: got '{account}', expected Marketplace seller '{expected_account}'"
+            f"Wrong AWS account: got '{account}', expected Marketplace seller '{expected}'"
         )
     if ":root" in arn or arn.endswith(":root"):
         raise MarketplaceSubmitError(
-            "Refusing to run AWS Marketplace operations with root credentials; "
-            "create a least-privilege IAM user/role in account 712565469991"
+            f"Refusing to run AWS Marketplace operations with root credentials; "
+            f"create a least-privilege IAM user/role in seller account {expected}"
         )
     return {"account": account, "arn": arn, "user_id": ident.get("UserId", "")}
 
@@ -83,7 +110,6 @@ def validate_positive_price(price_str: str) -> str:
             "Price must be strictly > 0 (all-zero AWS Marketplace SaaS pricing "
             "permanently locks the listing as Free)"
         )
-    # Normalize without scientific notation while preserving meaningful precision.
     normalized = format(dec.normalize(), "f")
     if "." not in normalized:
         normalized += ".00"
@@ -93,12 +119,23 @@ def validate_positive_price(price_str: str) -> str:
 def validate_aws_account_list(accounts: list[str]) -> list[str]:
     clean = []
     for acc in accounts:
-        val = acc.strip()
-        if not re.fullmatch(r"[0-9]{12}", val):
-            raise MarketplaceSubmitError(f"Invalid 12-digit AWS account ID: {acc!r}")
+        val = validate_account_id(acc, "buyer test account ID")
         if val not in clean:
             clean.append(val)
     return clean
+
+
+def compute_client_request_token(changeset_payload: dict) -> str:
+    canonical = json.dumps(
+        {
+            "Catalog": changeset_payload["Catalog"],
+            "ChangeSetName": changeset_payload["ChangeSetName"],
+            "ChangeSet": changeset_payload["ChangeSet"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "rnx-" + hashlib.sha256(canonical).hexdigest()[:48]
 
 
 def build_changeset(
@@ -106,14 +143,14 @@ def build_changeset(
     fulfillment_url: str = DEFAULT_FULFILLMENT_URL,
     price_per_gib_hour: str | None = None,
     test_accounts: list[str] | None = None,
-    product_id: str = PRODUCT_ID,
+    product_id: str = DEFAULT_PRODUCT_ID,
     dimension_key: str = DEFAULT_DIMENSION_KEY,
     support_email: str = "sales@runixcloud.io",
 ) -> dict:
-    """Build a validated AWS Marketplace Catalog ChangeSet payload for prod-xw6kihs3wveu2."""
-    if product_id != PRODUCT_ID:
+    """Build a validated AWS Marketplace Catalog ChangeSet payload for an existing SaaS product."""
+    if not isinstance(product_id, str) or not re.fullmatch(r"prod-[a-z0-9]{8,32}", product_id):
         raise MarketplaceSubmitError(
-            f"Refusing unexpected product ID '{product_id}'; expected existing staging product '{PRODUCT_ID}'"
+            f"Invalid existing Marketplace product ID '{product_id}'"
         )
     url = validate_fulfillment_url(fulfillment_url)
     entity = {"Type": ENTITY_TYPE, "Identifier": product_id}
@@ -220,8 +257,8 @@ def build_changeset(
         validated_rate = validate_positive_price(price_per_gib_hour)
         summary["OfferPricingDraft"] = {
             "Note": (
-                "Apply to the linked Offer entity once AWS Seller Console confirms "
-                "offer ID and owner approves final Limited/Public rate."
+                "Draft only — NOT submitted by SaaSProduct@1.0 ChangeSet. Apply to the "
+                "linked Offer entity in AWS Marketplace Portal/Offer API once confirmed."
             ),
             "DimensionKey": dimension_key,
             "CurrencyCode": "USD",
@@ -230,8 +267,8 @@ def build_changeset(
     return summary
 
 
-def inspect_product(catalog_client, product_id: str = PRODUCT_ID) -> dict:
-    """Read-only inspection of prod-xw6kihs3wveu2 and recent ChangeSets."""
+def inspect_product(catalog_client, product_id: str = DEFAULT_PRODUCT_ID) -> dict:
+    """Read-only inspection of the target Marketplace SaaS product and recent ChangeSets."""
     entity = catalog_client.describe_entity(Catalog=CATALOG, EntityId=product_id)
     details = json.loads(entity.get("Details", "{}")) if isinstance(entity.get("Details"), str) else {}
     changesets = catalog_client.list_change_sets(
@@ -267,6 +304,7 @@ def apply_changeset(
     catalog_client,
     changeset_payload: dict,
     *,
+    seller_account_id: str,
     confirm_product_id: str,
     approved_by_owner: bool,
 ) -> dict:
@@ -275,26 +313,60 @@ def apply_changeset(
         raise MarketplaceSubmitError(
             "Live AWS Marketplace submission requires explicit --approved-by-owner confirmation"
         )
-    if confirm_product_id != PRODUCT_ID:
+    if not isinstance(confirm_product_id, str) or not re.fullmatch(
+        r"prod-[a-z0-9]{8,32}", confirm_product_id
+    ):
         raise MarketplaceSubmitError(
-            f"--confirm-product-id must exactly match '{PRODUCT_ID}'"
+            f"Invalid --confirm-product-id: {confirm_product_id!r}"
         )
-    identity = validate_seller_identity(sts_client, SELLER_ACCOUNT_ID)
-    api_changes = [
-        {
-            "ChangeType": ch["ChangeType"],
-            "Entity": ch["Entity"],
-            "DetailsDocument": ch["DetailsDocument"],
-        }
-        for ch in changeset_payload["ChangeSet"]
-    ]
+    if "OfferPricingDraft" in changeset_payload:
+        raise MarketplaceSubmitError(
+            "Refusing to silently drop OfferPricingDraft during --apply: "
+            "--price-per-gib-hour builds a draft for the linked Offer entity and is NOT "
+            "applied by SaaSProduct@1.0 changes. Review with --build-changeset, then run "
+            "--apply without --price-per-gib-hour and configure Offer pricing separately."
+        )
+    if changeset_payload.get("Catalog") != CATALOG:
+        raise MarketplaceSubmitError(
+            f"Invalid Catalog '{changeset_payload.get('Catalog')}'; expected '{CATALOG}'"
+        )
+    raw_changes = changeset_payload.get("ChangeSet")
+    if not isinstance(raw_changes, list) or not raw_changes:
+        raise MarketplaceSubmitError("ChangeSet must be a non-empty list")
+
+    api_changes = []
+    for ch in raw_changes:
+        if not isinstance(ch, dict):
+            raise MarketplaceSubmitError("Malformed change entry in ChangeSet")
+        entity = ch.get("Entity")
+        if (
+            not isinstance(entity, dict)
+            or entity.get("Type") != ENTITY_TYPE
+            or entity.get("Identifier") != confirm_product_id
+        ):
+            raise MarketplaceSubmitError(
+                f"ChangeSet entry targets unexpected entity {entity!r}; "
+                f"expected ({ENTITY_TYPE}, {confirm_product_id})"
+            )
+        api_changes.append(
+            {
+                "ChangeType": ch["ChangeType"],
+                "Entity": entity,
+                "DetailsDocument": ch["DetailsDocument"],
+            }
+        )
+
+    identity = validate_seller_identity(sts_client, seller_account_id)
+    token = compute_client_request_token(changeset_payload)
     response = catalog_client.start_change_set(
-        Catalog=changeset_payload["Catalog"],
+        Catalog=CATALOG,
         ChangeSetName=changeset_payload["ChangeSetName"],
         ChangeSet=api_changes,
+        ClientRequestToken=token,
     )
     return {
         "submitted_by": identity["arn"],
+        "client_request_token": token,
         "change_set_id": response["ChangeSetId"],
         "change_set_arn": response["ChangeSetArn"],
     }
@@ -302,10 +374,16 @@ def apply_changeset(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Inspect or submit validated AWS Marketplace updates for prod-xw6kihs3wveu2."
+        description="Inspect or submit validated AWS Marketplace updates for Runix FS Cloud Service."
     )
-    parser.add_argument("--region", default="us-east-1")
-    parser.add_argument("--inspect", action="store_true", help="Read-only inspect prod-xw6kihs3wveu2")
+    parser.add_argument("--region", default=REQUIRED_REGION)
+    parser.add_argument(
+        "--seller-account",
+        default=os.environ.get("RUNIX_MARKETPLACE_SELLER_ACCOUNT", ""),
+        help="12-digit AWS Marketplace seller account ID (or env RUNIX_MARKETPLACE_SELLER_ACCOUNT)",
+    )
+    parser.add_argument("--product-id", default=DEFAULT_PRODUCT_ID)
+    parser.add_argument("--inspect", action="store_true", help="Read-only inspect target product")
     parser.add_argument("--build-changeset", action="store_true", help="Print validated ChangeSet JSON")
     parser.add_argument("--apply", action="store_true", help="Submit ChangeSet to AWS Marketplace")
     parser.add_argument("--fulfillment-url", default=DEFAULT_FULFILLMENT_URL)
@@ -319,21 +397,24 @@ def main(argv=None) -> int:
         parser.error("Specify one of --inspect, --build-changeset, or --apply")
 
     try:
+        validate_region(args.region)
         if args.build_changeset and not args.apply and not args.inspect:
             payload = build_changeset(
                 fulfillment_url=args.fulfillment_url,
                 price_per_gib_hour=args.price_per_gib_hour,
                 test_accounts=args.test_account or None,
+                product_id=args.product_id,
             )
             print(json.dumps(payload, indent=2, sort_keys=True))
             return 0
 
-        sts = boto3.client("sts", region_name=args.region)
-        identity = validate_seller_identity(sts, SELLER_ACCOUNT_ID)
-        catalog = boto3.client("marketplace-catalog", region_name=args.region)
+        seller_account = validate_account_id(args.seller_account, "Marketplace seller account ID")
+        sts = boto3.client("sts", region_name=REQUIRED_REGION)
+        identity = validate_seller_identity(sts, seller_account)
+        catalog = boto3.client("marketplace-catalog", region_name=REQUIRED_REGION)
 
         if args.inspect:
-            report = {"identity": identity, "product": inspect_product(catalog, PRODUCT_ID)}
+            report = {"identity": identity, "product": inspect_product(catalog, args.product_id)}
             print(json.dumps(report, indent=2, sort_keys=True))
             return 0
 
@@ -342,11 +423,13 @@ def main(argv=None) -> int:
                 fulfillment_url=args.fulfillment_url,
                 price_per_gib_hour=args.price_per_gib_hour,
                 test_accounts=args.test_account or None,
+                product_id=args.product_id,
             )
             result = apply_changeset(
                 sts,
                 catalog,
                 payload,
+                seller_account_id=seller_account,
                 confirm_product_id=args.confirm_product_id,
                 approved_by_owner=args.approved_by_owner,
             )

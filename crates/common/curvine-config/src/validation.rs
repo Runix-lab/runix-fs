@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab registered the [security] configuration
+// section in config auditing and validation, 2026-12-23.
 //! Unified configuration validation.
 //!
 //! Two complementary layers:

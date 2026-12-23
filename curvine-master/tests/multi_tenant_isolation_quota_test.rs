@@ -32,6 +32,7 @@ use std::sync::Arc;
 struct TestEnv {
     conf: ClusterConf,
     fs: curvine_master::master::fs::MasterFilesystem,
+    retry_cache: curvine_master::master::fs::FsRetryCache,
     auth: AuthRegistry,
     tm: Arc<TenantManager>,
     mount_manager: Arc<MountManager>,
@@ -51,6 +52,8 @@ impl TestEnv {
         conf.journal.journal_dir =
             Utils::test_sub_dir(format!("tenant-test/{tag}-journal-{}", Utils::rand_str(6)));
         let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        let retry_cache =
+            curvine_master::master::fs::FsRetryCache::new(1024, std::time::Duration::from_secs(60));
         let auth = AuthRegistry::enabled(vec![]);
         let tm = Arc::new(TenantManager::new(fs.clone(), auth.clone()));
         let rt = Arc::new(AsyncRuntime::single());
@@ -61,6 +64,7 @@ impl TestEnv {
         Self {
             conf,
             fs,
+            retry_cache,
             auth,
             tm,
             mount_manager,
@@ -83,7 +87,7 @@ impl TestEnv {
         MasterHandler::new(
             &self.conf,
             self.fs.clone(),
-            None,
+            Some(self.retry_cache.clone()),
             Some(conn),
             self.mount_manager.clone(),
             self.executor.clone(),
@@ -189,6 +193,7 @@ fn cross_tenant_isolation_blocks_paths_prefixes_traversals_symlinks_and_inode_id
             max_inodes: 100,
             read_only: false,
             suspended: false,
+            fencing_epoch: None,
             token: Some("tok-a".to_string()),
         })
         .unwrap();
@@ -204,6 +209,7 @@ fn cross_tenant_isolation_blocks_paths_prefixes_traversals_symlinks_and_inode_id
             max_inodes: 100,
             read_only: false,
             suspended: false,
+            fencing_epoch: None,
             token: Some("tok-ab".to_string()),
         })
         .unwrap();
@@ -218,6 +224,7 @@ fn cross_tenant_isolation_blocks_paths_prefixes_traversals_symlinks_and_inode_id
             max_inodes: 10,
             read_only: false,
             suspended: false,
+            fencing_epoch: None,
             token: None,
         })
         .is_err());
@@ -312,7 +319,7 @@ fn cross_tenant_isolation_blocks_paths_prefixes_traversals_symlinks_and_inode_id
         .build();
     assert_rpc_err_contains(
         &dispatch(&h_a, &sym_escape),
-        "escapes",
+        "forbidden",
         "relative symlink escape",
     );
 
@@ -350,6 +357,7 @@ fn hard_byte_and_inode_quotas_enforce_bounds_reclaim_and_persist_across_reload()
             max_inodes: 3,
             read_only: false,
             suspended: false,
+            fencing_epoch: None,
             token: Some("acme-tok".to_string()),
         })
         .unwrap();
@@ -496,6 +504,7 @@ fn concurrent_tenant_creates_never_oversubscribe_inode_quota() {
             max_inodes: 5,
             read_only: false,
             suspended: false,
+            fencing_epoch: None,
             token: Some("race-tok".to_string()),
         })
         .unwrap();
@@ -729,4 +738,310 @@ fn real_master_rpc_and_web_server_end_to_end_tenant_lifecycle() {
             .unwrap();
         assert_eq!(preserved.len, 1024);
     });
+}
+
+#[test]
+fn adversarial_retry_replay_link_parents_block_grants_fencing_and_hash_only_storage() {
+    use curvine_master::master::SuspendTenantRequest;
+    use curvine_model::CreateFileOptsBuilder;
+
+    let env = TestEnv::new("adversarial-hardening");
+    let raw_tok_a = "rnx_super_secret_plaintext_token_alpha_001";
+    let raw_tok_b = "rnx_super_secret_plaintext_token_beta_002";
+
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "alpha".to_string(),
+            root_prefix: Some("/tenants/alpha".to_string()),
+            max_bytes: 2048,
+            max_inodes: 4,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some(raw_tok_a.to_string()),
+        })
+        .unwrap();
+    env.tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "beta".to_string(),
+            root_prefix: Some("/tenants/beta".to_string()),
+            max_bytes: 2048,
+            max_inodes: 4,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some(raw_tok_b.to_string()),
+        })
+        .unwrap();
+
+    // H3: Raw plaintext tenant tokens must NEVER appear in any on-disk meta_dir file (WAL/SST)!
+    let mut meta_files = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(&env.conf.master.meta_dir)];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    meta_files.push(p);
+                }
+            }
+        }
+    }
+    assert!(!meta_files.is_empty());
+    for file in &meta_files {
+        let bytes = std::fs::read(file).unwrap();
+        assert!(
+            !bytes
+                .windows(raw_tok_a.len())
+                .any(|w| w == raw_tok_a.as_bytes()),
+            "plaintext tenant token A leaked into {:?}",
+            file
+        );
+        assert!(
+            !bytes
+                .windows(raw_tok_b.len())
+                .any(|w| w == raw_tok_b.as_bytes()),
+            "plaintext tenant token B leaked into {:?}",
+            file
+        );
+    }
+
+    let h_a = env.tenant_handler("alpha");
+    let h_b = env.tenant_handler("beta");
+
+    // B2 / BLOCKER #2: Create with req_id = 42, complete 1000 bytes, Delete with SAME req_id = 42,
+    // then REPLAY Delete with req_id = 42 -> must NOT double-subtract quota!
+    let create_req_42 = Builder::new_rpc(RpcCode::CreateFile)
+        .req_id(42)
+        .proto_header(CreateFileRequest {
+            path: "/tenants/alpha/f1.bin".to_string(),
+            opts: ProtoUtils::create_opts_to_pb(CreateFileOptsBuilder::new().build(), "alpha-cli"),
+            flags: OpenFlags::new_create().value(),
+            first_block_client: None,
+        })
+        .build();
+    let rep_c1 = dispatch(&h_a, &create_req_42);
+    assert_rpc_ok(&rep_c1, "alpha create req_id=42");
+    let f1_id = rep_c1
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+    assert_rpc_ok(
+        &dispatch(
+            &h_a,
+            &req_complete("/tenants/alpha/f1.bin", Some(f1_id), 1000),
+        ),
+        "alpha complete f1 1000B",
+    );
+
+    // Cross-tenant req_id collision check: beta ALSO uses req_id = 42 -> MUST NOT collide!
+    let beta_create_42 = Builder::new_rpc(RpcCode::CreateFile)
+        .req_id(42)
+        .proto_header(CreateFileRequest {
+            path: "/tenants/beta/bf1.bin".to_string(),
+            opts: ProtoUtils::create_opts_to_pb(CreateFileOptsBuilder::new().build(), "beta-cli"),
+            flags: OpenFlags::new_create().value(),
+            first_block_client: None,
+        })
+        .build();
+    assert_rpc_ok(
+        &dispatch(&h_b, &beta_create_42),
+        "beta create req_id=42 must not collide",
+    );
+    assert!(env.fs.exists("/tenants/beta/bf1.bin").unwrap());
+
+    // Alpha creates a second file (500B), then deletes f1 with req_id = 42 TWICE.
+    let rep_c2 = dispatch(&h_a, &req_create("/tenants/alpha/f2.bin", false));
+    assert_rpc_ok(&rep_c2, "alpha create f2");
+    let f2_id = rep_c2
+        .parse_header::<CreateFileResponse>()
+        .unwrap()
+        .file_status
+        .id;
+    assert_rpc_ok(
+        &dispatch(
+            &h_a,
+            &req_complete("/tenants/alpha/f2.bin", Some(f2_id), 500),
+        ),
+        "alpha complete f2 500B",
+    );
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_bytes, 1500);
+
+    let del_42 = Builder::new_rpc(RpcCode::Delete)
+        .req_id(42)
+        .proto_header(DeleteRequest {
+            path: "/tenants/alpha/f1.bin".to_string(),
+            recursive: false,
+            skip_trash: Some(false),
+            async_delete: Some(true),
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h_a, &del_42), "alpha delete req_id=42 first");
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_bytes, 500);
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_inodes, 1);
+
+    // Replay exact same Delete req_id=42: quota MUST stay 500B / 1 inode (NOT 0)!
+    assert_rpc_ok(&dispatch(&h_a, &del_42), "alpha delete req_id=42 replay");
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_bytes, 500);
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_inodes, 1);
+
+    // BLOCKER #5: Link auto-creating nested missing parents must count ALL created inodes!
+    let deep_link = Builder::new_rpc(RpcCode::Link)
+        .req_id(501)
+        .proto_header(LinkRequest {
+            src_path: "/tenants/alpha/f2.bin".to_string(),
+            dst_path: "/tenants/alpha/p1/p2/p3/link.bin".to_string(),
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &deep_link),
+        "inode quota exceeded",
+        "link nested parents exceeding max_inodes",
+    );
+
+    let ok_link = Builder::new_rpc(RpcCode::Link)
+        .req_id(502)
+        .proto_header(LinkRequest {
+            src_path: "/tenants/alpha/f2.bin".to_string(),
+            dst_path: "/tenants/alpha/p1/link.bin".to_string(),
+        })
+        .build();
+    assert_rpc_ok(&dispatch(&h_a, &ok_link), "link 2 inodes within cap");
+    assert_eq!(env.tm.cached_usage("alpha").unwrap().used_inodes, 3);
+
+    // HIGH #12 & MEDIUM #18: Reject sync_ufs_meta, replicas=255 on SetAttr, and RpcCode::Free!
+    let mut ufs_opts = CreateFileOptsBuilder::new().build();
+    ufs_opts.sync_ufs_meta = true;
+    let ufs_sync_create = Builder::new_rpc(RpcCode::CreateFile)
+        .req_id(601)
+        .proto_header(CreateFileRequest {
+            path: "/tenants/alpha/evil_ufs.bin".to_string(),
+            opts: ProtoUtils::create_opts_to_pb(ufs_opts, "alpha-cli"),
+            flags: OpenFlags::new_create().value(),
+            first_block_client: None,
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &ufs_sync_create),
+        "sync_ufs_meta",
+        "sync_ufs_meta rejected",
+    );
+
+    let bad_replicas_attr = Builder::new_rpc(RpcCode::SetAttr)
+        .req_id(602)
+        .proto_header(SetAttrRequest {
+            path: "/tenants/alpha/f2.bin".to_string(),
+            opts: SetAttrOptsProto {
+                replicas: Some(255),
+                ..Default::default()
+            },
+        })
+        .build();
+    assert_rpc_err_contains(
+        &dispatch(&h_a, &bad_replicas_attr),
+        "replicas",
+        "SetAttr replicas=255 rejected",
+    );
+
+    let free_req = Builder::new_rpc(RpcCode::Free)
+        .req_id(603)
+        .proto_header(FreeRequest {
+            path: "/tenants/alpha/f2.bin".to_string(),
+            recursive: false,
+        })
+        .build();
+    assert_rpc_err_contains(&dispatch(&h_a, &free_req), "forbidden", "Free RPC blocked");
+
+    // BLOCKER #1: Uncommitted block budget reservation & authorize_block isolation.
+    let fake_block_id = (f2_id << 24) | 0;
+    {
+        let lock = env.tm.tenant_lock("alpha");
+        let _g = lock.lock();
+        let grant = env
+            .tm
+            .reserve_block_locked("alpha", fake_block_id, 64 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(grant, 1548);
+        let fake_block_2 = (f2_id << 24) | 1;
+        assert!(env
+            .tm
+            .reserve_block_locked("alpha", fake_block_2, 1024)
+            .is_err());
+    }
+    assert_eq!(
+        env.tm
+            .authorize_block("alpha", fake_block_id, true)
+            .unwrap(),
+        1548
+    );
+    assert!(
+        env.tm
+            .authorize_block("beta", fake_block_id, false)
+            .is_err(),
+        "cross-tenant block read must be denied"
+    );
+
+    // BLOCKER #4: Fencing epoch guards stale suspend rollback & stale reactivation!
+    let susp = env
+        .tm
+        .suspend_tenant_fenced(
+            "alpha",
+            SuspendTenantRequest {
+                expected_epoch: Some(1),
+                min_epoch: Some(1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(susp.policy.suspended);
+    assert!(susp.policy.fencing_epoch >= 2);
+    assert!(env
+        .tm
+        .authorize_block("alpha", fake_block_id, false)
+        .is_err());
+    assert!(env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "alpha".to_string(),
+            root_prefix: Some("/tenants/alpha".to_string()),
+            max_bytes: 2048,
+            max_inodes: 4,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: Some(1),
+            token: Some("rnx_stale_reactivation_token".to_string()),
+        })
+        .is_err());
+    let resumed = env.tm.resume_tenant("alpha", None).unwrap().unwrap();
+    assert!(resumed.policy.fencing_epoch > 2);
+    assert!(env
+        .tm
+        .suspend_tenant_fenced(
+            "alpha",
+            SuspendTenantRequest {
+                expected_epoch: Some(1),
+                min_epoch: None,
+            },
+        )
+        .is_err());
+
+    // L2: Deleting alpha retains files on disk; creating a new tenant on non-empty
+    // /tenants/alpha must fail closed so old customer data cannot be inherited!
+    assert!(env.tm.delete_tenant("alpha").unwrap());
+    assert!(env
+        .tm
+        .upsert_tenant(UpsertTenantRequest {
+            tenant_id: "newcomer".to_string(),
+            root_prefix: Some("/tenants/alpha".to_string()),
+            max_bytes: 2048,
+            max_inodes: 4,
+            read_only: false,
+            suspended: false,
+            fencing_epoch: None,
+            token: None,
+        })
+        .is_err());
 }

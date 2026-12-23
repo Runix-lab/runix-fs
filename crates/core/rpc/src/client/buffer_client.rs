@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab enabled BufferClient connections over
+// TLS/mTLS and authenticated RPC handshakes, 2026-12-23.
 use crate::client::dispatch::{CallMap, Envelope};
 use crate::client::raw_client::RawClient;
 use crate::client::{ClientConf, ClientState};

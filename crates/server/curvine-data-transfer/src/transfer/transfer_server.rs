@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab propagated authenticated connection state
+// into TransferHandler to reject Tenant RPC callers, 2026-12-23.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,8 +85,13 @@ impl TransferRpcService {
 impl HandlerService for TransferRpcService {
     type Item = TransferHandler<TransferStoreBackend>;
 
-    fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
-        TransferHandler::new(self.service.clone())
+    fn has_conn_state(&self) -> bool {
+        true
+    }
+
+    fn get_message_handler(&self, conn_info: Option<ConnState>) -> Self::Item {
+        let auth_identity = conn_info.and_then(|s| s.auth_identity().cloned());
+        TransferHandler::with_auth(self.service.clone(), auth_identity)
     }
 }
 

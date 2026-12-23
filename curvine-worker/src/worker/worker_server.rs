@@ -13,10 +13,10 @@
 // limitations under the License.
 
 // Modification notice: Runix Lab wired async Worker->Master dynamic token
-// verification for live multi-tenant credentials when RPC auth is enabled,
-// 2026-12-23.
+// verification, Master-backed per-block tenant authorization, TLS sendfile
+// normalization, and mTLS/SNI Master HTTP clients, 2026-12-23.
 use crate::worker::block::{BlockActor, BlockActorConfig, BlockStore};
-use crate::worker::handler::{ConnectionPeer, WorkerHandler, WorkerRouterHandler};
+use crate::worker::handler::{BlockAuthorizer, ConnectionPeer, WorkerHandler, WorkerRouterHandler};
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::replication::worker_replication_manager::WorkerReplicationManager;
 use crate::worker::task::TaskManager;
@@ -42,6 +42,8 @@ use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
 
+type MasterAuthTargets = (Arc<Vec<(String, reqwest::Client)>>, Arc<String>);
+
 static CLUSTER_CONF: OnceCell<ClusterConf> = OnceCell::new();
 
 static WORKER_METRICS: OnceCell<WorkerMetrics> = OnceCell::new();
@@ -60,6 +62,7 @@ pub struct WorkerService {
     /// shared by every per-connection `WorkerHandler` through an `Arc`, so
     /// handlers share the policy without deep-copying it per connection.
     compatibility_policy: Arc<CompatibilityPolicy>,
+    block_authorizer: Option<BlockAuthorizer>,
 }
 
 impl WorkerService {
@@ -123,8 +126,14 @@ impl WorkerService {
             report_blocks,
             fault_http,
             compatibility_policy: Arc::new(conf.worker.compatibility.to_policy()),
+            block_authorizer: None,
         };
         Ok(ws)
+    }
+
+    pub fn with_block_authorizer(mut self, authorizer: Option<BlockAuthorizer>) -> Self {
+        self.block_authorizer = authorizer;
+        self
     }
 
     pub fn clone_rt(&self) -> Arc<Runtime> {
@@ -144,6 +153,9 @@ impl HandlerService for WorkerService {
     }
 
     fn get_message_handler(&self, conn_info: Option<ConnState>) -> Self::Item {
+        let auth_identity = conn_info
+            .as_ref()
+            .and_then(|state| state.auth_identity().cloned());
         let client_addr = conn_info
             .map(|state| state.remote_addr.to_string())
             .unwrap_or_default();
@@ -156,6 +168,8 @@ impl HandlerService for WorkerService {
             replication_handler: WorkerReplicationHandler::new(&self.replication_manager),
             compatibility_policy: self.compatibility_policy.clone(),
             client_addr,
+            auth_identity,
+            block_authorizer: self.block_authorizer.clone(),
         }
     }
 }
@@ -250,10 +264,23 @@ impl Worker {
             info!("SPDK disabled (not compiled)");
         }
 
+        // Raw kernel sendfile / splice cannot bypass user-space TLS framing
+        // (Linux ReadHandler would emit IOSlice frames that RpcFrame rejects).
+        if conf.security.tls_enabled {
+            conf.worker.enable_send_file = false;
+            conf.worker.enable_splice = false;
+        }
+
         let rt = Arc::new(conf.worker_server_conf().create_runtime());
         let worker_session_id = Utils::uuid();
+        let block_authorizer = if conf.security.rpc_auth_enabled() {
+            Self::build_master_block_authorizer(&conf, rt.clone())?
+        } else {
+            None
+        };
         let service: WorkerService =
-            WorkerService::with_conf(&conf, rt.clone(), worker_session_id.clone())?;
+            WorkerService::with_conf(&conf, rt.clone(), worker_session_id.clone())?
+                .with_block_authorizer(block_authorizer);
         let worker_id = service.store.worker_id()?;
 
         CLUSTER_CONF.get_or_init(|| conf.clone());
@@ -402,13 +429,15 @@ impl Worker {
             .service()
     }
 
-    fn build_master_token_verifier(
-        conf: &ClusterConf,
-    ) -> CommonResult<Option<curvine_rpc::security::RemoteTokenVerifier>> {
+    /// Build per-master HTTPS/HTTP clients with CA trust, optional mTLS client
+    /// identity, optional `client_tls_server_name` SNI/SAN override, and
+    /// redirects disabled.
+    fn build_master_auth_targets(conf: &ClusterConf) -> CommonResult<Option<MasterAuthTargets>> {
         let auth_token = conf
             .security
             .worker_token
             .as_deref()
+            .or(conf.security.admin_token.as_deref())
             .or(conf.security.client_auth_token.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -423,46 +452,118 @@ impl Worker {
             "http"
         };
         let web_port = conf.master.web_port;
-        let mut endpoints = Vec::new();
+        let mut hosts = Vec::new();
         for addr in &conf.client.master_addrs {
-            let url = format!(
-                "{scheme}://{}:{web_port}/api/internal/auth/verify",
-                addr.hostname
-            );
-            if !endpoints.contains(&url) {
-                endpoints.push(url);
+            if !hosts.contains(&addr.hostname) {
+                hosts.push(addr.hostname.clone());
             }
         }
-        let primary = format!(
-            "{scheme}://{}:{web_port}/api/internal/auth/verify",
-            conf.master.hostname
-        );
-        if !endpoints.contains(&primary) {
-            endpoints.push(primary);
+        if !hosts.contains(&conf.master.hostname) {
+            hosts.push(conf.master.hostname.clone());
         }
 
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(2))
-            .timeout(std::time::Duration::from_secs(3));
-        if let Some(ca_path) = conf
+        let ca_cert = if let Some(ca_path) = conf
             .security
             .client_tls_ca_path
             .as_deref()
+            .or(conf.security.tls_ca_path.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             let pem = std::fs::read(ca_path)?;
-            let cert = reqwest::Certificate::from_pem(&pem)
-                .map_err(|e| CommonError::from(format!("invalid CA cert '{ca_path}': {e}")))?;
-            builder = builder.add_root_certificate(cert);
+            Some(
+                reqwest::Certificate::from_pem(&pem)
+                    .map_err(|e| CommonError::from(format!("invalid CA cert '{ca_path}': {e}")))?,
+            )
+        } else {
+            None
+        };
+
+        let mtls_identity_pem = if let (Some(cert_path), Some(key_path)) = (
+            conf.security
+                .client_tls_cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            conf.security
+                .client_tls_key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let mut combined = std::fs::read(cert_path)?;
+            combined.push(b'\n');
+            combined.extend_from_slice(&std::fs::read(key_path)?);
+            Some(combined)
+        } else {
+            None
+        };
+
+        let sni_override = if conf.security.web_tls_enabled {
+            conf.security
+                .client_tls_server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+
+        let mut targets = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let mut builder = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(3));
+            if let Some(cert) = &ca_cert {
+                builder = builder.add_root_certificate(cert.clone());
+            }
+            if let Some(pem) = &mtls_identity_pem {
+                let id = reqwest::Identity::from_pem(pem)
+                    .map_err(|e| CommonError::from(format!("invalid client mTLS identity: {e}")))?;
+                builder = builder.identity(id);
+            }
+            let url_host = if let Some(sni) = &sni_override {
+                if sni != &host {
+                    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                        builder = builder.resolve(sni, std::net::SocketAddr::new(ip, web_port));
+                        sni.clone()
+                    } else if let Ok(mut addrs) =
+                        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), web_port))
+                    {
+                        if let Some(sock) = addrs.next() {
+                            builder = builder.resolve(sni, sock);
+                            sni.clone()
+                        } else {
+                            host.clone()
+                        }
+                    } else {
+                        host.clone()
+                    }
+                } else {
+                    host.clone()
+                }
+            } else {
+                host.clone()
+            };
+            let client = builder.build().map_err(|e| {
+                CommonError::from(format!("failed to build master auth client: {e}"))
+            })?;
+            let base_url = format!("{scheme}://{url_host}:{web_port}");
+            targets.push((base_url, client));
         }
-        let client = builder
-            .build()
-            .map_err(|e| CommonError::from(format!("failed to build auth verify client: {e}")))?;
-        let endpoints = Arc::new(endpoints);
-        let worker_token = Arc::new(worker_token);
+
+        Ok(Some((Arc::new(targets), Arc::new(worker_token))))
+    }
+
+    fn build_master_token_verifier(
+        conf: &ClusterConf,
+    ) -> CommonResult<Option<curvine_rpc::security::RemoteTokenVerifier>> {
+        let Some((targets, worker_token)) = Self::build_master_auth_targets(conf)? else {
+            return Ok(None);
+        };
 
         #[derive(serde::Deserialize)]
         struct VerifyResp {
@@ -473,14 +574,14 @@ impl Worker {
 
         let verifier: curvine_rpc::security::RemoteTokenVerifier =
             Arc::new(move |candidate: String| {
-                let client = client.clone();
-                let endpoints = endpoints.clone();
+                let targets = targets.clone();
                 let worker_token = worker_token.clone();
                 Box::pin(async move {
                     let body = serde_json::json!({ "token": candidate });
-                    for url in endpoints.iter() {
+                    for (base_url, client) in targets.iter() {
+                        let url = format!("{base_url}/api/internal/auth/verify");
                         let resp = match client
-                            .post(url)
+                            .post(&url)
                             .header("Authorization", format!("Bearer {}", worker_token))
                             .json(&body)
                             .send()
@@ -501,6 +602,86 @@ impl Worker {
             });
 
         Ok(Some(verifier))
+    }
+
+    fn build_master_block_authorizer(
+        conf: &ClusterConf,
+        rt: Arc<Runtime>,
+    ) -> CommonResult<Option<BlockAuthorizer>> {
+        let Some((targets, worker_token)) = Self::build_master_auth_targets(conf)? else {
+            return Ok(None);
+        };
+
+        #[derive(serde::Deserialize)]
+        struct AuthorizeResp {
+            allowed: bool,
+            #[serde(default)]
+            max_bytes: u64,
+            #[serde(default)]
+            reason: Option<String>,
+        }
+
+        let authorizer: BlockAuthorizer = Arc::new(move |tenant_id, block_id, is_write| {
+            let targets = targets.clone();
+            let worker_token = worker_token.clone();
+            let fut = async move {
+                let body = serde_json::json!({
+                    "tenant_id": tenant_id,
+                    "block_id": block_id,
+                    "is_write": is_write,
+                });
+                let mut last_err =
+                    "no master endpoint reachable for block authorization".to_string();
+                for (base_url, client) in targets.iter() {
+                    let url = format!("{base_url}/api/internal/auth/authorize_block");
+                    let resp = match client
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {}", worker_token))
+                        .json(&body)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            last_err = format!("master authorize_block request failed: {e}");
+                            continue;
+                        }
+                    };
+                    if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        || resp.status().is_server_error()
+                    {
+                        last_err = format!(
+                            "master authorize_block unavailable: status {}",
+                            resp.status()
+                        );
+                        continue;
+                    }
+                    match resp.json::<AuthorizeResp>().await {
+                        Ok(parsed) if parsed.allowed => return Ok(parsed.max_bytes),
+                        Ok(parsed) => {
+                            return Err(parsed.reason.unwrap_or_else(|| {
+                                format!("block {} denied for tenant '{}'", block_id, tenant_id)
+                            }));
+                        }
+                        Err(e) => {
+                            last_err = format!("invalid authorize_block response: {e}");
+                            continue;
+                        }
+                    }
+                }
+                Err(last_err)
+            };
+
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            rx.recv().unwrap_or_else(|_| {
+                Err("worker block authorization task was cancelled".to_string())
+            })
+        });
+
+        Ok(Some(authorizer))
     }
 }
 

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added runtime Raft RPC authentication and
+// TLS/mTLS fields propagated from SecurityConf into Raft clients/servers,
+// 2026-12-23.
 use crate::{deserialize_journal_rocksdb, ClusterConf, DBConf, RaftPeer};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_net::net::{InetAddr, NetUtils};
@@ -272,6 +275,20 @@ pub struct JournalConf {
     /// - When restarting an incomplete recovery whose marker was accidentally deleted or lost.
     #[serde(default)]
     pub recover_from_peers: Option<u64>,
+
+    /// Runtime-only Raft RPC authentication registry (populated from
+    /// `ClusterConf.security`, restricted to internal `Admin`/`Worker` roles).
+    #[serde(skip)]
+    pub rpc_auth: curvine_rpc::security::AuthRegistry,
+    /// Runtime-only Raft RPC server TLS configuration.
+    #[serde(skip)]
+    pub rpc_server_tls: Option<curvine_rpc::security::ServerTlsConf>,
+    /// Runtime-only internal bearer token for peer-to-peer Raft RPC clients.
+    #[serde(skip)]
+    pub rpc_client_auth_token: Option<String>,
+    /// Runtime-only Raft RPC client TLS configuration.
+    #[serde(skip)]
+    pub rpc_client_tls: Option<curvine_rpc::security::ClientTlsConf>,
 }
 
 impl JournalConf {
@@ -403,6 +420,8 @@ impl JournalConf {
             conn_size: self.conn_size,
 
             use_libc: false,
+            auth_token: self.rpc_client_auth_token.clone(),
+            tls: self.rpc_client_tls.clone(),
             ..Default::default()
         }
     }
@@ -489,6 +508,10 @@ impl Default for JournalConf {
 
             rocksdb,
             recover_from_peers: None,
+            rpc_auth: curvine_rpc::security::AuthRegistry::disabled(),
+            rpc_server_tls: None,
+            rpc_client_auth_token: None,
+            rpc_client_tls: None,
         }
     }
 }

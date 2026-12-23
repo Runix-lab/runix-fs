@@ -589,8 +589,10 @@ impl MountInfo {
         })
     }
 
-    /// Remove sensitive credential/secret keys from `properties` while retaining
-    /// non-secret structural metadata (region, endpoint, role ARN, etc.).
+    /// Remove sensitive credential/secret keys from `properties` and scrub
+    /// embedded userinfo or sensitive query parameters from `ufs_path` while
+    /// retaining non-secret structural metadata (region, endpoint, role ARN,
+    /// etc.).
     ///
     /// Used by the master RPC surface when `redact_mount_secrets_in_rpc` is
     /// enabled so non-privileged clients cannot harvest UFS credentials over
@@ -599,8 +601,73 @@ impl MountInfo {
     pub fn strip_sensitive_properties(mut self) -> Self {
         self.properties
             .retain(|key, _| !is_sensitive_config_key(key));
+        self.ufs_path = redact_uri_secrets(&self.ufs_path);
         self
     }
+}
+
+/// Strip embedded userinfo (`scheme://user:pass@host/...`) and sensitive query
+/// parameters (`sig`, `signature`, `token`, `secret`, `password`, `sas`,
+/// `x-amz-*`, etc.) from a UFS URI without breaking plain paths.
+pub fn redact_uri_secrets(uri: &str) -> String {
+    let mut base = uri;
+    let mut query_part: Option<&str> = None;
+    if let Some(q_idx) = uri.find('?') {
+        base = &uri[..q_idx];
+        query_part = Some(&uri[q_idx + 1..]);
+    }
+
+    let cleaned_base = if let Some(scheme_end) = base.find("://") {
+        let after_scheme = &base[scheme_end + 3..];
+        let auth_end = after_scheme.find(['/', '#']).unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            format!(
+                "{}{}{}",
+                &base[..scheme_end + 3],
+                &authority[at_idx + 1..],
+                &after_scheme[auth_end..]
+            )
+        } else {
+            base.to_string()
+        }
+    } else {
+        base.to_string()
+    };
+
+    let Some(raw_query) = query_part else {
+        return cleaned_base;
+    };
+    let (query, fragment) = match raw_query.find('#') {
+        Some(f_idx) => (&raw_query[..f_idx], Some(&raw_query[f_idx..])),
+        None => (raw_query, None),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let k = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !(k.contains("sig")
+                || k.contains("token")
+                || k.contains("secret")
+                || k.contains("password")
+                || k.contains("credential")
+                || k.contains("key")
+                || k == "sas"
+                || k == "auth")
+        })
+        .collect();
+    let mut out = cleaned_base;
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(frag) = fragment {
+        out.push_str(frag);
+    }
+    out
 }
 
 /// Whether a mount property key names a secret that read APIs and the CLI must
@@ -618,7 +685,6 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         "s3.credentials.type",
         "s3.credentials.role_arn",
         "s3.credentials.role_session_name",
-        "s3.credentials.external_id",
         "s3.credentials.disable_config_load",
         "s3.credentials.disable_ec2_metadata",
         "cosn.credentials.type",
@@ -640,6 +706,7 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         || key.contains("api_key")
         || key.contains("private_key")
         || key.contains("keytab")
+        || key.contains("ccache")
         || key.ends_with(".service_account")
         || key.ends_with(".account_key")
 }
@@ -983,11 +1050,13 @@ mod tests {
             "s3.credentials.access",
             "s3.credentials.secret",
             "s3.credentials.token",
+            "s3.credentials.external_id",
             "s3.session_token",
             "s3.security_token",
             "gcs.service_account",
             "azure.account_key",
             "fs.adapter.api_key",
+            "hdfs.kerberos.ccache",
         ] {
             assert!(is_sensitive_config_key(key), "{key} must be masked");
         }
@@ -999,7 +1068,6 @@ mod tests {
             "s3.credentials.type",
             "s3.credentials.role_arn",
             "s3.credentials.role_session_name",
-            "s3.credentials.external_id",
             "s3.credentials.disable_config_load",
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
@@ -1577,8 +1645,19 @@ mod tests {
             .insert("gcs.private_key".into(), "PEM".into());
         info.properties
             .insert("hdfs.keytab".into(), "/etc/krb.keytab".into());
+        info.properties
+            .insert("hdfs.kerberos.ccache".into(), "/tmp/krb5cc_0".into());
+        info.properties
+            .insert("s3.credentials.external_id".into(), "ext-secret-id".into());
+        info.ufs_path =
+            "s3://AKIAUSER:SECRETPASS@my-bucket/data?X-Amz-Signature=deadbeef&region=us-east-1"
+                .to_string();
 
         let sanitized = info.strip_sensitive_properties();
+        assert_eq!(
+            sanitized.ufs_path, "s3://my-bucket/data?region=us-east-1",
+            "userinfo and signature query params must be stripped from ufs_path"
+        );
         assert_eq!(
             sanitized
                 .properties
@@ -1608,6 +1687,8 @@ mod tests {
             "cosn.secretKey",
             "gcs.private_key",
             "hdfs.keytab",
+            "hdfs.kerberos.ccache",
+            "s3.credentials.external_id",
         ] {
             assert!(
                 !sanitized.properties.contains_key(leaked),

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added AuthIdentity and AuthRole types to
+// ConnState for authenticated RPC/Web session propagation, 2026-12-23.
 mod inet_addr;
 pub use self::inet_addr::InetAddr;
 

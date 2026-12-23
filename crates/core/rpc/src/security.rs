@@ -21,6 +21,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::File;
 use std::future::Future;
@@ -74,14 +75,70 @@ impl AuthPrincipal {
 pub type RemoteTokenVerifier =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<AuthIdentity>> + Send>> + Send + Sync>;
 
-/// Dynamic, thread-safe authentication registry supporting constant-time token
-/// verification, optional async remote verification (e.g. Worker -> Master for
-/// dynamically provisioned tenant tokens), and live tenant credential
-/// upsert/revocation without restart.
+/// Compute the 32-byte SHA-256 digest of a bearer/RPC token so comparisons are
+/// always fixed-width constant-time (zero length timing oracle) and plaintext
+/// credentials never need to live in memory or on disk.
+pub fn hash_token_sha256(token: &str) -> [u8; 32] {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Lowercase 64-char hex encoding of `SHA-256(token)`.
+pub fn hash_token_sha256_hex(token: &str) -> String {
+    hex::encode(hash_token_sha256(token))
+}
+
+/// Parse a 64-char hex SHA-256 digest back into raw 32 bytes.
+pub fn decode_token_sha256_hex(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_str.trim()).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HashedPrincipal {
+    principal: String,
+    token_hash: [u8; 32],
+    role: AuthRole,
+    tenant_id: Option<String>,
+}
+
+impl HashedPrincipal {
+    fn from_plaintext(p: AuthPrincipal) -> Option<Self> {
+        if p.token.is_empty() || p.token.len() > RPC_AUTH_MAX_TOKEN_LEN {
+            return None;
+        }
+        Some(Self {
+            principal: p.principal,
+            token_hash: hash_token_sha256(&p.token),
+            role: p.role,
+            tenant_id: p.tenant_id,
+        })
+    }
+
+    fn identity(&self) -> AuthIdentity {
+        AuthIdentity {
+            principal: self.principal.clone(),
+            role: self.role,
+            tenant_id: self.tenant_id.clone(),
+        }
+    }
+}
+
+/// Dynamic, thread-safe authentication registry supporting fixed-width
+/// constant-time SHA-256 token verification, optional async remote verification
+/// (e.g. Worker -> Master for dynamically provisioned tenant tokens), and live
+/// tenant credential upsert/revocation without restart.
 #[derive(Clone, Default)]
 pub struct AuthRegistry {
     enabled: bool,
-    principals: Arc<RwLock<Vec<AuthPrincipal>>>,
+    principals: Arc<RwLock<Vec<HashedPrincipal>>>,
     remote_verifier: Option<RemoteTokenVerifier>,
 }
 
@@ -106,9 +163,22 @@ impl AuthRegistry {
     }
 
     pub fn enabled(principals: Vec<AuthPrincipal>) -> Self {
+        let mut hashed: Vec<HashedPrincipal> = Vec::with_capacity(principals.len());
+        for p in principals {
+            if let Some(entry) = HashedPrincipal::from_plaintext(p) {
+                // Prevent silent duplicate-token shadowing: keep the first
+                // entry if duplicate hashes slip past config validation.
+                if !hashed
+                    .iter()
+                    .any(|e| bool::from(e.token_hash.ct_eq(&entry.token_hash)))
+                {
+                    hashed.push(entry);
+                }
+            }
+        }
         Self {
             enabled: true,
-            principals: Arc::new(RwLock::new(principals)),
+            principals: Arc::new(RwLock::new(hashed)),
             remote_verifier: None,
         }
     }
@@ -118,31 +188,30 @@ impl AuthRegistry {
         self
     }
 
+    /// Whether authentication is explicitly enabled on this registry.
+    /// Never flips dynamically from `false` to `true` when principals are
+    /// inserted so `RpcServer` startup snapshots and `WebServer` checks stay
+    /// consistent.
     pub fn is_enabled(&self) -> bool {
-        self.enabled || !self.is_empty()
+        self.enabled
     }
 
     pub fn is_empty(&self) -> bool {
         self.principals.read().map(|g| g.is_empty()).unwrap_or(true)
     }
 
-    /// Constant-time verification across all registered principals.
-    ///
-    /// Never short-circuits on the first mismatch and never accepts an empty
-    /// candidate token.
+    /// Constant-time verification across all registered principals using
+    /// fixed 32-byte SHA-256 digests (no token-length timing oracle and no
+    /// early exit on mismatch).
     pub fn verify_token(&self, candidate: &str) -> Option<AuthIdentity> {
         if candidate.is_empty() || candidate.len() > RPC_AUTH_MAX_TOKEN_LEN {
             return None;
         }
+        let candidate_hash = hash_token_sha256(candidate);
         let guard = self.principals.read().ok()?;
-        let candidate_bytes = candidate.as_bytes();
         let mut matched: Option<AuthIdentity> = None;
         for entry in guard.iter() {
-            let expected = entry.token.as_bytes();
-            if expected.is_empty() {
-                continue;
-            }
-            if constant_time_bytes_eq(candidate_bytes, expected) {
+            if bool::from(candidate_hash.ct_eq(&entry.token_hash)) {
                 matched = Some(entry.identity());
             }
         }
@@ -165,7 +234,8 @@ impl AuthRegistry {
         None
     }
 
-    /// Insert or replace a principal (matched by `principal` name).
+    /// Insert or replace a principal (matched by `principal` name), rejecting
+    /// duplicate tokens already owned by another principal.
     pub fn upsert_principal(&self, principal: AuthPrincipal) -> IOResult<()> {
         if principal.token.is_empty() || principal.token.len() > RPC_AUTH_MAX_TOKEN_LEN {
             return Err(IOError::new(io::Error::new(
@@ -173,7 +243,31 @@ impl AuthRegistry {
                 "auth token must be 1..=4096 bytes",
             )));
         }
-        if principal.role == AuthRole::Tenant && principal.tenant_id.is_none() {
+        let token_hash = hash_token_sha256(&principal.token);
+        self.upsert_principal_hash(
+            principal.principal,
+            token_hash,
+            principal.role,
+            principal.tenant_id,
+        )
+    }
+
+    /// Insert or replace a principal using a precomputed SHA-256 token digest
+    /// (used when loading hashed tenant credentials from RocksDB / Raft).
+    pub fn upsert_principal_hash(
+        &self,
+        principal: String,
+        token_hash: [u8; 32],
+        role: AuthRole,
+        tenant_id: Option<String>,
+    ) -> IOResult<()> {
+        if principal.trim().is_empty() {
+            return Err(IOError::new(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "principal name must be non-empty",
+            )));
+        }
+        if role == AuthRole::Tenant && tenant_id.is_none() {
             return Err(IOError::new(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "tenant principal must specify tenant_id",
@@ -183,13 +277,25 @@ impl AuthRegistry {
             .principals
             .write()
             .map_err(|_| IOError::new(io::Error::other("auth registry lock poisoned")))?;
-        if let Some(existing) = guard
-            .iter_mut()
-            .find(|p| p.principal == principal.principal)
+        if guard
+            .iter()
+            .any(|p| p.principal != principal && bool::from(p.token_hash.ct_eq(&token_hash)))
         {
-            *existing = principal;
+            return Err(IOError::new(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate auth token already registered to another principal",
+            )));
+        }
+        let entry = HashedPrincipal {
+            principal,
+            token_hash,
+            role,
+            tenant_id,
+        };
+        if let Some(existing) = guard.iter_mut().find(|p| p.principal == entry.principal) {
+            *existing = entry;
         } else {
-            guard.push(principal);
+            guard.push(entry);
         }
         Ok(())
     }
@@ -204,13 +310,75 @@ impl AuthRegistry {
         guard.retain(|p| p.tenant_id.as_deref() != Some(tenant_id));
         Ok(before.saturating_sub(guard.len()))
     }
-}
 
-fn constant_time_bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    /// Atomically replace all `AuthRole::Tenant` principals while preserving
+    /// static `Admin`/`Worker` principals (used on Raft snapshot restore /
+    /// tenant reload so deleted or suspended tenants never linger).
+    pub fn replace_tenant_principals(&self, tenants: Vec<AuthPrincipal>) -> IOResult<()> {
+        let mut hashed = Vec::with_capacity(tenants.len());
+        for p in tenants {
+            if p.role != AuthRole::Tenant || p.tenant_id.is_none() {
+                return Err(IOError::new(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replace_tenant_principals accepts only Tenant principals with tenant_id",
+                )));
+            }
+            let Some(entry) = HashedPrincipal::from_plaintext(p) else {
+                return Err(IOError::new(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "auth token must be 1..=4096 bytes",
+                )));
+            };
+            hashed.push((
+                entry.principal,
+                entry.token_hash,
+                entry.tenant_id.unwrap_or_default(),
+            ));
+        }
+        self.replace_tenant_principal_hashes(hashed)
     }
-    bool::from(a.ct_eq(b))
+
+    /// Atomically replace all `AuthRole::Tenant` principals using precomputed
+    /// SHA-256 digests (`(principal_name, token_hash, tenant_id)`).
+    pub fn replace_tenant_principal_hashes(
+        &self,
+        tenants: Vec<(String, [u8; 32], String)>,
+    ) -> IOResult<()> {
+        let mut guard = self
+            .principals
+            .write()
+            .map_err(|_| IOError::new(io::Error::other("auth registry lock poisoned")))?;
+        let mut next: Vec<HashedPrincipal> = guard
+            .iter()
+            .filter(|p| p.role != AuthRole::Tenant)
+            .cloned()
+            .collect();
+        for (principal, token_hash, tenant_id) in tenants {
+            if tenant_id.trim().is_empty() {
+                return Err(IOError::new(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tenant principal must specify non-empty tenant_id",
+                )));
+            }
+            if next
+                .iter()
+                .any(|p| bool::from(p.token_hash.ct_eq(&token_hash)))
+            {
+                return Err(IOError::new(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate auth token across principals during tenant reload",
+                )));
+            }
+            next.push(HashedPrincipal {
+                principal,
+                token_hash,
+                role: AuthRole::Tenant,
+                tenant_id: Some(tenant_id),
+            });
+        }
+        *guard = next;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

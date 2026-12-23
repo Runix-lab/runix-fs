@@ -368,6 +368,37 @@ impl ClusterConf {
         rpc_conf
     }
 
+    /// Return a `JournalConf` enriched with internal Raft RPC authentication
+    /// (`Admin`/`Worker` principals only) and TLS/mTLS derived from `[security]`.
+    pub fn journal_conf_with_security(&self) -> JournalConf {
+        let mut j = self.journal.clone();
+        j.rpc_auth = self.security.build_internal_rpc_auth_registry();
+        j.rpc_server_tls = self.security.rpc_server_tls_conf();
+        j.rpc_client_auth_token = if self.security.auth_enabled {
+            self.security.internal_client_token()
+        } else {
+            None
+        };
+        j.rpc_client_tls = if self.security.tls_enabled {
+            self.security.client_tls_conf().or_else(|| {
+                self.security
+                    .tls_ca_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|ca| curvine_rpc::security::ClientTlsConf {
+                        ca_path: ca.to_string(),
+                        server_name: self.security.client_tls_server_name.clone(),
+                        client_cert_path: self.security.client_tls_cert_path.clone(),
+                        client_key_path: self.security.client_tls_key_path.clone(),
+                    })
+            })
+        } else {
+            None
+        };
+        j
+    }
+
     // Test use
     pub fn worker_sync_client(&self) -> CommonResult<SyncClient> {
         let factory = ClientFactory::new(self.client_rpc_conf());

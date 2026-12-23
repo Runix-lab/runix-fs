@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab wired SecurityConf Raft RPC auth/TLS into
+// JournalSystem initialization, 2026-12-23.
 use crate::master::fs::{MasterFilesystem, WorkerManager};
 use crate::master::journal::{JournalLoader, JournalWriter};
 use crate::master::meta::inode::ttl::TtlBucketList;
@@ -92,12 +94,13 @@ impl JournalSystem {
 
     fn build_fs_parts(
         conf: &ClusterConf,
+        journal_conf: &curvine_config::JournalConf,
         rt: Arc<Runtime>,
         master_monitor: MasterMonitor,
     ) -> FsResult<FsInitParts> {
         let worker_manager = SyncWorkerManager::new(WorkerManager::new(conf)?);
-        let client = RaftClient::from_conf(rt.clone(), &conf.journal);
-        let journal_writer = Arc::new(JournalWriter::new(conf.testing, client, &conf.journal)?);
+        let client = RaftClient::from_conf(rt.clone(), journal_conf);
+        let journal_writer = Arc::new(JournalWriter::new(conf.testing, client, journal_conf)?);
 
         let ttl_bucket_list = Arc::new(TtlBucketList::new(
             conf.master.ttl_bucket_interval_ms() as i64
@@ -305,7 +308,8 @@ impl JournalSystem {
             follower_readiness.clone(),
         )
         .with_applied_term(applied_term.clone());
-        let parts = Self::build_fs_parts(conf, rt.clone(), master_monitor.clone())?;
+        let journal_conf = conf.journal_conf_with_security();
+        let parts = Self::build_fs_parts(conf, &journal_conf, rt.clone(), master_monitor.clone())?;
 
         let raft_journal = MetaRaftJournal::new(
             rt.clone(),
@@ -314,7 +318,7 @@ impl JournalSystem {
                 rt.clone(),
                 parts.fs_dir.clone(),
                 parts.mount_manager.clone(),
-                &conf.journal,
+                &journal_conf,
                 conf,
                 log_store,
                 parts.journal_writer.clone(),
@@ -322,7 +326,7 @@ impl JournalSystem {
                 term,
                 applied_term,
             )?,
-            conf.journal.clone(),
+            journal_conf,
             role_monitor,
         );
 
@@ -348,7 +352,8 @@ impl JournalSystem {
         // a follower, or a leader still replaying its inherited tail, set the
         // role and term explicitly.
         master_monitor.set_role_for_test(curvine_raft::raft::RoleState::Leader);
-        Ok(Self::build_fs_parts(conf, rt, master_monitor)?.fs)
+        let journal_conf = conf.journal_conf_with_security();
+        Ok(Self::build_fs_parts(conf, &journal_conf, rt, master_monitor)?.fs)
     }
 
     pub async fn start(self) -> FsResult<RoleStateListener> {

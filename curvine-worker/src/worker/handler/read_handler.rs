@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab disabled send_file when RPC TLS is enabled
+// and added tenant short-circuit blocking & byte-length enforcement in
+// ReadHandler, 2026-12-23.
 use crate::worker::block::BlockStore;
 use crate::worker::handler::ReadContext;
 use crate::worker::storage::BlockReadContext;
@@ -36,6 +39,8 @@ pub struct ReadHandler {
     pub(crate) io_slow_us: u64,
     pub(crate) enable_send_file: bool,
     pub(crate) metrics: &'static WorkerMetrics,
+    pub(crate) tenant_restricted: bool,
+    pub(crate) tenant_byte_cap: Option<u64>,
 }
 
 impl ReadHandler {
@@ -64,13 +69,23 @@ impl ReadHandler {
             file: None,
             last_task: None,
             io_slow_us: conf.worker.io_slow_us(),
-            enable_send_file: conf.worker.enable_send_file,
+            enable_send_file: conf.worker.enable_send_file && !conf.security.tls_enabled,
             metrics,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         })
+    }
+
+    pub fn set_tenant_policy(&mut self, byte_cap: u64) {
+        self.tenant_restricted = true;
+        self.tenant_byte_cap = Some(byte_cap);
     }
 
     pub fn open(&mut self, msg: &Message) -> FsResult<Message> {
         let mut context = ReadContext::from_req(msg)?;
+        if self.tenant_restricted {
+            context.short_circuit = false;
+        }
         let conf = Worker::get_conf()?;
         let max_block_size = conf.master.max_block_size;
         let stored = self.store.get_block(context.block_id).map_err(|e| {
@@ -81,11 +96,15 @@ impl ReadHandler {
         // The Master/client length is the logical boundary. Worker metadata
         // may briefly describe an older physical generation.
         let logical_len = context.len;
-        if logical_len < 0 || logical_len > max_block_size {
+        let effective_max_block_size = self
+            .tenant_byte_cap
+            .map(|cap| max_block_size.min(cap.min(i64::MAX as u64) as i64))
+            .unwrap_or(max_block_size);
+        if logical_len < 0 || logical_len > effective_max_block_size {
             return err_box!(
                 "Advertised block length {} is outside 0..={}",
                 logical_len,
-                max_block_size
+                effective_max_block_size
             );
         }
         if context.off < 0 {

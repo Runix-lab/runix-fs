@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab scoped FsRetryCache keys by (caller scope,
+// rpc_code, req_id, sub_index) with atomic reservation so tenants cannot
+// collide with each other or exploit retry hits to double-reclaim quota,
+// 2026-12-23.
 use curvine_config::MasterConf;
 use curvine_core_error::err_ext;
 use curvine_core_error::ErrorExt;
@@ -20,6 +24,7 @@ use curvine_error::FsResult;
 use curvine_runtime::common::DurationUnit;
 use mini_moka::sync::{Cache, CacheBuilder};
 use num_enum::{FromPrimitive, IntoPrimitive};
+use parking_lot::Mutex;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,14 +41,30 @@ pub enum OperationStatus {
     Failed,
 }
 
-#[derive(Clone)]
-pub struct FsRetryCache(Arc<Cache<i64, OperationStatus>>);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScopedRetryKey {
+    pub scope: String,
+    pub rpc_code: i8,
+    pub req_id: i64,
+    pub sub_index: usize,
+}
 
-// Use lock, single thread cache.Ensure safety.Memory operation, this lock has basically no impact on performance.
+#[derive(Clone)]
+pub struct FsRetryCache {
+    legacy: Arc<Cache<i64, OperationStatus>>,
+    scoped: Arc<Cache<ScopedRetryKey, OperationStatus>>,
+    gate: Arc<Mutex<()>>,
+}
+
 impl FsRetryCache {
     pub fn new(capacity: u64, ttl: Duration) -> Self {
-        let cache = CacheBuilder::new(capacity).time_to_live(ttl).build();
-        Self(Arc::new(cache))
+        let legacy = CacheBuilder::new(capacity).time_to_live(ttl).build();
+        let scoped = CacheBuilder::new(capacity).time_to_live(ttl).build();
+        Self {
+            legacy: Arc::new(legacy),
+            scoped: Arc::new(scoped),
+            gate: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn with_conf(conf: &MasterConf) -> FsResult<Option<FsRetryCache>> {
@@ -64,30 +85,84 @@ impl FsRetryCache {
         }
     }
 
-    // Check whether it is a retry request.
+    // Legacy unscoped retry check (preserved for backward compatibility in unit tests).
     pub fn check_is_retry(&self, req_id: i64) -> FsResult<bool> {
-        match self.get(&req_id) {
+        let _guard = self.gate.lock();
+        match self.legacy.get(&req_id) {
             None => {
-                // First request.
-                self.insert(req_id, OperationStatus::Init);
+                self.legacy.insert(req_id, OperationStatus::Init);
                 Ok(false)
             }
-
-            Some(status) => match status {
-                OperationStatus::Init => err_ext!(FsError::in_progress(req_id)),
-                OperationStatus::Success => Ok(true),
-                OperationStatus::Failed => Ok(false),
-            },
+            Some(OperationStatus::Init) => err_ext!(FsError::in_progress(req_id)),
+            Some(OperationStatus::Success) => Ok(true),
+            Some(OperationStatus::Failed) => {
+                self.legacy.insert(req_id, OperationStatus::Init);
+                Ok(false)
+            }
         }
     }
 
     pub fn set_status(&self, req_id: i64, success: bool) {
+        let _guard = self.gate.lock();
         let status = if success {
             OperationStatus::Success
         } else {
             OperationStatus::Failed
         };
-        self.insert(req_id, status)
+        self.legacy.insert(req_id, status);
+    }
+
+    /// Atomically check & reserve a retry entry scoped by caller identity,
+    /// RPC code, request ID, and batch sub-index.
+    pub fn check_is_retry_scoped(
+        &self,
+        scope: &str,
+        rpc_code: i8,
+        req_id: i64,
+        sub_index: usize,
+    ) -> FsResult<bool> {
+        let key = ScopedRetryKey {
+            scope: scope.to_string(),
+            rpc_code,
+            req_id,
+            sub_index,
+        };
+        let _guard = self.gate.lock();
+        match self.scoped.get(&key) {
+            None => {
+                self.scoped.insert(key, OperationStatus::Init);
+                Ok(false)
+            }
+            Some(OperationStatus::Init) => err_ext!(FsError::in_progress(req_id)),
+            Some(OperationStatus::Success) => Ok(true),
+            Some(OperationStatus::Failed) => {
+                self.scoped.insert(key, OperationStatus::Init);
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn set_status_scoped(
+        &self,
+        scope: &str,
+        rpc_code: i8,
+        req_id: i64,
+        sub_index: usize,
+        success: bool,
+    ) {
+        let key = ScopedRetryKey {
+            scope: scope.to_string(),
+            rpc_code,
+            req_id,
+            sub_index,
+        };
+        let _guard = self.gate.lock();
+        let status = if success {
+            OperationStatus::Success
+        } else {
+            OperationStatus::Failed
+        };
+        self.scoped.insert(key, status);
     }
 }
 
@@ -95,6 +170,6 @@ impl Deref for FsRetryCache {
     type Target = Cache<i64, OperationStatus>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.legacy
     }
 }

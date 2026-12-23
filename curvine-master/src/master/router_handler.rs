@@ -51,7 +51,7 @@ use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::journal::master_transfer_client;
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::{normalize_cv_path, MountManager};
-use crate::master::{MasterMetrics, TenantManager, UpsertTenantRequest};
+use crate::master::{MasterMetrics, SuspendTenantRequest, TenantManager, UpsertTenantRequest};
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
 
@@ -632,23 +632,28 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
             ))
 }
 
-fn is_admin_tenant_mutation(method: &Method, path: &str) -> bool {
-    matches!(method, &Method::POST | &Method::DELETE)
-        && (path == "/api/admin/tenants" || path.starts_with("/api/admin/tenants/"))
+fn is_admin_tenant_path(path: &str) -> bool {
+    path == "/api/admin/tenants" || path.starts_with("/api/admin/tenants/")
 }
 
-/// Reject the mutating web routes while `master.web_write_enabled` is off.
-/// Admin tenant mutations (`/api/admin/tenants*`) are permitted when Web
-/// authentication is enabled (enforcing Admin-only Bearer auth) or when
-/// `master.web_write_enabled` is explicitly enabled.
+fn is_internal_auth_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/internal/auth/verify" | "/api/internal/auth/authorize_block"
+    )
+}
+
+/// Reject legacy mutating web routes while `master.web_write_enabled` is off,
+/// and fail-closed on `/api/admin/tenants*` and `/api/internal/auth/*` whenever
+/// Web authentication is disabled.
 async fn web_write_gate(State(conf): State<ClusterConf>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if is_admin_tenant_mutation(req.method(), path) {
-        if !conf.security.effective_web_auth_enabled() && !conf.master.web_write_enabled {
+    if is_admin_tenant_path(path) || is_internal_auth_path(path) {
+        if !conf.security.effective_web_auth_enabled() {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({
-                    "message": "admin tenant write APIs require security.auth_enabled/web_auth_enabled or master.web_write_enabled"
+                    "message": "admin tenant and internal auth APIs require security.auth_enabled or security.web_auth_enabled"
                 })),
             )
                 .into_response();
@@ -681,40 +686,96 @@ fn build_forward_client(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    build_forward_client_with_security(
+        connect_timeout,
+        request_timeout,
+        &curvine_config::SecurityConf::default(),
+    )
+}
+
+fn build_forward_client_with_security(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    security: &curvine_config::SecurityConf,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .build()
-        .map_err(|err| err.to_string())
+        .timeout(request_timeout);
+    if let Some(path) = security
+        .client_tls_ca_path
+        .as_deref()
+        .or(security.tls_ca_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pem = std::fs::read(path)
+            .map_err(|err| format!("failed to read forward TLS CA '{path}': {err}"))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .map_err(|err| format!("invalid forward TLS CA '{path}': {err}"))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    if let (Some(cert_path), Some(key_path)) = (
+        security
+            .client_tls_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        security
+            .client_tls_key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let mut combined = std::fs::read(cert_path)
+            .map_err(|err| format!("failed to read forward mTLS cert '{cert_path}': {err}"))?;
+        combined.push(b'\n');
+        let key = std::fs::read(key_path)
+            .map_err(|err| format!("failed to read forward mTLS key '{key_path}': {err}"))?;
+        combined.extend_from_slice(&key);
+        let identity = reqwest::Identity::from_pem(&combined)
+            .map_err(|err| format!("invalid forward mTLS identity: {err}"))?;
+        builder = builder.identity(identity);
+    }
+    builder.build().map_err(|err| err.to_string())
 }
 
 /// Shared client for standby-to-active forwarding: one connection pool for all
-/// forwarded mutations instead of a client per request.
-fn forward_client() -> Result<reqwest::Client, String> {
+/// forwarded requests instead of a client per request.
+fn forward_client(security: &curvine_config::SecurityConf) -> Result<reqwest::Client, String> {
+    let has_tls_custom = security
+        .client_tls_ca_path
+        .as_deref()
+        .or(security.tls_ca_path.as_deref())
+        .or(security.client_tls_cert_path.as_deref())
+        .is_some_and(|p| !p.trim().is_empty());
+    if has_tls_custom {
+        return build_forward_client_with_security(
+            FORWARD_CONNECT_TIMEOUT,
+            FORWARD_REQUEST_TIMEOUT,
+            security,
+        );
+    }
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| build_forward_client(FORWARD_CONNECT_TIMEOUT, FORWARD_REQUEST_TIMEOUT))
         .clone()
 }
 
-/// Standbys cannot apply mount/free mutations, and every master serves the
-/// same web API, so proxy those requests to the active master instead of
-/// returning a misleading success or a `503` to the caller.
-///
-/// The client below is shared and bounded: the journal configuration names the
-/// leader, so a leader address that was just demoted, partitioned or black
-/// holed would otherwise hang on the OS connect retry (tens of seconds) or,
-/// once connected, wait for a reply that never comes.
+/// Standbys cannot apply mutations or authoritatively serve tenant/auth state,
+/// so proxy those requests to the active leader instead of returning stale
+/// results or a misleading error.
 async fn forward_mutation_to_leader(
     State(instance): State<Arc<MasterRouterHandler>>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    let is_mutation =
-        is_web_mutation(req.method(), path) || is_admin_tenant_mutation(req.method(), path);
-    if !is_mutation || instance.fs.master_monitor.is_serving() {
+    let requires_leader = is_web_mutation(req.method(), path)
+        || is_admin_tenant_path(path)
+        || is_internal_auth_path(path);
+    if !requires_leader || instance.fs.master_monitor.is_serving() {
         return next.run(req).await;
     }
 
@@ -746,7 +807,7 @@ async fn forward_mutation_to_leader(
                 .into_response()
         }
     };
-    let client = match forward_client() {
+    let client = match forward_client(&instance.conf.security) {
         Ok(client) => client,
         Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     };
@@ -1286,6 +1347,12 @@ impl RouterHandler for MasterRouterHandler {
                 post(admin_resume_tenant),
             )
             .route("/api/internal/auth/verify", post(internal_verify_token))
+            .route(
+                "/api/internal/auth/authorize_block",
+                post(internal_authorize_block),
+            );
+        let router = self.fault_http.mount(router);
+        router
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -1297,9 +1364,7 @@ impl RouterHandler for MasterRouterHandler {
                 web_write_gate,
             ))
             .layer(middleware::from_fn(require_admin_when_authenticated))
-            .layer(Extension(instance));
-
-        self.fault_http.mount(router)
+            .layer(Extension(instance))
     }
 }
 
@@ -1308,7 +1373,7 @@ async fn require_admin_when_authenticated(req: Request, next: Next) -> Response 
         let allowed = match identity.role {
             curvine_net::net::AuthRole::Admin => true,
             curvine_net::net::AuthRole::Worker => {
-                *req.method() == Method::POST && req.uri().path() == "/api/internal/auth/verify"
+                *req.method() == Method::POST && is_internal_auth_path(req.uri().path())
             }
             curvine_net::net::AuthRole::Tenant => false,
         };
@@ -1329,6 +1394,14 @@ async fn require_admin_when_authenticated(req: Request, next: Next) -> Response 
 #[derive(Deserialize)]
 struct VerifyTokenBody {
     token: String,
+}
+
+#[derive(Deserialize)]
+struct AuthorizeBlockBody {
+    tenant_id: String,
+    block_id: i64,
+    #[serde(default)]
+    is_write: bool,
 }
 
 async fn internal_verify_token(
@@ -1361,6 +1434,34 @@ async fn internal_verify_token(
         })),
     )
         .into_response()
+}
+
+async fn internal_authorize_block(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(body): Json<AuthorizeBlockBody>,
+) -> Response {
+    let tm = match require_tenant_manager(&instance) {
+        Ok(tm) => tm,
+        Err(resp) => return resp,
+    };
+    match tm.authorize_block(&body.tenant_id, body.block_id, body.is_write) {
+        Ok(max_bytes) => (
+            StatusCode::OK,
+            Json(json!({
+                "allowed": true,
+                "max_bytes": max_bytes,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({
+                "allowed": false,
+                "reason": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1426,12 +1527,14 @@ async fn admin_get_tenant(
 async fn admin_suspend_tenant(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Path(tenant_id): Path<String>,
+    body: Option<Json<SuspendTenantRequest>>,
 ) -> Response {
     let tm = match require_tenant_manager(&instance) {
         Ok(tm) => tm,
         Err(resp) => return resp,
     };
-    match tm.suspend_tenant(&tenant_id) {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    match tm.suspend_tenant_fenced(&tenant_id, req) {
         Ok(Some(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,

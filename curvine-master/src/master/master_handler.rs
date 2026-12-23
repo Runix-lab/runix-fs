@@ -25,9 +25,8 @@ use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::{
-    check_tenant_glob_pattern, check_tenant_path, check_tenant_symlink_target, is_within_root,
-    permission_denied, Master, MasterMetrics, MountManager, RpcContext, TenantManager,
-    TenantPolicy,
+    check_tenant_glob_pattern, check_tenant_symlink_target, is_within_root, permission_denied,
+    Master, MasterMetrics, MountManager, RpcContext, TenantManager, TenantPolicy,
 };
 use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext};
@@ -38,7 +37,7 @@ use curvine_fs_api::RpcCode;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     CompatibilityMode, CompatibilityPolicy, CompatibilityVerdict, CreateFileOpts, DeleteBlockCmd,
-    DeleteResult, FileBlockDetails, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
+    DeleteResult, FileBlockDetails, FileBlocks, FileStatus, FileType, FilesystemInfo, FreeResult,
     HeartbeatStatus, OpenFlags, RenameFlags, RestoreTrashResult, WorkerCommand, WorkerInfo,
 };
 use curvine_net::net::ConnState;
@@ -326,6 +325,7 @@ impl MasterHandler {
             RpcCode::Mount
                 | RpcCode::BindMount
                 | RpcCode::UnMount
+                | RpcCode::Free
                 | RpcCode::ListTrash
                 | RpcCode::RestoreTrash
                 | RpcCode::EmptyTrash
@@ -350,11 +350,59 @@ impl MasterHandler {
         Ok(())
     }
 
-    fn file_len_by_path_or_id(&self, path: &str, inode_id: Option<i64>) -> u64 {
-        self.fs
-            .file_status_by_id(path, inode_id)
-            .map(|s| s.len.max(0) as u64)
-            .unwrap_or(0)
+    fn max_tenant_replicas(&self) -> u16 {
+        self.fs.conf.max_replication.clamp(1, 3)
+    }
+
+    fn sanitize_tenant_create_opts(
+        &self,
+        policy: &TenantPolicy,
+        opts: &mut CreateFileOpts,
+    ) -> FsResult<()> {
+        if opts.sync_ufs_meta {
+            return Err(permission_denied(
+                "sync_ufs_meta is forbidden for tenant callers",
+            ));
+        }
+        if opts.ufs_len > 0 {
+            return Err(permission_denied("ufs_len is forbidden for tenant callers"));
+        }
+        let max_replicas = self.max_tenant_replicas();
+        if opts.replicas == 0 || opts.replicas > max_replicas {
+            opts.replicas = max_replicas;
+        }
+        let min_blk = self.fs.conf.min_block_size.max(1);
+        let max_blk = self.fs.conf.max_block_size.max(min_blk);
+        let tenant_upper = (policy.max_bytes.min(max_blk as u64) as i64).max(min_blk);
+        if opts.block_size <= 0 || opts.block_size > tenant_upper {
+            opts.block_size = tenant_upper;
+        } else if opts.block_size < min_blk {
+            opts.block_size = min_blk;
+        }
+        Ok(())
+    }
+
+    fn retry_scope(&self) -> String {
+        match self.caller_tenant_id() {
+            Some(tid) => format!("tenant:{tid}"),
+            None => "privileged".to_string(),
+        }
+    }
+
+    fn file_len_by_path_or_id(&self, path: &str, inode_id: Option<i64>) -> FsResult<u64> {
+        match self.fs.file_status_by_id(path, inode_id) {
+            Ok(s) => Ok(s.len.max(0) as u64),
+            Err(e) if matches!(e.kind(), ErrorKind::FileNotFound) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn file_status_optional(&self, path: &str) -> FsResult<Option<FileStatus>> {
+        match self.fs.file_status(path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if matches!(e.kind(), ErrorKind::FileNotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn effective_commit_len(reported_len: i64, commit_blocks: &[CommitBlockProto]) -> u64 {
@@ -454,6 +502,34 @@ impl MasterHandler {
         }
     }
 
+    fn check_is_retry_scoped(
+        &self,
+        code: RpcCode,
+        req_id: i64,
+        sub_index: usize,
+    ) -> FsResult<bool> {
+        if let Some(ref c) = self.retry_cache {
+            let scope = self.retry_scope();
+            c.check_is_retry_scoped(&scope, code as i8, req_id, sub_index)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn set_req_cache_scoped<T>(
+        &self,
+        code: RpcCode,
+        req_id: i64,
+        sub_index: usize,
+        res: FsResult<T>,
+    ) -> FsResult<T> {
+        if let Some(ref c) = self.retry_cache {
+            let scope = self.retry_scope();
+            c.set_status_scoped(&scope, code as i8, req_id, sub_index, res.is_ok());
+        }
+        res
+    }
+
     pub fn mkdir(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: MkdirRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
@@ -466,7 +542,7 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
             let missing =
@@ -488,68 +564,97 @@ impl MasterHandler {
     fn create_file0(
         &self,
         req_id: i64,
+        sub_index: usize,
         path: String,
         opts: CreateFileOpts,
         flags: OpenFlags,
-    ) -> FsResult<FileStatus> {
-        if self.check_is_retry(req_id)? {
+    ) -> FsResult<(FileStatus, bool)> {
+        if self.check_is_retry_scoped(RpcCode::CreateFile, req_id, sub_index)? {
             // HDFS retries return the results of the last calculation
             // Alluxio Retry will re-query the status.
             // The same solution as alluxio is adopted here. In fact, the hdfs solution is better, but rust requires an additional memory copy to achieve it.
             // Re-querying the file status may cause the request to be unidempotent.
-            return self.fs.file_status(&path);
+            return Ok((self.fs.file_status(&path)?, true));
         }
 
         let res = self.fs.create_with_opts(&path, opts, flags);
-        self.set_req_cache(req_id, res)
+        let status = self.set_req_cache_scoped(RpcCode::CreateFile, req_id, sub_index, res)?;
+        Ok((status, false))
     }
 
     pub fn retry_check_create_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: CreateFileRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::create_opts_from_pb(header.opts);
+        let mut opts = ProtoUtils::create_opts_from_pb(header.opts);
         let flags = OpenFlags::new(header.flags);
         let path = header.path;
-        let (status, allow_first_block) =
-            if let Some((tm, policy)) = self.active_tenant_context()? {
-                if policy.read_only {
-                    return Err(FsError::read_only_msg(format!(
-                        "tenant '{}' is read-only",
-                        policy.tenant_id
-                    )));
+        let first_block_client = header.first_block_client;
+        let (status, first_block) = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &path, false)?;
+            self.sanitize_tenant_create_opts(&policy, &mut opts)?;
+            let block_size = opts.block_size as u64;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let existing = self.file_status_optional(&norm)?;
+            let missing = if existing.is_some() {
+                0
+            } else {
+                tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+            };
+            tm.check_inodes_locked(&policy.tenant_id, missing)?;
+            let (status, replayed) =
+                self.create_file0(ctx.msg.req_id(), 0, norm.clone(), opts, flags)?;
+            if !replayed {
+                if let Some(old) = &existing {
+                    tm.release_inode_blocks_locked(&policy.tenant_id, old.id);
                 }
-                let norm = check_tenant_path(&policy.root_prefix, &path, false)?;
-                let lock = tm.tenant_lock(&policy.tenant_id);
-                let _guard = lock.lock();
-                let existing = self.fs.file_status(&norm).ok();
-                let missing = if existing.is_some() {
-                    0
-                } else {
-                    tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
-                };
-                tm.check_inodes_locked(&policy.tenant_id, missing)?;
-                let status = self.create_file0(ctx.msg.req_id(), norm.clone(), opts, flags)?;
                 let bytes_delta = match existing {
                     Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
                     None => status.len.max(0) as i128,
                 };
                 tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
-                let has_headroom = tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok();
-                (status, has_headroom)
+            }
+            let first_block = if !replayed
+                && status.len == 0
+                && tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok()
+            {
+                if let Some(client) = first_block_client {
+                    self.fs
+                        .alloc_first_block(
+                            &norm,
+                            status.id,
+                            ProtoUtils::client_address_from_pb(client),
+                        )
+                        .and_then(|blk| {
+                            tm.reserve_block_locked(&policy.tenant_id, blk.block.id, block_size)
+                                .ok()
+                                .map(|_| blk)
+                        })
+                } else {
+                    None
+                }
             } else {
-                (
-                    self.create_file0(ctx.msg.req_id(), path.clone(), opts, flags)?,
-                    true,
-                )
+                None
             };
-        let first_block = match header.first_block_client {
-            Some(client) if allow_first_block && status.len == 0 => self.fs.alloc_first_block(
-                &path,
-                status.id,
-                ProtoUtils::client_address_from_pb(client),
-            ),
-            _ => None,
+            (status, first_block)
+        } else {
+            let (status, _) = self.create_file0(ctx.msg.req_id(), 0, path.clone(), opts, flags)?;
+            let first_block = match first_block_client {
+                Some(client) if status.len == 0 => self.fs.alloc_first_block(
+                    &path,
+                    status.id,
+                    ProtoUtils::client_address_from_pb(client),
+                ),
+                _ => None,
+            };
+            (status, first_block)
         };
 
         let rep_header = CreateFileResponse {
@@ -562,62 +667,89 @@ impl MasterHandler {
     pub fn retry_check_open_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: OpenFileRequest = ctx.parse_header()?;
 
-        let opts = ProtoUtils::create_opts_from_pb(header.opts);
+        let mut opts = ProtoUtils::create_opts_from_pb(header.opts);
         let flags = OpenFlags::new(header.flags);
         let audit_path = format!("{}:{}", flags.access_mark(), header.path);
         ctx.set_audit(Some(audit_path), None);
 
         let path = header.path;
+        let first_block_client = header.first_block_client;
         let is_mutating = !flags.read_only() || flags.create() || flags.truncate();
-        let (file_blocks, allow_first_block) =
-            if let Some((tm, policy)) = self.active_tenant_context()? {
-                let norm = check_tenant_path(&policy.root_prefix, &path, false)?;
-                if !is_mutating {
-                    (self.open_file0(ctx.msg.req_id(), norm, opts, flags)?, false)
+        let (file_blocks, first_block) = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &path, false)?;
+            if !is_mutating {
+                let (blocks, _) = self.open_file0(ctx.msg.req_id(), norm, opts, flags)?;
+                (blocks, None)
+            } else {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                self.sanitize_tenant_create_opts(&policy, &mut opts)?;
+                let block_size = opts.block_size as u64;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                let existing = self.file_status_optional(&norm)?;
+                let missing = if existing.is_some() || !flags.create() {
+                    0
                 } else {
-                    if policy.read_only {
-                        return Err(FsError::read_only_msg(format!(
-                            "tenant '{}' is read-only",
-                            policy.tenant_id
-                        )));
+                    tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+                };
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                let (blocks, replayed) =
+                    self.open_file0(ctx.msg.req_id(), norm.clone(), opts, flags)?;
+                if !replayed {
+                    if let Some(old) = &existing {
+                        if flags.truncate() {
+                            tm.release_inode_blocks_locked(&policy.tenant_id, old.id);
+                        }
                     }
-                    let lock = tm.tenant_lock(&policy.tenant_id);
-                    let _guard = lock.lock();
-                    let existing = self.fs.file_status(&norm).ok();
-                    let missing = if existing.is_some() || !flags.create() {
-                        0
-                    } else {
-                        tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
-                    };
-                    tm.check_inodes_locked(&policy.tenant_id, missing)?;
-                    let blocks = self.open_file0(ctx.msg.req_id(), norm.clone(), opts, flags)?;
                     let bytes_delta = match existing {
                         Some(old) => blocks.status.len.max(0) as i128 - old.len.max(0) as i128,
                         None => blocks.status.len.max(0) as i128,
                     };
                     tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
-                    let has_headroom = tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok();
-                    (blocks, has_headroom)
                 }
-            } else {
-                (
-                    self.open_file0(ctx.msg.req_id(), path.clone(), opts, flags)?,
-                    true,
-                )
+                let wants_first_block = !replayed
+                    && !flags.read_only()
+                    && (flags.create() || flags.truncate())
+                    && blocks.status.len == 0
+                    && blocks.block_locs.is_empty()
+                    && tm.check_bytes_locked(&policy.tenant_id, 0, true).is_ok();
+                let first_block = match first_block_client {
+                    Some(client) if wants_first_block => self
+                        .fs
+                        .alloc_first_block(
+                            &norm,
+                            blocks.status.id,
+                            ProtoUtils::client_address_from_pb(client),
+                        )
+                        .and_then(|blk| {
+                            tm.reserve_block_locked(&policy.tenant_id, blk.block.id, block_size)
+                                .ok()
+                                .map(|_| blk)
+                        }),
+                    _ => None,
+                };
+                (blocks, first_block)
+            }
+        } else {
+            let (blocks, _) = self.open_file0(ctx.msg.req_id(), path.clone(), opts, flags)?;
+            let wants_first_block = !flags.read_only()
+                && (flags.create() || flags.truncate())
+                && blocks.status.len == 0
+                && blocks.block_locs.is_empty();
+            let first_block = match first_block_client {
+                Some(client) if wants_first_block => self.fs.alloc_first_block(
+                    &path,
+                    blocks.status.id,
+                    ProtoUtils::client_address_from_pb(client),
+                ),
+                _ => None,
             };
-        // Only an open that leaves the file empty is about to write block 0.
-        let wants_first_block = allow_first_block
-            && !flags.read_only()
-            && (flags.create() || flags.truncate())
-            && file_blocks.status.len == 0
-            && file_blocks.block_locs.is_empty();
-        let first_block = match header.first_block_client {
-            Some(client) if wants_first_block => self.fs.alloc_first_block(
-                &path,
-                file_blocks.status.id,
-                ProtoUtils::client_address_from_pb(client),
-            ),
-            _ => None,
+            (blocks, first_block)
         };
 
         let rep_header = OpenFileResponse {
@@ -633,17 +765,18 @@ impl MasterHandler {
         path: String,
         opts: CreateFileOpts,
         flags: OpenFlags,
-    ) -> FsResult<FileBlocks> {
+    ) -> FsResult<(FileBlocks, bool)> {
         if flags.read_only() {
-            return self.get_block_locations_for_read(&path);
+            return Ok((self.get_block_locations_for_read(&path)?, false));
         }
 
-        if self.check_is_retry(req_id)? {
-            return self.fs.get_block_locations(&path);
+        if self.check_is_retry_scoped(RpcCode::OpenFile, req_id, 0)? {
+            return Ok((self.fs.get_block_locations(&path)?, true));
         }
 
         let res = self.fs.open_file(path, opts, flags);
-        self.set_req_cache(req_id, res)
+        let blocks = self.set_req_cache_scoped(RpcCode::OpenFile, req_id, 0, res)?;
+        Ok((blocks, false))
     }
 
     fn get_block_locations_for_read(&self, path: &str) -> FsResult<FileBlocks> {
@@ -661,7 +794,7 @@ impl MasterHandler {
         ctx.set_audit(Some(header.path.to_string()), None);
 
         let path = if let Some((tm, policy)) = self.active_tenant_context()? {
-            let norm = check_tenant_path(&policy.root_prefix, &header.path, true)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?;
             tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
             norm
         } else {
@@ -680,8 +813,8 @@ impl MasterHandler {
         let header: ExistsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &header.path, true)?
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?
         } else {
             header.path
         };
@@ -691,9 +824,9 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
-    pub fn delete0(&self, req_id: i64, header: DeleteRequest) -> FsResult<DeleteResult> {
-        if self.check_is_retry(req_id)? {
-            return Ok(DeleteResult::default());
+    pub fn delete0(&self, req_id: i64, header: DeleteRequest) -> FsResult<(DeleteResult, bool)> {
+        if self.check_is_retry_scoped(RpcCode::Delete, req_id, 0)? {
+            return Ok((DeleteResult::default(), true));
         }
 
         let path = Path::from_str(&header.path)?;
@@ -733,7 +866,8 @@ impl MasterHandler {
                 "delete lost serving readiness before the namespace mutation",
             )),
         };
-        self.set_req_cache(req_id, res)
+        let out = self.set_req_cache_scoped(RpcCode::Delete, req_id, 0, res)?;
+        Ok((out, false))
     }
 
     pub fn retry_check_delete(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -747,26 +881,38 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
             header.path = norm.clone();
-            // Tenant deletes always purge directly rather than entering the
-            // cluster-wide /.Trash namespace, ensuring immediate quota reclaim.
+            // Tenant deletes always purge synchronously and directly rather
+            // than entering /.Trash or /.Trash/.pending, guaranteeing immediate
+            // and exact quota reclaim.
             header.skip_trash = Some(true);
+            header.async_delete = Some(false);
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            let before = self.fs.file_status(&norm).ok();
-            let res = self.delete0(ctx.msg.req_id(), header)?;
-            match before {
-                Some(st) if !st.is_dir && st.nlink <= 1 => {
-                    tm.apply_usage_delta_locked(&policy.tenant_id, -(st.len.max(0) as i128), -1);
+            let before_inode = self.file_status_optional(&norm)?.map(|st| st.id);
+            let deleted_delta = TenantManager::compute_deleted_subtree_delta(&self.fs, &norm)?;
+            let (res, replayed) = self.delete0(ctx.msg.req_id(), header)?;
+            if !replayed {
+                if let Some(id) = before_inode {
+                    tm.release_inode_blocks_locked(&policy.tenant_id, id);
                 }
-                _ => {
-                    let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+                match deleted_delta {
+                    Some((bytes, inodes)) => {
+                        tm.apply_usage_delta_locked(
+                            &policy.tenant_id,
+                            -(bytes as i128),
+                            -(inodes as i128),
+                        );
+                    }
+                    None => {
+                        let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+                    }
                 }
             }
             res
         } else {
-            self.delete0(ctx.msg.req_id(), header)?
+            self.delete0(ctx.msg.req_id(), header)?.0
         };
         let trashed = res.trashed;
         let purge_pending = res.purge_pending;
@@ -803,7 +949,7 @@ impl MasterHandler {
         req_id: i64,
         header: RestoreTrashRequest,
     ) -> FsResult<RestoreTrashResult> {
-        if self.check_is_retry(req_id)? {
+        if self.check_is_retry_scoped(RpcCode::RestoreTrash, req_id, 0)? {
             // The original attempt already moved the entry and the retry cache
             // only records the operation status, so neither the effective
             // destination nor the restored status can be rebuilt.
@@ -826,7 +972,7 @@ impl MasterHandler {
             dst: Some(restored.dst),
             status: Some(restored.status),
         };
-        self.set_req_cache(req_id, Ok(res))
+        self.set_req_cache_scoped(RpcCode::RestoreTrash, req_id, 0, Ok(res))
     }
 
     // Cache-mode reads validate against UFS and never consult the CV namespace,
@@ -863,7 +1009,7 @@ impl MasterHandler {
     }
 
     pub fn empty_trash0(&self, req_id: i64, wait: bool) -> FsResult<(u64, DeleteResult)> {
-        if self.check_is_retry(req_id)? {
+        if self.check_is_retry_scoped(RpcCode::EmptyTrash, req_id, 0)? {
             return Ok((0, DeleteResult::default()));
         }
 
@@ -873,7 +1019,7 @@ impl MasterHandler {
             let res = if wait { res } else { DeleteResult::default() };
             (accepted, res)
         });
-        self.set_req_cache(req_id, res)
+        self.set_req_cache_scoped(RpcCode::EmptyTrash, req_id, 0, res)
     }
 
     pub fn retry_check_empty_trash(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -890,14 +1036,15 @@ impl MasterHandler {
         let mut header: FreeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        if let Some((_, policy)) = self.active_tenant_context()? {
+        if let Some((tm, policy)) = self.active_tenant_context()? {
             if policy.read_only {
                 return Err(FsError::read_only_msg(format!(
                     "tenant '{}' is read-only",
                     policy.tenant_id
                 )));
             }
-            header.path = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            header.path =
+                tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
         }
 
         let res = self.free0(ctx.msg.req_id(), header)?;
@@ -907,17 +1054,17 @@ impl MasterHandler {
     }
 
     pub fn free0(&self, req_id: i64, header: FreeRequest) -> FsResult<FreeResult> {
-        if self.check_is_retry(req_id)? {
+        if self.check_is_retry_scoped(RpcCode::Free, req_id, 0)? {
             return Ok(FreeResult::default());
         }
 
         let res = self.fs.free(&header.path, header.recursive);
-        self.set_req_cache(req_id, res)
+        self.set_req_cache_scoped(RpcCode::Free, req_id, 0, res)
     }
 
-    pub fn rename0(&self, req_id: i64, header: RenameRequest) -> FsResult<bool> {
-        if self.check_is_retry(req_id)? {
-            return Ok(true);
+    pub fn rename0(&self, req_id: i64, header: RenameRequest) -> FsResult<(bool, bool)> {
+        if self.check_is_retry_scoped(RpcCode::Rename, req_id, 0)? {
+            return Ok((true, true));
         }
         let flags = RenameFlags::new(header.flags);
         // Trash/restore moves carry master-internal semantics (they rewrite
@@ -929,7 +1076,8 @@ impl MasterHandler {
             ));
         }
         let res = self.fs.rename(&header.src, &header.dst, flags);
-        self.set_req_cache(req_id, res)
+        let ok = self.set_req_cache_scoped(RpcCode::Rename, req_id, 0, res)?;
+        Ok((ok, false))
     }
 
     pub fn retry_check_rename(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -943,18 +1091,37 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            header.src = check_tenant_path(&policy.root_prefix, &header.src, false)?;
-            header.dst = check_tenant_path(&policy.root_prefix, &header.dst, false)?;
+            header.src = tm.check_resolved_within_root(&policy.root_prefix, &header.src, false)?;
+            header.dst = tm.check_resolved_within_root(&policy.root_prefix, &header.dst, false)?;
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            let dst_existed = self.fs.exists(&header.dst).unwrap_or(false);
-            let result = self.rename0(ctx.msg.req_id(), header)?;
-            if result && dst_existed {
-                let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+            let dst_before = self.file_status_optional(&header.dst)?;
+            let dst_delta = if dst_before.is_some() {
+                TenantManager::compute_deleted_subtree_delta(&self.fs, &header.dst)?
+            } else {
+                Some((0, 0))
+            };
+            let (result, replayed) = self.rename0(ctx.msg.req_id(), header)?;
+            if result && !replayed {
+                if let Some(old_dst) = dst_before {
+                    tm.release_inode_blocks_locked(&policy.tenant_id, old_dst.id);
+                    match dst_delta {
+                        Some((bytes, inodes)) => {
+                            tm.apply_usage_delta_locked(
+                                &policy.tenant_id,
+                                -(bytes as i128),
+                                -(inodes as i128),
+                            );
+                        }
+                        None => {
+                            let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+                        }
+                    }
+                }
             }
             result
         } else {
-            self.rename0(ctx.msg.req_id(), header)?
+            self.rename0(ctx.msg.req_id(), header)?.0
         };
         let rep_header = RenameResponse { result };
         ctx.response(rep_header)
@@ -964,8 +1131,8 @@ impl MasterHandler {
         let header: ListStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &header.path, true)?
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?
         } else {
             header.path
         };
@@ -1027,14 +1194,21 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
             tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+            let file_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+            let old_len = file_status.len.max(0) as u64;
+            let file_block_size = file_status.block_size.max(1) as u64;
             let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
             let delta = proposed_len.saturating_sub(old_len);
-            tm.check_bytes_locked(&policy.tenant_id, delta, true)?;
+            let mut committing_ids: Vec<i64> =
+                req.commit_blocks.iter().map(|b| b.block_id).collect();
+            if let Some(lb) = &req.last_block {
+                committing_ids.push(lb.id);
+            }
+            tm.check_add_block_headroom_locked(&policy.tenant_id, delta, &committing_ids)?;
 
             let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
             let commit_blocks = req
@@ -1052,8 +1226,9 @@ impl MasterHandler {
                 req.file_len,
                 last_block,
             )?;
+            tm.release_blocks_locked(&policy.tenant_id, &committing_ids);
             let new_len = self
-                .file_len_by_path_or_id(&norm, req.inode_id)
+                .file_len_by_path_or_id(&norm, req.inode_id)?
                 .max(proposed_len);
             if new_len != old_len {
                 tm.apply_usage_delta_locked(
@@ -1062,6 +1237,7 @@ impl MasterHandler {
                     0,
                 );
             }
+            tm.reserve_block_locked(&policy.tenant_id, block.block.id, file_block_size)?;
             block
         } else {
             let path = req.path;
@@ -1105,19 +1281,31 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
             tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
             req.path = norm.clone();
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+            let old_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+            let old_len = old_status.len.max(0) as u64;
+            let target_inode_id = old_status.id;
             let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
             if proposed_len > old_len {
                 tm.check_bytes_locked(&policy.tenant_id, proposed_len - old_len, false)?;
             }
+            let mut release_ids: Vec<i64> = req.commit_blocks.iter().map(|b| b.block_id).collect();
+            if let Some(rb) = req.release_block_id {
+                release_ids.push(rb);
+            }
+            let only_flush = req.only_flush;
             let inode_id = req.inode_id;
             let blocks = self.complete_file0(req, return_file_blocks)?;
-            let final_len = self.file_len_by_path_or_id(&norm, inode_id);
+            if only_flush {
+                tm.release_blocks_locked(&policy.tenant_id, &release_ids);
+            } else {
+                tm.release_inode_blocks_locked(&policy.tenant_id, target_inode_id);
+            }
+            let final_len = self.file_len_by_path_or_id(&norm, inode_id)?;
             if final_len != old_len {
                 tm.apply_usage_delta_locked(
                     &policy.tenant_id,
@@ -1181,38 +1369,41 @@ impl MasterHandler {
             }
             let mut normalized = Vec::with_capacity(header.requests.len());
             for req in header.requests {
-                let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
-                normalized.push((norm, req));
+                let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
+                let mut opts = ProtoUtils::create_opts_from_pb(req.opts);
+                self.sanitize_tenant_create_opts(&policy, &mut opts)?;
+                normalized.push((norm, opts, OpenFlags::new(req.flags)));
             }
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            for (index, (norm, req)) in normalized.into_iter().enumerate() {
-                let opts = ProtoUtils::create_opts_from_pb(req.opts);
-                let flags = OpenFlags::new(req.flags);
-                let existing = self.fs.file_status(&norm).ok();
+            for (index, (norm, opts, flags)) in normalized.into_iter().enumerate() {
+                let existing = self.file_status_optional(&norm)?;
                 let missing = if existing.is_some() {
                     0
                 } else {
                     tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
                 };
                 tm.check_inodes_locked(&policy.tenant_id, missing)?;
-                let unique_req_id = ctx.msg.req_id() + index as i64;
-                let status = self.create_file0(unique_req_id, norm, opts, flags)?;
-                let bytes_delta = match existing {
-                    Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
-                    None => status.len.max(0) as i128,
-                };
-                tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                let (status, replayed) =
+                    self.create_file0(ctx.msg.req_id(), index, norm, opts, flags)?;
+                if !replayed {
+                    if let Some(old) = &existing {
+                        tm.release_inode_blocks_locked(&policy.tenant_id, old.id);
+                    }
+                    let bytes_delta = match existing {
+                        Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
+                        None => status.len.max(0) as i128,
+                    };
+                    tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                }
                 results.push(status);
             }
         } else {
             for (index, req) in header.requests.into_iter().enumerate() {
                 let opts = ProtoUtils::create_opts_from_pb(req.opts);
                 let flags = OpenFlags::new(req.flags);
-
-                // Generate unique req_id for each file in batch
-                let unique_req_id = ctx.msg.req_id() + index as i64;
-                let status = self.create_file0(unique_req_id, req.path, opts, flags)?;
+                let (status, _) =
+                    self.create_file0(ctx.msg.req_id(), index, req.path, opts, flags)?;
                 results.push(status);
             }
         }
@@ -1238,17 +1429,24 @@ impl MasterHandler {
             }
             let mut normalized = Vec::with_capacity(header.requests.len());
             for req in header.requests {
-                let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+                let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
                 tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
                 normalized.push((norm, req));
             }
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
             for (norm, req) in normalized {
-                let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+                let file_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+                let old_len = file_status.len.max(0) as u64;
+                let file_block_size = file_status.block_size.max(1) as u64;
                 let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
                 let delta = proposed_len.saturating_sub(old_len);
-                tm.check_bytes_locked(&policy.tenant_id, delta, true)?;
+                let mut committing_ids: Vec<i64> =
+                    req.commit_blocks.iter().map(|b| b.block_id).collect();
+                if let Some(lb) = &req.last_block {
+                    committing_ids.push(lb.id);
+                }
+                tm.check_add_block_headroom_locked(&policy.tenant_id, delta, &committing_ids)?;
                 let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
                 let commit_blocks = req
                     .commit_blocks
@@ -1265,8 +1463,9 @@ impl MasterHandler {
                     req.file_len,
                     last_block,
                 )?;
+                tm.release_blocks_locked(&policy.tenant_id, &committing_ids);
                 let new_len = self
-                    .file_len_by_path_or_id(&norm, req.inode_id)
+                    .file_len_by_path_or_id(&norm, req.inode_id)?
                     .max(proposed_len);
                 if new_len != old_len {
                     tm.apply_usage_delta_locked(
@@ -1275,6 +1474,11 @@ impl MasterHandler {
                         0,
                     );
                 }
+                tm.reserve_block_locked(
+                    &policy.tenant_id,
+                    located_block.block.id,
+                    file_block_size,
+                )?;
                 results.push(ProtoUtils::located_block_to_pb(located_block));
             }
         } else {
@@ -1318,7 +1522,7 @@ impl MasterHandler {
             }
             let mut normalized = Vec::with_capacity(header.requests.len());
             for mut req in header.requests {
-                let norm = check_tenant_path(&policy.root_prefix, &req.path, false)?;
+                let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
                 tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
                 req.path = norm.clone();
                 normalized.push((norm, req));
@@ -1326,7 +1530,15 @@ impl MasterHandler {
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
             for (norm, req) in normalized {
-                let old_len = self.file_len_by_path_or_id(&norm, req.inode_id);
+                let old_status = match self.fs.file_status_by_id(&norm, req.inode_id) {
+                    Ok(st) => st,
+                    Err(_) => {
+                        results.push(false);
+                        continue;
+                    }
+                };
+                let old_len = old_status.len.max(0) as u64;
+                let target_inode_id = old_status.id;
                 let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
                 if proposed_len > old_len
                     && tm
@@ -1339,13 +1551,15 @@ impl MasterHandler {
                 let inode_id = req.inode_id;
                 let ok = self.complete_file0(req, false).is_ok();
                 if ok {
-                    let final_len = self.file_len_by_path_or_id(&norm, inode_id);
-                    if final_len != old_len {
-                        tm.apply_usage_delta_locked(
-                            &policy.tenant_id,
-                            final_len as i128 - old_len as i128,
-                            0,
-                        );
+                    tm.release_inode_blocks_locked(&policy.tenant_id, target_inode_id);
+                    if let Ok(final_len) = self.file_len_by_path_or_id(&norm, inode_id) {
+                        if final_len != old_len {
+                            tm.apply_usage_delta_locked(
+                                &policy.tenant_id,
+                                final_len as i128 - old_len as i128,
+                                0,
+                            );
+                        }
                     }
                 }
                 results.push(ok);
@@ -1365,8 +1579,8 @@ impl MasterHandler {
         let req: GetBlockLocationsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &req.path, false)?
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?
         } else {
             req.path
         };
@@ -1382,8 +1596,8 @@ impl MasterHandler {
         let req: GetFileBlockDetailsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &req.path, false)?
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?
         } else {
             req.path
         };
@@ -1959,15 +2173,22 @@ impl MasterHandler {
         let request: GetMountInfoRequest = ctx.parse_header()?;
         ctx.set_audit(Some(request.path.to_string()), None);
 
-        let raw_path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &request.path, true)?
+        let (raw_path, tenant_root) = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &request.path, true)?;
+            (norm, Some(policy.root_prefix))
         } else {
-            request.path
+            (request.path, None)
         };
         let path = Path::from_str(raw_path)?;
         let ret = self
             .mount_manager
             .get_mount_info(&path)?
+            .filter(|info| {
+                tenant_root
+                    .as_deref()
+                    .map(|root| is_within_root(root, &info.cv_path))
+                    .unwrap_or(true)
+            })
             .map(|info| self.sanitize_mount_info_for_rpc(info));
         let rep_header = GetMountInfoResponse {
             mount_info: ret.map(ProtoUtils::mount_info_to_pb),
@@ -1997,27 +2218,39 @@ impl MasterHandler {
     }
 
     fn set_attr_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        if self.check_is_retry(ctx.msg.req_id())? {
+        if self.check_is_retry_scoped(RpcCode::SetAttr, ctx.msg.req_id(), 0)? {
             return ctx.response(SetAttrResponse::default());
         }
 
         let header: SetAttrRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+        let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
             if policy.read_only {
                 return Err(FsError::read_only_msg(format!(
                     "tenant '{}' is read-only",
                     policy.tenant_id
                 )));
             }
-            check_tenant_path(&policy.root_prefix, &header.path, false)?
+            let max_replicas = self.max_tenant_replicas() as i32;
+            if opts.replicas.is_some_and(|r| r <= 0 || r > max_replicas) {
+                return Err(permission_denied(format!(
+                    "replicas must be within 1..={} for tenant '{}'",
+                    max_replicas, policy.tenant_id
+                )));
+            }
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
         } else {
             header.path
         };
 
-        let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(path, opts)?;
+        let status = self.set_req_cache_scoped(
+            RpcCode::SetAttr,
+            ctx.msg.req_id(),
+            0,
+            self.fs.set_attr(path, opts),
+        )?;
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -2031,7 +2264,7 @@ impl MasterHandler {
             Some(header.link.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        if self.check_is_retry_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0)? {
             return ctx.response(SymlinkResponse::default());
         }
 
@@ -2042,38 +2275,50 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm_link = check_tenant_path(&policy.root_prefix, &header.link, false)?;
+            let norm_link =
+                tm.check_resolved_within_root(&policy.root_prefix, &header.link, false)?;
             check_tenant_symlink_target(&policy.root_prefix, &norm_link, &header.target)?;
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            if !self.fs.exists(&norm_link)? {
+            let existed = self.fs.exists(&norm_link)?;
+            if !existed {
                 tm.check_inodes_locked(&policy.tenant_id, 1)?;
             }
-            self.fs.symlink_with_owner_group(
+            let res = self.fs.symlink_with_owner_group(
                 &header.target,
                 &norm_link,
                 header.force,
                 header.mode,
                 header.owner,
                 header.group,
-            )?;
-            let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+            );
+            self.set_req_cache_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0, res)?;
+            if !existed {
+                tm.apply_usage_delta_locked(&policy.tenant_id, 0, 1);
+            }
         } else {
-            self.fs.symlink_with_owner_group(
+            let res = self.fs.symlink_with_owner_group(
                 &header.target,
                 &header.link,
                 header.force,
                 header.mode,
                 header.owner,
                 header.group,
-            )?;
+            );
+            self.set_req_cache_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0, res)?;
         }
 
         ctx.response(SymlinkResponse::default())
     }
 
     fn client_heartbeat(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: ClientHeartbeatRequest = ctx.parse_header()?;
+        let mut header: ClientHeartbeatRequest = ctx.parse_header()?;
+        if let Some((_, policy)) = self.active_tenant_context()? {
+            if !header.client.client_name.is_empty() {
+                header.client.client_name =
+                    format!("tenant:{}:{}", policy.tenant_id, header.client.client_name);
+            }
+        }
         let rep_header = Self::process_client_heartbeat(&self.fs, header, monotonic_ms())?;
         ctx.response(rep_header)
     }
@@ -2181,7 +2426,7 @@ impl MasterHandler {
             Some(header.dst_path.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        if self.check_is_retry_scoped(RpcCode::Link, ctx.msg.req_id(), 0)? {
             return ctx.response(LinkResponse::default());
         }
 
@@ -2192,15 +2437,27 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let src = check_tenant_path(&policy.root_prefix, &header.src_path, false)?;
-            let dst = check_tenant_path(&policy.root_prefix, &header.dst_path, false)?;
+            let src =
+                tm.check_resolved_within_root(&policy.root_prefix, &header.src_path, false)?;
+            let dst =
+                tm.check_resolved_within_root(&policy.root_prefix, &header.dst_path, false)?;
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            tm.check_inodes_locked(&policy.tenant_id, 1)?;
-            self.fs.link(&src, &dst)?;
-            tm.apply_usage_delta_locked(&policy.tenant_id, 0, 1);
+            if self.fs.file_status(&src)?.file_type == FileType::Link {
+                return Err(permission_denied(
+                    "hard-linking symlinks is forbidden in tenant namespaces",
+                ));
+            }
+            // FsDir::link auto-creates missing parent directories along `dst`,
+            // so count the destination link PLUS all missing parent directories.
+            let missing = tm.count_missing_inodes(&policy.root_prefix, &dst, true)?;
+            tm.check_inodes_locked(&policy.tenant_id, missing)?;
+            let res = self.fs.link(&src, &dst);
+            self.set_req_cache_scoped(RpcCode::Link, ctx.msg.req_id(), 0, res)?;
+            tm.apply_usage_delta_locked(&policy.tenant_id, 0, missing as i128);
         } else {
-            self.fs.link(&header.src_path, &header.dst_path)?;
+            let res = self.fs.link(&header.src_path, &header.dst_path);
+            self.set_req_cache_scoped(RpcCode::Link, ctx.msg.req_id(), 0, res)?;
         }
 
         ctx.response(LinkResponse::default())
@@ -2218,16 +2475,19 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
             tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
             let lock = tm.tenant_lock(&policy.tenant_id);
             let _guard = lock.lock();
-            let old_len = self.file_len_by_path_or_id(&norm, header.inode_id);
+            let old_status = self.fs.file_status_by_id(&norm, header.inode_id)?;
+            let old_len = old_status.len.max(0) as u64;
+            let target_inode_id = old_status.id;
             let target_len = opts.len.max(0) as u64;
             if target_len > old_len {
                 tm.check_bytes_locked(&policy.tenant_id, target_len - old_len, false)?;
             }
             let blocks = self.fs.resize_by_id(&norm, header.inode_id, opts)?;
+            tm.release_inode_blocks_locked(&policy.tenant_id, target_inode_id);
             let final_len = blocks.status.len.max(0) as u64;
             if final_len != old_len {
                 tm.apply_usage_delta_locked(
@@ -2257,7 +2517,7 @@ impl MasterHandler {
                     policy.tenant_id
                 )));
             }
-            let norm = check_tenant_path(&policy.root_prefix, &header.path, false)?;
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
             tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
             norm
         } else {
@@ -2279,11 +2539,12 @@ impl MasterHandler {
 
     pub fn get_lock(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: GetLockRequest = ctx.parse_header()?;
-        let lock = ProtoUtils::file_lock_from_pb(header.lock);
+        let mut lock = ProtoUtils::file_lock_from_pb(header.lock);
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &header.path, false)?
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            lock.client_id = format!("tenant:{}:{}", policy.tenant_id, lock.client_id);
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
         } else {
             header.path
         };
@@ -2297,7 +2558,7 @@ impl MasterHandler {
 
     pub fn set_lock(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: SetLockRequest = ctx.parse_header()?;
-        let lock = ProtoUtils::file_lock_from_pb(header.lock);
+        let mut lock = ProtoUtils::file_lock_from_pb(header.lock);
 
         let audit = format!(
             "[{:?}-{:?}]{}",
@@ -2305,14 +2566,15 @@ impl MasterHandler {
         );
         ctx.set_audit(Some(audit), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
             if policy.read_only {
                 return Err(FsError::read_only_msg(format!(
                     "tenant '{}' is read-only",
                     policy.tenant_id
                 )));
             }
-            check_tenant_path(&policy.root_prefix, &header.path, false)?
+            lock.client_id = format!("tenant:{}:{}", policy.tenant_id, lock.client_id);
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
         } else {
             header.path
         };
@@ -2333,8 +2595,8 @@ impl MasterHandler {
         let audit_path = format!("{}[{}]", header.path, opts);
         ctx.set_audit(Some(audit_path), None);
 
-        let path = if let Some((_, policy)) = self.active_tenant_context()? {
-            check_tenant_path(&policy.root_prefix, &header.path, true)?
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?
         } else {
             header.path
         };
@@ -4869,9 +5131,6 @@ pub(crate) mod read_cache_tests {
             .add_property("s3.credentials.access", "AKIA_PRIV_KEY")
             .add_property("s3.credentials.secret", "SECRET_PRIV_VAL")
             .build();
-        mount_manager
-            .mount(None, "/tenants/a/priv-mnt", "s3://bucket/prefix", &opts)
-            .unwrap();
         let tenant_manager = Arc::new(TenantManager::new(
             fs.clone(),
             curvine_rpc::security::AuthRegistry::disabled(),
@@ -4884,8 +5143,12 @@ pub(crate) mod read_cache_tests {
                 max_inodes: 100,
                 read_only: false,
                 suspended: false,
+                fencing_epoch: None,
                 token: Some("tok-a".to_string()),
             })
+            .unwrap();
+        mount_manager
+            .mount(None, "/tenants/a/priv-mnt", "s3://bucket/prefix", &opts)
             .unwrap();
         let executor = Arc::new(GroupExecutor::new("test-priv-ctrl", 1, 16));
 

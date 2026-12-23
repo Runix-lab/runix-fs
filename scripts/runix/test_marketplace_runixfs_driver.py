@@ -1,4 +1,4 @@
-"""Unit tests for marketplace_runixfs_driver.py (fencing, metering, revocation, secret hygiene)."""
+"""Unit tests for marketplace_runixfs_driver.py (fencing, crash safety, metering, revocation)."""
 
 import hashlib
 import os
@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from marketplace_adapter import MarketplaceDenied, Purchase
+from marketplace_adapter import MarketplaceDenied, MarketplaceUnavailable, Purchase
 from marketplace_agreement import AgreementSnapshot
 from marketplace_metering import MeteringOutbox
 from marketplace_payg_license import PaygLicenseState
@@ -20,13 +20,15 @@ from marketplace_runixfs_driver import (
 from marketplace_storage_usage import StorageUsageLedger
 
 UTC = timezone.utc
-SELLER = "712565469991"
+SELLER = "111122223333"
 BUYER = "210987654321"
 PRODUCT_ID = "prod-xw6kihs3wveu2"
 PRODUCT_CODE = "m9i25gk20n1l4tvuild27fwd"
 ISSUER = "https://auth.runixcloud.io"
 LICENSE = "arn:aws:license-manager::210987654321:license:l-driver001"
+LICENSE_2 = "arn:aws:license-manager::210987654321:license:l-driver002"
 AGREEMENT = "agmt-driver001"
+AGREEMENT_2 = "agmt-driver002"
 PROFILE = LocalProfile(
     name="local-e2e",
     image_id="sha256:" + "a" * 64,
@@ -35,13 +37,13 @@ PROFILE = LocalProfile(
 
 
 class _StubGateway:
-    def __init__(self, purchase):
+    def __init__(self, purchases):
         self.seller_account = SELLER
         self.product_code = PRODUCT_CODE
-        self._purchase = purchase
+        self._purchases = dict(purchases)
 
-    def resolve_registration(self, _token):
-        return self._purchase
+    def resolve_registration(self, token):
+        return self._purchases[token]
 
 
 class _StubReader:
@@ -62,10 +64,14 @@ class _StubReader:
 
 
 class _FakeAdminClient:
-    def __init__(self, *, on_upsert=None):
+    """Faithful in-memory mirror of Runix FS Master fencing & suspension semantics."""
+
+    def __init__(self, *, on_upsert=None, fail_suspend_for=None, lie_unsuspended_for=None):
         self.tenants = {}
         self.suspend_calls = []
         self._on_upsert = on_upsert
+        self._fail_suspend_for = set(fail_suspend_for or ())
+        self._lie_unsuspended_for = set(lie_unsuspended_for or ())
 
     def upsert_tenant(
         self,
@@ -77,9 +83,21 @@ class _FakeAdminClient:
         read_only=False,
         suspended=False,
         token=None,
+        fencing_epoch=None,
     ):
+        existing = self.tenants.get(tenant_id)
+        if existing is not None and fencing_epoch is not None:
+            cur_epoch = existing["policy"]["fencing_epoch"]
+            if fencing_epoch < cur_epoch:
+                raise ValueError("stale fencing_epoch")
+            if existing["policy"]["suspended"] and not suspended and fencing_epoch <= cur_epoch:
+                raise ValueError("refusing stale reactivation of suspended tenant")
         root = root_prefix or f"/tenants/{tenant_id}"
-        issued = token or f"rnx_fake_secret_{tenant_id}"
+        next_epoch = max(
+            existing["policy"]["fencing_epoch"] if existing else 0,
+            fencing_epoch or 0,
+        )
+        issued = token if token is not None else (None if existing is not None else f"rnx_gen_{tenant_id}")
         self.tenants[tenant_id] = {
             "policy": {
                 "tenant_id": tenant_id,
@@ -88,39 +106,54 @@ class _FakeAdminClient:
                 "max_inodes": max_inodes,
                 "read_only": read_only,
                 "suspended": suspended,
+                "fencing_epoch": next_epoch,
             },
-            "usage": {"used_bytes": 0, "used_inodes": 0},
+            "usage": dict(existing["usage"]) if existing else {"used_bytes": 0, "used_inodes": 0},
         }
         if self._on_upsert is not None:
             self._on_upsert(tenant_id)
-        return {
+        resp = {
             "policy": dict(self.tenants[tenant_id]["policy"]),
             "usage": dict(self.tenants[tenant_id]["usage"]),
-            "token": issued,
         }
+        if issued is not None:
+            resp["token"] = issued
+        return resp
 
     def get_tenant(self, tenant_id):
+        if tenant_id not in self.tenants:
+            raise KeyError(tenant_id)
         return {
             "policy": dict(self.tenants[tenant_id]["policy"]),
             "usage": dict(self.tenants[tenant_id]["usage"]),
         }
 
-    def suspend_tenant(self, tenant_id):
-        self.suspend_calls.append(tenant_id)
-        self.tenants[tenant_id]["policy"]["suspended"] = True
+    def suspend_tenant(self, tenant_id, *, expected_epoch=None, min_epoch=None):
+        self.suspend_calls.append((tenant_id, expected_epoch, min_epoch))
+        if tenant_id in self._fail_suspend_for:
+            raise MarketplaceUnavailable(f"simulated master timeout for {tenant_id}")
+        if tenant_id not in self.tenants:
+            raise KeyError(tenant_id)
+        pol = self.tenants[tenant_id]["policy"]
+        if expected_epoch is not None and pol["fencing_epoch"] > expected_epoch:
+            raise ValueError("stale rollback expected_epoch < current fencing_epoch")
+        if tenant_id in self._lie_unsuspended_for:
+            return self.get_tenant(tenant_id)
+        pol["suspended"] = True
+        pol["fencing_epoch"] = max(pol["fencing_epoch"], min_epoch or 0) + 1
         return self.get_tenant(tenant_id)
 
 
-def _event(event_id, detail_type, at, *, status=None):
+def _event(event_id, detail_type, at, *, status=None, agreement=AGREEMENT, license_arn=LICENSE):
     detail = {
         "catalog": "AWSMarketplace",
-        "agreement": {"id": AGREEMENT},
+        "agreement": {"id": agreement},
         "acceptor": {"accountId": BUYER},
         "proposer": {"accountId": SELLER},
         "product": {"id": PRODUCT_ID, "code": PRODUCT_CODE},
     }
     if detail_type.startswith("License "):
-        detail["license"] = {"arn": LICENSE}
+        detail["license"] = {"arn": license_arn}
     else:
         detail["agreement"]["status"] = status or "CANCELLED"
     return {
@@ -131,7 +164,7 @@ def _event(event_id, detail_type, at, *, status=None):
         "account": SELLER,
         "time": at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "region": "us-east-1",
-        "resources": [f"arn:aws:aws-marketplace::aws:agreement:{AGREEMENT}"],
+        "resources": [f"arn:aws:aws-marketplace::aws:agreement:{agreement}"],
         "detail": detail,
     }
 
@@ -142,7 +175,12 @@ class RunixFsDriverTests(unittest.TestCase):
         self.db_path = os.path.join(self.tmpdir.name, "marketplace.db")
         self.outbox = MeteringOutbox(self.db_path, SELLER, PRODUCT_CODE)
         self.purchase = Purchase(BUYER, LICENSE, PRODUCT_CODE, AGREEMENT)
-        self.registry = RegistrationRegistry(self.outbox, _StubGateway(self.purchase), ISSUER)
+        self.purchase_2 = Purchase(BUYER, LICENSE_2, PRODUCT_CODE, AGREEMENT_2)
+        self.registry = RegistrationRegistry(
+            self.outbox,
+            _StubGateway({"tok-1": self.purchase, "tok-2": self.purchase_2}),
+            ISSUER,
+        )
         self.reader = _StubReader()
         self.licenses = PaygLicenseState(self.outbox, PRODUCT_ID, reader=self.reader)
         self.ledger = StorageUsageLedger(self.outbox)
@@ -152,13 +190,13 @@ class RunixFsDriverTests(unittest.TestCase):
         self.outbox.close()
         self.tmpdir.cleanup()
 
-    def _prepare_lease(self, t0):
-        principal = Principal(ISSUER, "user-1", t0 + timedelta(minutes=10))
+    def _prepare_lease(self, t0, *, reg_token="tok-1", agreement=AGREEMENT, license_arn=LICENSE, user="user-1", ev_id="11111111-1111-4111-8111-111111111111"):
+        principal = Principal(ISSUER, user, t0 + timedelta(minutes=10))
         org = self.registry.create_personal_organization(principal, t0)
-        claim = self.registry.register("aws-reg-token", t0)
+        claim = self.registry.register(reg_token, t0)
         intent = self.registry.bind(principal, org, claim, t0)
         self.licenses.record_update(
-            _event("11111111-1111-4111-8111-111111111111", "License Updated - Manufacturer", t0),
+            _event(ev_id, "License Updated - Manufacturer", t0, agreement=agreement, license_arn=license_arn),
             t0,
         )
         work = self.journal.reserve(intent["id"], clock=lambda: t0)
@@ -181,7 +219,7 @@ class RunixFsDriverTests(unittest.TestCase):
 
     def test_provision_meter_and_cancel_suspends_without_storing_raw_token(self):
         t0 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC)
-        org, lease = self._prepare_lease(t0)
+        _org, lease = self._prepare_lease(t0)
         fake_admin = _FakeAdminClient()
         driver = RunixFsProvisioningDriver(self.journal, self.ledger, fake_admin)
 
@@ -189,12 +227,12 @@ class RunixFsDriverTests(unittest.TestCase):
             lease, max_bytes=10 * (1 << 30), max_inodes=100_000, clock=lambda: t0
         )
         self.assertEqual(provisioned.state, "active")
-        self.assertTrue(provisioned.issued_token.startswith("rnx_fake_secret_"))
+        self.assertTrue(provisioned.issued_token.startswith("rnx_"))
         self.assertEqual(
             provisioned.token_sha256,
             hashlib.sha256(provisioned.issued_token.encode()).hexdigest(),
         )
-        # Raw token must NEVER appear anywhere in the SQLite database file or repr!
+        # Raw token must NEVER appear anywhere in SQLite or repr!
         self.assertNotIn(provisioned.issued_token, repr(provisioned))
         with open(self.db_path, "rb") as fh:
             raw_db = fh.read()
@@ -210,6 +248,7 @@ class RunixFsDriverTests(unittest.TestCase):
         self.assertEqual(sample.used_bytes, 2 * (1 << 30))
         self.assertEqual(sample.appended_intervals, 1)
         self.assertEqual(sample.sealed_through, int(t1.timestamp()))
+        self.assertEqual(sample.manual_reconciliation_count, 0)
 
         usage_row = self.outbox.db.execute(
             "SELECT dimension, state, payload FROM usage WHERE license=?", (LICENSE,)
@@ -220,7 +259,7 @@ class RunixFsDriverTests(unittest.TestCase):
         self.assertIn('"Quantity":2', usage_row["payload"])
 
         # Apply cancellation lifecycle event -> reconcile_revocations suspends tenant
-        # on Master without deleting data and halts further metering.
+        # on Master without deleting data and records final pre-cutoff snapshot.
         t2 = t1 + timedelta(minutes=5)
         self.licenses.negative.apply(
             _event(
@@ -238,8 +277,11 @@ class RunixFsDriverTests(unittest.TestCase):
         self.assertEqual(len(revoked), 1)
         self.assertEqual(revoked[0].tenant_id, provisioned.tenant_id)
         self.assertEqual(revoked[0].final_used_bytes, 2 * (1 << 30))
-        self.assertEqual(fake_admin.suspend_calls, [provisioned.tenant_id])
+        self.assertEqual(len(fake_admin.suspend_calls), 1)
         self.assertTrue(fake_admin.tenants[provisioned.tenant_id]["policy"]["suspended"])
+        reconciliations = driver.list_manual_reconciliations(LICENSE)
+        self.assertEqual(len(reconciliations), 1)
+        self.assertEqual(reconciliations[0]["reason"], "final_revocation_settlement_snapshot")
 
         # Idempotent second revocation pass is a clean no-op.
         self.assertEqual(driver.reconcile_revocations(clock=lambda: t2), [])
@@ -264,14 +306,151 @@ class RunixFsDriverTests(unittest.TestCase):
         with self.assertRaises(MarketplaceDenied):
             driver.provision(lease, max_bytes=1 << 30, max_inodes=1000, clock=lambda: t0)
 
-        # Fail-closed rollback must have suspended the newly created tenant on Master
-        # and left ZERO rows in runixfs_tenants or storage_streams!
         self.assertEqual(len(fake_admin.suspend_calls), 1)
-        self.assertIsNone(driver.inspect_tenant(LICENSE))
+        # Durable intent transitioned to suspended (no orphan), and storage_streams was NEVER activated.
+        inspected = driver.inspect_tenant(LICENSE)
+        self.assertIsNotNone(inspected)
+        self.assertEqual(inspected.state, "suspended")
+        self.assertTrue(fake_admin.tenants[inspected.tenant_id]["policy"]["suspended"])
         stream = self.outbox.db.execute(
             "SELECT * FROM storage_streams WHERE license=?", (LICENSE,)
         ).fetchone()
         self.assertIsNone(stream)
+
+    def test_fenced_rollback_never_kills_newer_lease_and_crash_retry_succeeds(self):
+        t0 = datetime(2026, 12, 23, 13, 0, 0, tzinfo=UTC)
+        org, lease_1 = self._prepare_lease(t0)
+        fake_admin = _FakeAdminClient()
+        driver = RunixFsProvisioningDriver(self.journal, self.ledger, fake_admin)
+
+        # Simulate a crash right after durable 'provisioning' intent + Master upsert at epoch 1:
+        tid = derive_tenant_id(org, LICENSE)
+        fake_admin.upsert_tenant(
+            tid, max_bytes=1 << 30, max_inodes=1000, fencing_epoch=lease_1.epoch, token="rnx_old"
+        )
+        with self.outbox.transaction():
+            self.db_exec_insert_provisioning(
+                driver, lease_1.operation_key, org, tid, lease_1.epoch, int(t0.timestamp())
+            )
+
+        # Lease 1 expires; Worker 2 claims lease_2 (epoch = 2) and retries provision!
+        t_later = t0 + timedelta(seconds=60)
+        lease_2 = self.journal.claim(lease_1.operation_key, "worker-2", clock=lambda: t_later)
+        self.assertGreater(lease_2.epoch, lease_1.epoch)
+
+        # Retry succeeds idempotently with a fresh client-side token (never bricks on token=None)!
+        active = driver.provision(lease_2, max_bytes=1 << 30, max_inodes=1000, clock=lambda: t_later)
+        self.assertEqual(active.state, "active")
+        self.assertTrue(active.issued_token.startswith("rnx_"))
+        self.assertEqual(fake_admin.tenants[tid]["policy"]["fencing_epoch"], lease_2.epoch)
+
+        # Now stale Worker 1 attempts a delayed rollback at lease_1.epoch -> MUST NOT kill Worker 2's active tenant!
+        driver._fenced_rollback(LICENSE, tid, lease_1.epoch, int(t_later.timestamp()))
+        self.assertFalse(fake_admin.tenants[tid]["policy"]["suspended"])
+        self.assertEqual(driver.inspect_tenant(LICENSE).state, "active")
+
+    def db_exec_insert_provisioning(self, driver, op, org, tid, epoch, ts):
+        driver.db.execute(
+            """INSERT INTO runixfs_tenants (
+                operation, license, org, tenant_id, root_prefix,
+                max_bytes, max_inodes, state, fencing_epoch,
+                activated_at, suspended_at, last_sampled_at,
+                last_sampled_bytes, token_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'provisioning', ?, ?, NULL, ?, 0, ?)""",
+            (op, LICENSE, org, tid, f"/tenants/{tid}", 1 << 30, 1000, epoch, ts, ts, "0" * 64),
+        )
+
+    def test_outage_gap_never_fabricates_billing_and_recovers_past_24h_deadline(self):
+        t0 = datetime(2026, 12, 23, 0, 0, 0, tzinfo=UTC)
+        _org, lease = self._prepare_lease(t0)
+        fake_admin = _FakeAdminClient()
+        driver = RunixFsProvisioningDriver(self.journal, self.ledger, fake_admin)
+        provisioned = driver.provision(
+            lease, max_bytes=20 * (1 << 30), max_inodes=10_000, clock=lambda: t0
+        )
+
+        # Simulate a 30-hour sampler outage (> max_gap_seconds AND > AWS 24h deadline!),
+        # with 5 GiB present when sampling resumes.
+        fake_admin.tenants[provisioned.tenant_id]["usage"] = {
+            "used_bytes": 5 * (1 << 30),
+            "used_inodes": 50,
+        }
+        t_after_outage = t0 + timedelta(hours=30)
+        res = driver.sample_and_meter(LICENSE, clock=lambda: t_after_outage)
+        # Outage MUST NOT deadlock and MUST record manual reconciliation!
+        self.assertGreater(res.manual_reconciliation_count, 0)
+        self.assertEqual(res.sealed_through, int(t_after_outage.timestamp()))
+
+        # All automated usage rows produced during the unmeasured gap MUST be Quantity:0 (zero fabricated overbill)!
+        rows = self.outbox.db.execute("SELECT payload FROM usage WHERE license=?", (LICENSE,)).fetchall()
+        for r in rows:
+            self.assertIn('"Quantity":0', r["payload"])
+
+        reconciliations = driver.list_manual_reconciliations(LICENSE)
+        reasons = {r["reason"] for r in reconciliations}
+        self.assertIn("sampler_gap_exceeded_zero_filled", reasons)
+        self.assertIn("aws_reporting_deadline_passed", reasons)
+
+        # Next normal 1-hour sample bills accurately (5 GiB-hours)!
+        t_next = t_after_outage + timedelta(hours=1)
+        res2 = driver.sample_and_meter(LICENSE, clock=lambda: t_next)
+        self.assertEqual(res2.manual_reconciliation_count, 0)
+        latest = self.outbox.db.execute(
+            "SELECT payload FROM usage WHERE license=? ORDER BY rowid DESC LIMIT 1",
+            (LICENSE,),
+        ).fetchone()
+        self.assertIn('"Quantity":5', latest["payload"])
+
+    def test_reconcile_revocations_isolates_per_tenant_errors_and_verifies_suspended_flag(self):
+        t0 = datetime(2026, 12, 23, 14, 0, 0, tzinfo=UTC)
+        org1, lease1 = self._prepare_lease(
+            t0, reg_token="tok-1", agreement=AGREEMENT, license_arn=LICENSE, user="u1",
+            ev_id="44444444-4444-4444-8444-444444444441",
+        )
+        org2, lease2 = self._prepare_lease(
+            t0, reg_token="tok-2", agreement=AGREEMENT_2, license_arn=LICENSE_2, user="u2",
+            ev_id="44444444-4444-4444-8444-444444444442",
+        )
+        tid1 = derive_tenant_id(org1, LICENSE)
+        tid2 = derive_tenant_id(org2, LICENSE_2)
+
+        # Tenant 1's suspend fails transiently; Tenant 2 MUST still be revoked (zero HOL blocking)!
+        fake_admin = _FakeAdminClient(fail_suspend_for={tid1})
+        driver = RunixFsProvisioningDriver(self.journal, self.ledger, fake_admin)
+        driver.provision(lease1, max_bytes=1 << 30, max_inodes=100, clock=lambda: t0)
+        driver.provision(lease2, max_bytes=1 << 30, max_inodes=100, clock=lambda: t0)
+
+        t1 = t0 + timedelta(minutes=10)
+        self.licenses.negative.apply(
+            _event("55555555-5555-4555-8555-555555555551", "Purchase Agreement Ended - Proposer", t1, status="CANCELLED", agreement=AGREEMENT, license_arn=LICENSE),
+            t1,
+        )
+        self.licenses.negative.apply(
+            _event("55555555-5555-4555-8555-555555555552", "Purchase Agreement Ended - Proposer", t1, status="CANCELLED", agreement=AGREEMENT_2, license_arn=LICENSE_2),
+            t1,
+        )
+
+        revoked = driver.reconcile_revocations(clock=lambda: t1)
+        self.assertEqual([r.tenant_id for r in revoked], [tid2])
+        self.assertEqual(len(driver.last_revocation_errors), 1)
+        self.assertEqual(driver.last_revocation_errors[0][0], tid1)
+        self.assertEqual(driver.inspect_tenant(LICENSE).state, "active")
+        self.assertEqual(driver.inspect_tenant(LICENSE_2).state, "suspended")
+
+        # If Master returns suspended=False, driver MUST refuse to mark tenant suspended in SQLite!
+        fake_admin._fail_suspend_for.clear()
+        fake_admin._lie_unsuspended_for.add(tid1)
+        revoked_lie = driver.reconcile_revocations(clock=lambda: t1)
+        self.assertEqual(revoked_lie, [])
+        self.assertEqual(len(driver.last_revocation_errors), 1)
+        self.assertEqual(driver.inspect_tenant(LICENSE).state, "active")
+
+        # Once Master genuinely confirms suspended=True, retry succeeds cleanly!
+        fake_admin._lie_unsuspended_for.clear()
+        revoked_retry = driver.reconcile_revocations(clock=lambda: t1)
+        self.assertEqual([r.tenant_id for r in revoked_retry], [tid1])
+        self.assertEqual(driver.last_revocation_errors, [])
+        self.assertEqual(driver.inspect_tenant(LICENSE).state, "suspended")
 
 
 if __name__ == "__main__":

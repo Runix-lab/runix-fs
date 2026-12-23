@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added per-block tenant byte-cap enforcement
+// in BatchWriteHandler, 2026-12-23.
 use crate::worker::block::{BlockStore, BlockWriteLease};
 use crate::worker::handler::WriteContext;
 use crate::worker::handler::WriteHandler;
@@ -41,6 +43,7 @@ pub struct BatchWriteHandler {
     /// committed); Cancel stays idempotent and successful.
     rolled_back: bool,
     pub(crate) write_handler: WriteHandler,
+    pub(crate) tenant_block_caps: Option<Vec<u64>>,
 }
 
 impl Drop for BatchWriteHandler {
@@ -62,7 +65,12 @@ impl BatchWriteHandler {
             is_commit: false,
             rolled_back: false,
             write_handler: WriteHandler::new(store_clone, client_addr)?,
+            tenant_block_caps: None,
         })
+    }
+
+    pub fn set_tenant_caps(&mut self, caps: Vec<u64>) {
+        self.tenant_block_caps = Some(caps);
     }
 
     fn check_context(context: &WriteContext, expected_req_id: i64) -> FsResult<()> {
@@ -176,7 +184,20 @@ impl BatchWriteHandler {
         let mut leases = Vec::new();
         self.is_commit = false;
 
+        if let Some(caps) = &self.tenant_block_caps {
+            if caps.len() != header.blocks.len() {
+                return err_box!(
+                    "tenant block authorization count mismatch: caps={}, blocks={}",
+                    caps.len(),
+                    header.blocks.len()
+                );
+            }
+        }
+
         for (i, block_proto) in header.blocks.iter().cloned().enumerate() {
+            if let Some(caps) = &self.tenant_block_caps {
+                self.write_handler.set_tenant_policy(caps[i]);
+            }
             let unique_req_id = msg.req_id() + i as i64;
             // Create a single BlockWriteRequest from the block; propagate the
             // client's component_info so the per-block open carries the same
@@ -484,6 +505,12 @@ impl BatchWriteHandler {
                 return err_box!("missing batch write context at index {}", i);
             };
 
+            if let Some(caps) = &self.tenant_block_caps {
+                let Some(&cap) = caps.get(i) else {
+                    return err_box!("missing tenant byte cap for batch block index {}", i);
+                };
+                self.write_handler.set_tenant_policy(cap);
+            }
             self.write_handler.file = Some(file);
             self.write_handler.context = Some(context);
 

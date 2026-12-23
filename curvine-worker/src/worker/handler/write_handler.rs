@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added tenant hard byte-cap enforcement and
+// disabled local short-circuit paths for tenant writes, 2026-12-23.
 use crate::worker::block::{BlockStore, BlockWriteLease};
 use crate::worker::handler::{DirWriteMetrics, WriteContext};
 use crate::worker::storage::write_watermark;
@@ -135,6 +137,8 @@ pub struct WriteHandler {
     /// or finalize was refused on a terminal block): refuse a later Complete.
     /// Per handler object: `WorkerHandler::handle` keeps the handler after an error reply so the retry lands here.
     pub(crate) aborted: bool,
+    pub(crate) tenant_restricted: bool,
+    pub(crate) tenant_byte_cap: Option<u64>,
 }
 
 impl WriteHandler {
@@ -152,7 +156,14 @@ impl WriteHandler {
             client_addr,
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         })
+    }
+
+    pub fn set_tenant_policy(&mut self, byte_cap: u64) {
+        self.tenant_restricted = true;
+        self.tenant_byte_cap = Some(byte_cap);
     }
 
     pub(crate) fn record_write_error(
@@ -205,12 +216,27 @@ impl WriteHandler {
 
     pub fn open(&mut self, msg: &Message) -> FsResult<Message> {
         let mut context = WriteContext::from_req(msg)?;
-        if context.off < 0 || context.off > context.block_size {
+        if self.tenant_restricted {
+            context.short_circuit = false;
+        }
+        let effective_limit = self
+            .tenant_byte_cap
+            .map(|cap| context.block_size.min(cap.min(i64::MAX as u64) as i64))
+            .unwrap_or(context.block_size);
+        if context.off < 0 || context.off > effective_limit {
             return err_box!(
-                "Invalid write offset: {}, block size: {}",
+                "Invalid write offset: {}, block limit: {}",
                 context.off,
-                context.block_size
+                effective_limit
             );
+        }
+        if let Some(opts) = &context.block.alloc_opts {
+            if opts.len > effective_limit {
+                return Err(FsError::disk_out_of_space(format!(
+                    "tenant block {} pre-allocation {} exceeds authorized byte quota {}",
+                    context.block.id, opts.len, effective_limit
+                )));
+            }
         }
         if self.lease.is_some() {
             return err_box!("previous write lease is still active");
@@ -221,7 +247,7 @@ impl WriteHandler {
         self.aborted = false;
 
         let open_block = ExtendedBlock {
-            len: context.block_size,
+            len: effective_limit,
             ..context.block.clone()
         };
 
@@ -408,11 +434,32 @@ impl WriteHandler {
         let mut need_flush = false;
         if msg.header_len() > 0 {
             let header: DataHeaderProto = msg.parse_header()?;
+            if !header.flush {
+                if let Some(cap) = self.tenant_byte_cap {
+                    let cap_i64 = cap.min(i64::MAX as u64) as i64;
+                    if header.offset < 0 || header.offset >= cap_i64 {
+                        return Err(FsError::disk_out_of_space(format!(
+                            "tenant block {} seek offset {} exceeds authorized byte quota {}",
+                            context.block.id, header.offset, cap_i64
+                        )));
+                    }
+                }
+            }
             need_flush = Self::handle_data_header(file, context, header)?;
         }
 
         let data_len = msg.data_len() as i64;
         if data_len > 0 {
+            if let Some(cap) = self.tenant_byte_cap {
+                let effective_cap = context.block_size.min(cap.min(i64::MAX as u64) as i64);
+                let end_pos = file.block_pos().saturating_add(data_len);
+                if end_pos > effective_cap {
+                    return Err(FsError::disk_out_of_space(format!(
+                        "tenant block {} write exceeds authorized byte quota ({} > {})",
+                        context.block.id, end_pos, effective_cap
+                    )));
+                }
+            }
             let spend = TimeSpent::new();
             if let Err(e) = file.write_region(&msg.data) {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
@@ -624,10 +671,14 @@ impl WriteHandler {
             }
         }
 
-        if context.block.len > context.block_size {
+        let max_allowed_len = self
+            .tenant_byte_cap
+            .map(|cap| context.block_size.min(cap.min(i64::MAX as u64) as i64))
+            .unwrap_or(context.block_size);
+        if context.block.len > max_allowed_len {
             let error = FsError::common(format!(
                 "Invalid block length: {}, block size: {}",
-                context.block.len, context.block_size
+                context.block.len, max_allowed_len
             ));
             let pending = PendingAbort::new(&context.block, false, "length check failed", &error);
             return Err(self.abort_or_defer(pending));
@@ -1116,6 +1167,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         Ok((store, handler))
     }
@@ -1180,6 +1233,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let header = DataHeaderProto {
@@ -1242,6 +1297,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let header = DataHeaderProto {
@@ -1483,6 +1540,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -1564,6 +1623,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -1801,6 +1862,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -1934,6 +1997,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -2035,6 +2100,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         let msg = complete_msg(&block, block_size, 1);
 
@@ -2106,6 +2173,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -2252,6 +2321,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         let first_msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2321,6 +2392,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2438,6 +2511,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -2572,6 +2647,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let msg = Builder::new()
@@ -2710,6 +2787,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         // RPC 1: uncertain flush, and the quarantine-abort itself fails.
@@ -2799,6 +2878,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         // RPC 1: flush fails, abort fails too.
@@ -2885,6 +2966,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         store.set_force_transient_abort_failure_for_test(true);
@@ -2950,6 +3033,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         Ok((store, block, handler))
     }
@@ -3051,6 +3136,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         handler
@@ -3114,6 +3201,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         let first = handler
@@ -3192,6 +3281,8 @@ mod tests {
             client_addr: "writer-a".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         store.set_force_transient_abort_failure_for_test(true);
         handler_a
@@ -3346,6 +3437,8 @@ mod tests {
             client_addr: "writer-a".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         store.set_force_transient_abort_failure_for_test(true);
         handler_a
@@ -3416,6 +3509,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
 
         // Cancel naming block 55 with the opened writer's req_id.

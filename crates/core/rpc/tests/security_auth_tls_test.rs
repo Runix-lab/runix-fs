@@ -420,3 +420,98 @@ fn rpc_tls_and_mtls_roundtrip_and_reject_invalid_peers() {
         let _ = tokio::time::timeout(Duration::from_secs(2), state.wait_stop()).await;
     });
 }
+
+#[test]
+fn rpc_tls_large_frame_backpressure_flushes_without_deadlock_and_registry_rejects_duplicates() {
+    // H3 / M3: duplicate token rejection & strict disabled flag.
+    let disabled = AuthRegistry::disabled();
+    assert!(!disabled.is_enabled());
+    disabled
+        .upsert_principal(AuthPrincipal {
+            principal: "p1".to_string(),
+            token: "tok-1".to_string(),
+            role: AuthRole::Admin,
+            tenant_id: None,
+        })
+        .unwrap();
+    assert!(
+        !disabled.is_enabled(),
+        "AuthRegistry::disabled() must never flip to enabled on principal insert"
+    );
+    assert!(
+        disabled
+            .upsert_principal(AuthPrincipal {
+                principal: "p2".to_string(),
+                token: "tok-1".to_string(),
+                role: AuthRole::Worker,
+                tenant_id: None,
+            })
+            .is_err(),
+        "duplicate token across different principals must be rejected"
+    );
+
+    // B4: Multi-MiB concurrent RPC frames over tokio_rustls::TlsStream must flush
+    // completely under TCP backpressure without timing out.
+    let pki = generate_temp_pki("tls-flush");
+    let rt = Arc::new(Runtime::new("rpc-tls-flush", 2, 2));
+    let auth = AuthRegistry::enabled(vec![AuthPrincipal {
+        principal: "admin".to_string(),
+        token: "flush-token".to_string(),
+        role: AuthRole::Admin,
+        tenant_id: None,
+    }]);
+    let mut conf = ServerConf::with_hostname(
+        "127.0.0.1",
+        curvine_net::net::NetUtils::get_available_port(),
+    );
+    conf.io_threads = 2;
+    conf.worker_threads = 2;
+    conf.auth = auth;
+    conf.tls = Some(ServerTlsConf {
+        cert_path: pki.server_cert.clone(),
+        key_path: pki.server_key.clone(),
+        ca_path: None,
+        require_client_cert: false,
+    });
+    let addr = InetAddr::new("127.0.0.1", conf.port);
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        conf,
+        IdentityEchoService {
+            seen: Arc::new(Mutex::new(Vec::new())),
+        },
+    );
+    let stop = server.stop_handle();
+    let mut state = server.start();
+
+    rt.block_on(async {
+        state.wait_running().await.unwrap();
+        let factory = ClientFactory::with_rt(
+            fast_client_conf(
+                Some("flush-token"),
+                Some(ClientTlsConf {
+                    ca_path: pki.ca_cert.clone(),
+                    server_name: Some("localhost".to_string()),
+                    client_cert_path: None,
+                    client_key_path: None,
+                }),
+            ),
+            rt.clone(),
+        );
+        let client = factory.create_raw(&addr).await.unwrap();
+        let payload = bytes::Bytes::from(vec![0x5au8; 2 * 1024 * 1024]);
+        for seq in 0..8 {
+            let msg = Builder::new_rpc(1i8)
+                .req_id(1000 + seq)
+                .data(curvine_io::DataSlice::Bytes(payload.clone()))
+                .build();
+            let resp = client
+                .rpc(msg)
+                .await
+                .expect("large TLS frame must not stall");
+            assert_eq!(resp.data.as_slice(), b"admin:Admin:");
+        }
+        stop.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), state.wait_stop()).await;
+    });
+}

@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab enforced Admin-role authorization on
+// Transfer Web routes when authentication is enabled, 2026-12-23.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::routing::get;
 use axum::Router;
 use curvine_metrics::Metrics;
 use curvine_web::router::RouterHandler;
+use curvine_web::server::require_admin_when_authenticated;
 use log::warn;
 use tokio::sync::Semaphore;
 
@@ -161,6 +165,7 @@ impl RouterHandler for TransferRouterHandler {
             )
             .route("/metrics", get(metrics))
             .merge(super::rest::router(rest_service))
+            .layer(middleware::from_fn(require_admin_when_authenticated))
     }
 }
 

@@ -163,6 +163,30 @@ impl SecurityConf {
         }
     }
 
+    /// Build an authentication registry containing only internal (`Admin` /
+    /// `Worker`) principals — used by Raft RPC so tenant credentials can never
+    /// authenticate to internal consensus or snapshot ports.
+    pub fn build_internal_rpc_auth_registry(&self) -> AuthRegistry {
+        if !self.auth_enabled {
+            return AuthRegistry::disabled();
+        }
+        let internal: Vec<AuthPrincipal> = self
+            .resolved_principals()
+            .into_iter()
+            .filter(|p| matches!(p.role, AuthRole::Admin | AuthRole::Worker))
+            .collect();
+        AuthRegistry::enabled(internal)
+    }
+
+    /// Preferred internal client bearer token for server-to-server RPCs
+    /// (Raft peers, Worker -> Master).
+    pub fn internal_client_token(&self) -> Option<String> {
+        non_empty(&self.worker_token)
+            .or_else(|| non_empty(&self.admin_token))
+            .or_else(|| non_empty(&self.client_auth_token))
+            .map(ToString::to_string)
+    }
+
     pub fn rpc_server_tls_conf(&self) -> Option<ServerTlsConf> {
         if !self.tls_enabled {
             return None;
@@ -220,9 +244,14 @@ impl SecurityConf {
                     "security.auth_enabled/web_auth_enabled requires at least one configured principal, admin_token, or worker_token"
                 );
             }
+            let mut seen_names = std::collections::HashSet::new();
+            let mut seen_hashes = std::collections::HashSet::new();
             for entry in &principals {
                 if entry.principal.trim().is_empty() {
                     return err_box!("security.principals entry must have a non-empty principal");
+                }
+                if !seen_names.insert(entry.principal.clone()) {
+                    return err_box!("duplicate security principal name '{}'", entry.principal);
                 }
                 if entry.token.is_empty()
                     || entry.token.len() > curvine_rpc::security::RPC_AUTH_MAX_TOKEN_LEN
@@ -231,6 +260,13 @@ impl SecurityConf {
                         "security.principals '{}' token must be 1..={} bytes",
                         entry.principal,
                         curvine_rpc::security::RPC_AUTH_MAX_TOKEN_LEN
+                    );
+                }
+                let digest = curvine_rpc::security::hash_token_sha256(&entry.token);
+                if !seen_hashes.insert(digest) {
+                    return err_box!(
+                        "security principal '{}' reuses a token already assigned to another principal",
+                        entry.principal
                     );
                 }
                 if entry.role == AuthRole::Tenant
@@ -371,26 +407,44 @@ mod tests {
             tenant_id: None,
         });
         assert!(tenant_without_id.validate().is_err());
+
+        let mut dup_tokens = SecurityConf::default();
+        dup_tokens.auth_enabled = true;
+        dup_tokens.admin_token = Some("shared-secret".to_string());
+        dup_tokens.worker_token = Some("shared-secret".to_string());
+        assert!(dup_tokens.validate().is_err());
     }
 
     #[test]
     fn enterprise_sample_config_audits_clean_and_validates() {
-        let path = format!(
-            "{}/../../../etc/runix-enterprise.toml",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let raw = std::fs::read_to_string(&path).expect("read etc/runix-enterprise.toml");
-        let unknown = audit_unknown_keys(&raw).expect("enterprise template must parse");
-        assert!(
-            unknown.is_empty(),
-            "etc/runix-enterprise.toml has unrecognized keys: {unknown:?}"
-        );
-        let conf = ClusterConf::from(&path).expect("enterprise template must validate");
-        assert!(conf.security.auth_enabled);
-        assert!(conf.security.web_auth_enabled);
-        assert!(conf.master.redact_mount_secrets_in_rpc);
-        assert!(!conf.master.rocksdb.disable_wal);
-        let printed = conf.to_pretty_toml().unwrap();
-        assert!(!printed.contains("REPLACE_WITH_64_HEX_ADMIN_TOKEN"));
+        for rel in [
+            "etc/runix-enterprise.toml",
+            "deploy/marketplace/master.toml",
+            "deploy/marketplace/worker.toml",
+        ] {
+            let path = format!("{}/../../../{rel}", env!("CARGO_MANIFEST_DIR"));
+            let raw = std::fs::read_to_string(&path).expect(rel);
+            let unknown = audit_unknown_keys(&raw).expect(rel);
+            assert!(
+                unknown.is_empty(),
+                "{rel} has unrecognized keys: {unknown:?}"
+            );
+            let conf = ClusterConf::from(&path).expect(rel);
+            assert!(conf.security.auth_enabled, "{rel} must enable auth");
+            assert!(conf.security.web_auth_enabled, "{rel} must enable web auth");
+            let printed = conf.to_pretty_toml().unwrap();
+            assert!(!printed.contains("REPLACE_WITH_64_HEX_ADMIN_TOKEN"));
+            assert!(!printed.contains("REPLACE_WITH_64_HEX_WORKER_TOKEN"));
+            if rel.ends_with("worker.toml") {
+                assert!(
+                    conf.security.admin_token.is_none(),
+                    "worker.toml must never carry admin_token"
+                );
+                assert!(!conf.worker.enable_send_file);
+            } else {
+                assert!(conf.master.redact_mount_secrets_in_rpc);
+                assert!(!conf.master.rocksdb.disable_wal);
+            }
+        }
     }
 }

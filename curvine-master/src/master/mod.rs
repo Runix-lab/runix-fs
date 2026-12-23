@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported the multi-tenant isolation and
+// quota enforcement module (`tenant`), 2026-12-23.
 use crate::master::fs::WorkerManager;
 use crate::master::journal::JournalLoader;
 use crate::master::meta::FsDir;

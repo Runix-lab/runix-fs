@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab updated WriteHandler test initializers for
+// tenant byte-cap fields, 2026-12-23.
 use crate::worker::block::{BlockStore, BlockWriteLease};
 use crate::worker::handler::WriteHandler;
 use curvine_core_error::err_box;
@@ -827,6 +829,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                tenant_restricted: false,
+                tenant_byte_cap: None,
             });
         }
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
@@ -888,6 +892,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                tenant_restricted: false,
+                tenant_byte_cap: None,
             });
         }
         let available_before = store.read()?.available();
@@ -940,6 +946,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                tenant_restricted: false,
+                tenant_byte_cap: None,
             });
         }
         let available_before = store.read()?.available();
@@ -1147,6 +1155,8 @@ mod tests {
             client_addr: "writer-a".into(),
             pending_abort: None,
             aborted: false,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         };
         let data = Builder::new()
             .code(RpcCode::WriteBlock)
@@ -1215,6 +1225,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                tenant_restricted: false,
+                tenant_byte_cap: None,
             });
         }
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));

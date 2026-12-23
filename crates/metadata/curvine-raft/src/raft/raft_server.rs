@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab wired optional Raft RPC authentication and
+// TLS/mTLS configuration from JournalConf into RaftServer, 2026-12-23.
 use crate::conf::JournalConf;
 use crate::raft::snapshot::SnapshotDownloadHandler;
 use crate::raft::{RaftCode, RaftError, RaftResult};
@@ -54,6 +56,8 @@ impl RaftServer {
         server_conf.enable_send_file = false;
         server_conf.pipe_pool_init_cap = 0;
         server_conf.pipe_pool_max_cap = 0;
+        server_conf.auth = conf.rpc_auth.clone();
+        server_conf.tls = conf.rpc_server_tls.clone();
 
         let service = RaftService::new(conf);
 

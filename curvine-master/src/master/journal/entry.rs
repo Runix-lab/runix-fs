@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added append-only JournalEntry::TenantState
+// for Raft replication of multi-tenant policies and hashed credentials,
+// 2026-12-23.
 use crate::master::meta::inode::{InodeDir, InodeFile, InodeView};
 use crate::master::meta::BlockMeta;
 use crate::master::MetadataCodec;
@@ -213,6 +216,14 @@ pub struct SnapshotEntry {
     pub(crate) dir: String,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct TenantStateEntry {
+    pub(crate) op_id: u64,
+    pub(crate) rpc_id: i64,
+    pub(crate) tenant_id: String,
+    pub(crate) payload: Option<Vec<u8>>,
+}
+
 /// One durable metadata mutation.
 ///
 /// Entries travel as the `JournalEntryProto` oneof in
@@ -254,6 +265,8 @@ pub enum JournalEntry {
     /// closed instead of applying it as a regular mount and corrupting the
     /// source's UFS index.
     BindMount(MountEntry),
+    /// Runix Lab multi-tenant policy/credential Raft replication entry.
+    TenantState(TenantStateEntry),
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -360,6 +373,7 @@ impl JournalEntry {
             JournalEntry::TrashPurge(e) => e.op_id,
             JournalEntry::ReleaseWriter(e) => e.op_id,
             JournalEntry::BindMount(e) => e.op_id,
+            JournalEntry::TenantState(e) => e.op_id,
         }
     }
 
@@ -386,6 +400,7 @@ impl JournalEntry {
             JournalEntry::TrashPurge(e) => e.rpc_id,
             JournalEntry::ReleaseWriter(e) => e.rpc_id,
             JournalEntry::BindMount(e) => e.rpc_id,
+            JournalEntry::TenantState(e) => e.rpc_id,
         }
     }
 
@@ -600,6 +615,13 @@ impl JournalEntry {
                     PbEntry::BindMount(entry)
                 }
             }
+
+            JournalEntry::TenantState(e) => PbEntry::TenantState(TenantStateEntryProto {
+                op_id: e.op_id,
+                rpc_id: e.rpc_id,
+                tenant_id: e.tenant_id.clone(),
+                payload: e.payload.clone(),
+            }),
         };
 
         Ok(JournalEntryProto { entry: Some(entry) })
@@ -812,6 +834,12 @@ impl JournalEntry {
                     info,
                 })
             }
+            PbEntry::TenantState(e) => JournalEntry::TenantState(TenantStateEntry {
+                op_id: e.op_id,
+                rpc_id: e.rpc_id,
+                tenant_id: e.tenant_id,
+                payload: e.payload,
+            }),
         })
     }
 }

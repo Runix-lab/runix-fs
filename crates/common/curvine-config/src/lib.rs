@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported SecurityConf for cluster-wide
+// authentication and TLS/mTLS configuration, 2026-12-23.
 pub use curvine_error::{FsError, FsResult};
 
 pub const DEFAULT_HOSTNAME: &str = "localhost";
