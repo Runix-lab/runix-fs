@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-BASELINE = "967fa115b0e1281169772b5dbcd82a615de4c260"
+BASELINE = "5cac16ca91a11a6713968854545bdacf6b9d836e"
 PUBLISHERS = (
     "build-compile-image.yml",
     "build-csi-image.yml",
