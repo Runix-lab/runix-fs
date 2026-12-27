@@ -11,9 +11,28 @@ An AI filesystem maintained by **Runix Lab**, based on the Apache-2.0
 
 Runix FS provides the starting point for AI Agent workspaces, dataset access
 and checkpoint storage over object storage. This public fork preserves the
-upstream history and engine compatibility. Managed AWS delivery, subscriptions
-and Marketplace integration are planned in the specs; this migration does not
-ship a hosted service, Marketplace listing or a new performance guarantee.
+upstream history and engine compatibility (synced to upstream `CurvineIO/curvine`
+`5cac16ca`) and adds enterprise security hardening plus the AWS Marketplace SaaS
+control-plane stack. Commercial SaaS availability remains gated on verified AWS
+Marketplace visibility and deployment acceptance.
+
+> [!WARNING]
+> **Production Security Notice**: Upstream default development configurations
+> run with RPC/Web authentication and TLS disabled. When any production control
+> is left off, `curvine-server` emits explicit `[RUNIX SECURITY WARNING]` alerts
+> at Master and Worker startup. For production deployments, start from the
+> audited enterprise templates ([etc/runix-enterprise.toml](etc/runix-enterprise.toml),
+> [deploy/marketplace/master.toml](deploy/marketplace/master.toml),
+> [deploy/marketplace/worker.toml](deploy/marketplace/worker.toml)) and review
+> [deploy/marketplace/README.md](deploy/marketplace/README.md).
+
+## Enterprise security hardening (3 closed production gaps)
+
+| Security gap | Runix FS hardening | Configuration / Entrypoint |
+| --- | --- | --- |
+| **1. Unauthenticated plaintext RPC & Web API** | Constant-time Bearer/`X-Runix-Token` & RPC handshake auth (`Admin`/`Worker`/`Tenant` roles), optional rustls TLS/mTLS, secret `skip_serializing` & redacted `Debug`, automatic TLS sendfile/splice disable, startup `[RUNIX SECURITY WARNING]` alerts | `[security]` in [etc/runix-enterprise.toml](etc/runix-enterprise.toml) |
+| **2. Mount-table RPC credential exposure** | `GetMountTable` / `GetMountInfo` RPCs strip sensitive UFS credentials (S3/OSS/COSN/GCS/Azure/HDFS keys & keytabs) by default; privileged disclosure requires verified `Admin`/`Worker` auth + explicit opt-in | `master.redact_mount_secrets_in_rpc = true` (default) |
+| **3. Multi-tenant isolation & hard quotas** | RocksDB-backed + Raft-replicated `TenantManager` enforcing strict tenant prefix isolation, Worker per-block authorization, atomic hard byte/inode quotas, and Admin-only `/api/admin/tenants*` lifecycle APIs with immediate token revocation | `POST /api/admin/tenants`, `scripts/runix/marketplace_runixfs_driver.py` |
 
 ## Start developing
 

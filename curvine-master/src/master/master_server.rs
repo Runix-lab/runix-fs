@@ -215,6 +215,12 @@ impl Master {
         }
         info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
+        for warning in conf
+            .security
+            .startup_warnings("master", Some(conf.master.redact_mount_secrets_in_rpc))
+        {
+            warn!("{warning}");
+        }
 
         // step1: Create a journal system, the journal system determines how to create a fs dir.
         let journal_system = JournalSystem::from_conf(&conf)?;

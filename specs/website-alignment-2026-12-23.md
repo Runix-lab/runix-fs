@@ -143,7 +143,7 @@ Add an explicit **"AWS Marketplace Subscriptions"** section to both pages:
 
 Once `prod-xw6kihs3wveu2` is live and verified, update `README.md` to clearly
 state:
-- Engine base commit (currently synced to upstream `CurvineIO/curvine` `967fa115`)
+- Engine base commit (currently synced to upstream `CurvineIO/curvine` `5cac16ca`)
   plus Runix enterprise security additions (RPC/Web constant-time token auth,
   optional rustls TLS/mTLS, mount-table RPC secret redaction, multi-tenant
   namespace isolation, and hard byte/inode quotas).

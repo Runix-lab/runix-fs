@@ -37,7 +37,7 @@ use curvine_runtime::sync::FastMutex;
 use curvine_storage_spdk::SpdkEnv;
 use curvine_web::server::{WebHandlerService, WebServer};
 use dashmap::DashMap;
-use log::info;
+use log::{info, warn};
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
@@ -390,6 +390,9 @@ impl Worker {
         info!("allocator: {}", curvine_alloc::allocator_type_name());
         info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
+        for warning in conf.security.startup_warnings("worker", None) {
+            warn!("{warning}");
+        }
 
         let block_store = service.store.clone();
         let mut worker_rpc_conf = conf.worker_server_conf();

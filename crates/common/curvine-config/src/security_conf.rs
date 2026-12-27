@@ -328,6 +328,51 @@ impl SecurityConf {
 
         Ok(())
     }
+
+    /// Return operator-facing `[RUNIX SECURITY WARNING]` diagnostics for any
+    /// production security control left disabled on startup.
+    ///
+    /// Returns an empty vector when all enterprise hardening controls for the
+    /// component (`"master"` or `"worker"`) are active.
+    pub fn startup_warnings(
+        &self,
+        component: &str,
+        redact_mount_secrets_in_rpc: Option<bool>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !self.rpc_auth_enabled() {
+            warnings.push(format!(
+                "[RUNIX SECURITY WARNING] [component={component}] RPC authentication is DISABLED \
+                 (security.auth_enabled=false): unauthenticated callers reaching the RPC port can \
+                 perform cluster/filesystem operations. Enable [security] (see etc/runix-enterprise.toml)."
+            ));
+        }
+        if !self.effective_web_auth_enabled() {
+            warnings.push(format!(
+                "[RUNIX SECURITY WARNING] [component={component}] Web API authentication is DISABLED \
+                 (security.web_auth_enabled=false): HTTP management endpoints accept unauthenticated requests."
+            ));
+        }
+        if !self.tls_enabled {
+            warnings.push(format!(
+                "[RUNIX SECURITY WARNING] [component={component}] RPC TLS encryption is DISABLED \
+                 (security.tls_enabled=false): tokens and data traverse TCP in plaintext."
+            ));
+        }
+        if !self.web_tls_enabled {
+            warnings.push(format!(
+                "[RUNIX SECURITY WARNING] [component={component}] Web HTTPS TLS is DISABLED \
+                 (security.web_tls_enabled=false): HTTP admin/health traffic is unencrypted."
+            ));
+        }
+        if redact_mount_secrets_in_rpc == Some(false) {
+            warnings.push(format!(
+                "[RUNIX SECURITY WARNING] [component={component}] Mount-table RPC credential redaction is DISABLED \
+                 (master.redact_mount_secrets_in_rpc=false): GetMountTable/GetMountInfo RPCs will expose raw UFS secrets."
+            ));
+        }
+        warnings
+    }
 }
 
 #[cfg(test)]
@@ -441,10 +486,53 @@ mod tests {
                     "worker.toml must never carry admin_token"
                 );
                 assert!(!conf.worker.enable_send_file);
+                assert!(
+                    conf.security.startup_warnings("worker", None).is_empty(),
+                    "{rel} must produce zero startup security warnings"
+                );
             } else {
                 assert!(conf.master.redact_mount_secrets_in_rpc);
                 assert!(!conf.master.rocksdb.disable_wal);
+                assert!(
+                    conf.security
+                        .startup_warnings("master", Some(conf.master.redact_mount_secrets_in_rpc))
+                        .is_empty(),
+                    "{rel} must produce zero startup security warnings"
+                );
             }
         }
+    }
+
+    #[test]
+    fn startup_warnings_flag_every_unhardened_control() {
+        let default_sec = SecurityConf::default();
+        let master_default = default_sec.startup_warnings("master", Some(true));
+        assert_eq!(master_default.len(), 4);
+        assert!(master_default
+            .iter()
+            .all(|w| w.starts_with("[RUNIX SECURITY WARNING] [component=master]")));
+
+        let master_unredacted = default_sec.startup_warnings("master", Some(false));
+        assert_eq!(master_unredacted.len(), 5);
+        assert!(master_unredacted
+            .iter()
+            .any(|w| w.contains("redact_mount_secrets_in_rpc=false")));
+
+        let worker_default = default_sec.startup_warnings("worker", None);
+        assert_eq!(worker_default.len(), 4);
+        assert!(worker_default
+            .iter()
+            .all(|w| w.starts_with("[RUNIX SECURITY WARNING] [component=worker]")));
+
+        let hardened = SecurityConf {
+            auth_enabled: true,
+            web_auth_enabled: true,
+            tls_enabled: true,
+            web_tls_enabled: true,
+            ..Default::default()
+        };
+        assert!(hardened.startup_warnings("master", Some(true)).is_empty());
+        assert!(hardened.startup_warnings("worker", None).is_empty());
+        assert_eq!(hardened.startup_warnings("master", Some(false)).len(), 1);
     }
 }
