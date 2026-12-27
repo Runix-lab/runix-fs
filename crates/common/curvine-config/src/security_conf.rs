@@ -424,39 +424,51 @@ mod tests {
 
     #[test]
     fn security_validation_rejects_misconfigurations() {
-        let mut no_principals = SecurityConf::default();
-        no_principals.auth_enabled = true;
+        let no_principals = SecurityConf {
+            auth_enabled: true,
+            ..Default::default()
+        };
         assert!(no_principals.validate().is_err());
 
-        let mut missing_tls_paths = SecurityConf::default();
-        missing_tls_paths.tls_enabled = true;
+        let missing_tls_paths = SecurityConf {
+            tls_enabled: true,
+            ..Default::default()
+        };
         assert!(missing_tls_paths.validate().is_err());
 
-        let mut missing_mtls_ca = SecurityConf::default();
-        missing_mtls_ca.tls_enabled = true;
-        missing_mtls_ca.tls_cert_path = Some("/tmp/s.crt".to_string());
-        missing_mtls_ca.tls_key_path = Some("/tmp/s.key".to_string());
-        missing_mtls_ca.tls_require_client_cert = true;
+        let missing_mtls_ca = SecurityConf {
+            tls_enabled: true,
+            tls_cert_path: Some("/tmp/s.crt".to_string()),
+            tls_key_path: Some("/tmp/s.key".to_string()),
+            tls_require_client_cert: true,
+            ..Default::default()
+        };
         assert!(missing_mtls_ca.validate().is_err());
 
-        let mut half_client_mtls = SecurityConf::default();
-        half_client_mtls.client_tls_cert_path = Some("/tmp/c.crt".to_string());
+        let half_client_mtls = SecurityConf {
+            client_tls_cert_path: Some("/tmp/c.crt".to_string()),
+            ..Default::default()
+        };
         assert!(half_client_mtls.validate().is_err());
 
-        let mut tenant_without_id = SecurityConf::default();
-        tenant_without_id.auth_enabled = true;
-        tenant_without_id.principals.push(AuthPrincipal {
-            principal: "t1".to_string(),
-            token: "tok".to_string(),
-            role: AuthRole::Tenant,
-            tenant_id: None,
-        });
+        let tenant_without_id = SecurityConf {
+            auth_enabled: true,
+            principals: vec![AuthPrincipal {
+                principal: "t1".to_string(),
+                token: "tok".to_string(),
+                role: AuthRole::Tenant,
+                tenant_id: None,
+            }],
+            ..Default::default()
+        };
         assert!(tenant_without_id.validate().is_err());
 
-        let mut dup_tokens = SecurityConf::default();
-        dup_tokens.auth_enabled = true;
-        dup_tokens.admin_token = Some("shared-secret".to_string());
-        dup_tokens.worker_token = Some("shared-secret".to_string());
+        let dup_tokens = SecurityConf {
+            auth_enabled: true,
+            admin_token: Some("shared-secret".to_string()),
+            worker_token: Some("shared-secret".to_string()),
+            ..Default::default()
+        };
         assert!(dup_tokens.validate().is_err());
     }
 
