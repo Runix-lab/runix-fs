@@ -81,15 +81,68 @@ python3 scripts/runix/marketplace_submit.py \
 > the listing to `Free`. Always verify the approved non-zero rate and test buyer
 > account before applying Limited visibility.
 
-## 3. Production Host & Secret Isolation Checklist
+## 3. Production Host Topologies & Secret Isolation Checklist
+
+The Marketplace **control plane** (`control_plane_wsgi.py`) is intentionally
+decoupled from the Rust **data plane** (`runixfs-master` / `runixfs-worker`) so
+the fulfillment endpoint can run with near-zero fixed overhead while storage
+clusters are provisioned on demand (or BYOC inside each customer's AWS account).
+
+### Topology A (Recommended — Zero-Idle-Cost Shared Host with systemd + Nginx)
+
+Suitable for co-hosting `fs.runixcloud.io` on an existing low-load Linux host
+without dedicating an idle storage VM:
+
+1. Install a Python 3.12 virtualenv in `/opt/runixfs-cp/.venv` with
+   `scripts/runix/requirements-marketplace.txt` plus `gunicorn==23.0.0`, and
+   preserve the repository relative layout under `/opt/runixfs-cp/`:
+   - `/opt/runixfs-cp/scripts/runix/` (runtime modules + `static/`)
+   - `/opt/runixfs-cp/images/marketplace/runix-logo-320.png`
+2. Create `/etc/runixfs/controlplane/` (owned by `runixfs:runixfs`, mode `0700`)
+   containing mode-`0600` `config.json` (from `controlplane.config.example.json`,
+   keeping `"trusted_proxies": ["127.0.0.1/32", "::1/128"]`) and optional
+   `controlplane.env` (AWS Marketplace IAM credentials when not using an EC2
+   instance role). Create `/var/lib/runixfs-cp` (`0700`) for SQLite `marketplace.db`.
+3. Install `deploy/marketplace/runixfs-controlplane.service` (`MemoryMax=512M`,
+   `CPUQuota=50%`, `UMask=0077`, Gunicorn `--forwarded-allow-ips=` binding
+   `127.0.0.1:8795` only).
+4. Install `deploy/marketplace/nginx-fs-shared-host.conf` (never uses
+   `default_server`, isolates `runixfs_cp_api`/`runixfs_cp_health` rate-limit
+   zones, strips query strings from access logs via `runixfs_noquery`, clears
+   spoofable forwarded headers, proxies `/marketplace/register`, `/account*`,
+   `/api/*`, `/health/*` to `127.0.0.1:8795`, and redirects `GET /` via `302` to
+   `https://runixcloud.io/fs` so no third-party marketing scripts share the
+   control-plane origin or receive `__Host-runix-fs-*` cookies). Validate with
+   `nginx -t` before reloading and verify `https://fs.runixcloud.io/health/live`
+   returns `200` and `https://fs.runixcloud.io/` returns `302 -> https://runixcloud.io/fs`.
+
+### Topology B (Dedicated Host with Docker Compose)
+
+- **Prepare unprivileged proxy TLS directory** (UID `101`, since `proxy` runs
+  `nginxinc/nginx-unprivileged` and cannot read root-only `/etc/letsencrypt`):
+  configure a Certbot `--deploy-hook` that copies the active `fullchain.pem` and
+  `privkey.pem` into `/etc/runixfs/proxy/tls/` (directory `101:101 0700`,
+  `privkey.pem` `101:101 0600`, `fullchain.pem` `101:101 0644`), without
+  exposing historical Certbot `archive/` keys to the container.
+- **Control plane only (default)**:
+  `docker compose -f deploy/marketplace/docker-compose.marketplace.yml up -d --build`
+  Set `"trusted_proxies": ["127.0.0.1/32", "::1/128", "172.30.240.2/32"]` in
+  `/etc/runixfs/controlplane/config.json` so `TrustedProxyMiddleware` accepts
+  `X-Forwarded-Proto: https` strictly from loopback healthchecks and the pinned
+  `proxy` container IP (`172.30.240.2`) on `runixfs_edge`, never from data-plane
+  containers on the separate `internal: true` `runixfs_dataplane` network.
+- **Control plane + local multi-tenant data plane**:
+  `docker compose -f deploy/marketplace/docker-compose.marketplace.yml --profile dataplane up -d --build`
+
+### Data-Plane & Metering Hardening Checklist
 
 1. Create separate least-privilege host directories owned by `1000:1000` (mode `0700`):
    - `/etc/runixfs/master/`: `master.toml` (mode `0600`) + `tls/{ca.crt,server.crt,server.key,web.crt,web.key}`
    - `/etc/runixfs/worker/`: `worker.toml` (mode `0600`, contains ONLY `worker_token`, NEVER `admin_token`) + `tls/{ca.crt,worker.crt,worker.key}`
-   - `/etc/runixfs/controlplane/`: `controlplane.env` (mode `0600`) + `ca.crt`
+   - `/etc/runixfs/controlplane/`: `config.json` (`0600`), `controlplane.env` (`0600`) + `ca.crt`
 2. Ensure Master TLS certificate SANs include `master.fs.runixcloud.io`,
    `runixfs-master`, and `127.0.0.1` (for healthchecks and SNI verification).
-   Public fulfillment TLS (`fs.runixcloud.io`) is terminated by `proxy` with
+   Public fulfillment TLS (`fs.runixcloud.io`) is terminated by `proxy`/Nginx with
    ACME/Let's Encrypt.
 3. Expose tenant RPC ports (`8995` Master RPC, `8997` Worker RPC) ONLY through
    dedicated TLS-protected private VPC/NLB ingress with `auth_enabled = true`

@@ -1,0 +1,36 @@
+[Unit]
+Description=Runix FS AWS Marketplace Control Plane (WSGI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runixfs
+Group=runixfs
+WorkingDirectory=/opt/runixfs-cp
+Environment=AWS_REGION=us-east-1
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/runixfs-cp/scripts/runix
+Environment=RUNIXFS_CONTROLPLANE_CONFIG=/etc/runixfs/controlplane/config.json
+EnvironmentFile=-/etc/runixfs/controlplane/controlplane.env
+ExecStart=/opt/runixfs-cp/.venv/bin/gunicorn --workers 2 --threads 4 --timeout 35 --graceful-timeout 15 --forwarded-allow-ips= --bind 127.0.0.1:8795 --access-logfile - --access-logformat '%%(h)s "%%(m)s %%(U)s %%(H)s" %%(s)s %%(b)s %%(L)ss' --error-logfile - control_plane_wsgi:create_app()
+Restart=on-failure
+RestartSec=3
+
+# Resource & sandbox isolation so shared-host neighbors are never impacted.
+MemoryMax=512M
+CPUQuota=50%
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/runixfs-cp
+ReadOnlyPaths=/etc/runixfs/controlplane /opt/runixfs-cp
+
+[Install]
+WantedBy=multi-user.target

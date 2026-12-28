@@ -1553,7 +1553,7 @@ mod tests {
         // Without tenant cap, 5000 <= 1 MiB succeeds.
         assert!(BatchWriteHandler::validate_commit_blocks(
             &contexts,
-            &[over_cap.clone()],
+            std::slice::from_ref(&over_cap),
             1,
             99,
             None,
