@@ -2457,7 +2457,7 @@ fn delete_request_skip_trash_controls_recycle_bin() -> CommonResult<()> {
     let fs = handler.clone_fs();
 
     fs.create("/skip.log", true)?;
-    let res = handler.delete0(
+    let (res, _) = handler.delete0(
         Utils::req_id(),
         DeleteRequest {
             path: "/skip.log".to_string(),
@@ -2471,7 +2471,7 @@ fn delete_request_skip_trash_controls_recycle_bin() -> CommonResult<()> {
     assert!(fs.list_options("/.Trash", Default::default()).is_err());
 
     fs.create("/soft.log", true)?;
-    let res = handler.delete0(
+    let (res, _) = handler.delete0(
         Utils::req_id(),
         DeleteRequest {
             path: "/soft.log".to_string(),
@@ -3048,10 +3048,10 @@ fn delete_file_retry(handler: &mut MasterHandler) -> CommonResult<()> {
         ..Default::default()
     };
 
-    let f1: DeleteResult = handler.delete0(id, req.clone())?;
+    let (f1, _): (DeleteResult, bool) = handler.delete0(id, req.clone())?;
     assert_eq!(f1.inodes, 1);
 
-    let f2 = handler.delete0(id, req.clone())?;
+    let (f2, _) = handler.delete0(id, req.clone())?;
     assert_eq!(f2.inodes, 0);
 
     Ok(())
@@ -3078,11 +3078,11 @@ fn rename_retry(handler: &mut MasterHandler) -> CommonResult<()> {
         flags: RenameFlags::empty().value(),
     };
 
-    let f1 = handler.rename0(id, req.clone())?;
+    let (f1, _) = handler.rename0(id, req.clone())?;
     println!("f1: {:?}", f1);
     assert!(f1);
 
-    let f2 = handler.rename0(id, req.clone())?;
+    let (f2, _) = handler.rename0(id, req.clone())?;
     println!("f2: {:?}", f2);
     assert!(f2);
 
@@ -4978,7 +4978,7 @@ fn mounted_deletes_bypass_recycle_bin() -> CommonResult<()> {
         let file = format!("{cv_path}/data.log");
         fs.create(&file, true)?;
 
-        let res = handler.delete0(
+        let (res, _) = handler.delete0(
             Utils::req_id(),
             DeleteRequest {
                 path: file.clone(),
