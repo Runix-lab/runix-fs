@@ -1000,7 +1000,7 @@ fn adversarial_retry_replay_link_parents_block_grants_fencing_and_hash_only_stor
     assert_rpc_err_contains(&dispatch(&h_a, &free_req), "forbidden", "Free RPC blocked");
 
     // BLOCKER #1: Uncommitted block budget reservation & authorize_block isolation.
-    let fake_block_id = (f2_id << 24) | 0;
+    let fake_block_id = f2_id << 24;
     {
         let lock = env.tm.tenant_lock("alpha");
         let _g = lock.lock();
