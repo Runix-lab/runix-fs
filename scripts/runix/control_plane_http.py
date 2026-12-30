@@ -7,6 +7,7 @@ and browser account setup are deliberately incomplete; see control-plane-http.md
 import argparse
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -42,7 +43,7 @@ class ControlPlaneApp:
         '/health/live': 'GET', '/health/ready': 'GET',
     }
 
-    def __init__(self, database, seller_account, product_code, verifier, public_origin, gateway=None):
+    def __init__(self, database, seller_account, product_code, verifier, public_origin, gateway=None, *, contract_dimension=None):
         if not isinstance(verifier, AccessTokenVerifier):
             raise ValueError('Configured signature verifier required')
         origin = urlsplit(public_origin)
@@ -56,8 +57,16 @@ class ControlPlaneApp:
             raise ValueError('Fixed absolute database path required')
         if gateway is not None and (gateway.seller_account != seller_account or gateway.product_code != product_code):
             raise ValueError('Registration seller/product mismatch')
+        if contract_dimension is not None:
+            if not isinstance(contract_dimension, str) or not re.fullmatch(
+                r'[A-Za-z][A-Za-z0-9_]{1,63}', contract_dimension
+            ):
+                raise ValueError('Invalid SaaS Contract dimension name')
+            if gateway is not None and not hasattr(gateway, 'contract_entitlement'):
+                raise ValueError('ContractGateway required when contract_dimension is configured')
         self.database, self.seller_account, self.product_code = database, seller_account, product_code
         self.verifier, self.gateway = verifier, gateway
+        self.contract_dimension = contract_dimension
         self.origin, self.host, self.scheme = public_origin.rstrip('/'), origin.netloc.lower(), origin.scheme
 
     def _transport(self, environ):
@@ -142,7 +151,9 @@ class ControlPlaneApp:
                 raise HttpError(400, 'unexpected_query')
         box = MeteringOutbox(self.database, self.seller_account, self.product_code)
         try:
-            registry = RegistrationRegistry(box, self.gateway, self.verifier.issuer)
+            registry = RegistrationRegistry(
+                box, self.gateway, self.verifier.issuer, contract_dimension=self.contract_dimension
+            )
             if path == '/marketplace/register':
                 claim = registry.register(fields['x-amzn-marketplace-token'][0], now)
                 return 202, {'status': 'pending_account_binding', 'claim': claim}

@@ -7,13 +7,14 @@ import os
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import urlencode
 from wsgiref.util import setup_testing_defaults
 
 import boto3
+import jwt
 from botocore.stub import Stubber
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
@@ -31,7 +32,9 @@ from control_plane_wsgi import (
     parse_trusted_proxies,
     read_private_json_config,
 )
-from marketplace_adapter import RegistrationGateway
+from marketplace_adapter import ContractGateway, RegistrationGateway
+from marketplace_metering import MeteringOutbox
+from marketplace_registration import RegistrationRegistry
 
 ISSUER = "https://identity.example.test"
 ORIGIN = "https://fs.example.test"
@@ -356,6 +359,306 @@ class TrustedProxyMiddlewareTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+    def test_saas_contract_mode_enforces_entitlements_and_records_quantity(self):
+        cfg = self._valid_config()
+        cfg["pricing_model"] = "contract"
+        cfg["contract_dimension"] = "managed_cluster"
+
+        # Invalid pricing_model, empty/malformed contract_dimension, or payg+contract_dimension fails closed at startup
+        for bad in (
+            dict(cfg, pricing_model="invalid"),
+            dict(cfg, pricing_model="payg"),
+            dict(cfg, contract_dimension=""),
+            dict(cfg, contract_dimension="managed-cluster"),
+        ):
+            with self.assertRaises(ValueError):
+                build_wsgi_app(bad, gateway=self.gateway)
+        # Plain RegistrationGateway without contract_entitlement is rejected in contract mode
+        with self.assertRaises(ValueError):
+            build_wsgi_app(cfg, gateway=self.gateway)
+
+        entitlements = boto3.client(
+            "marketplace-entitlement",
+            region_name="us-east-1",
+            aws_access_key_id="test-only",
+            aws_secret_access_key="test-only",
+        )
+        sts = Mock()
+        sts.get_caller_identity.return_value = {"Account": SELLER}
+        contract_gw = ContractGateway(sts, self.client, entitlements, SELLER, PRODUCT)
+        app = build_wsgi_app(cfg, gateway=contract_gw)
+
+        # 1) Denied when buyer has NO active managed_cluster entitlement
+        with Stubber(self.client) as meter_stub, Stubber(entitlements) as ent_stub:
+            meter_stub.add_response("resolve_customer", PURCHASE, {"RegistrationToken": "tok-no-ent"})
+            ent_stub.add_response(
+                "get_entitlements",
+                {"Entitlements": []},
+                {
+                    "ProductCode": PRODUCT,
+                    "Filter": {
+                        "CUSTOMER_AWS_ACCOUNT_ID": [PURCHASE["CustomerAWSAccountId"]],
+                        "LICENSE_ARN": [PURCHASE["LicenseArn"]],
+                        "DIMENSION": ["managed_cluster"],
+                    },
+                    "MaxResults": 25,
+                },
+            )
+            resp = self._call(
+                app,
+                "/marketplace/register",
+                method="POST",
+                body=urlencode({"x-amzn-marketplace-token": "tok-no-ent"}).encode("utf-8"),
+                content_type="application/x-www-form-urlencoded",
+                REMOTE_ADDR="127.0.0.1",
+                HTTP_X_FORWARDED_PROTO="https",
+            )
+        self.assertEqual(resp["status"], 403)
+        self.assertEqual(json.loads(resp["raw"].decode("utf-8"))["error"], "purchase_or_organization_denied")
+
+        # 2) Accepted when buyer holds active managed_cluster entitlement (quantity=3, AWS millisecond timestamp), persisted & returned
+        future_exp = datetime.now(timezone.utc).replace(microsecond=999000) + timedelta(days=30)
+        with Stubber(self.client) as meter_stub, Stubber(entitlements) as ent_stub:
+            meter_stub.add_response("resolve_customer", PURCHASE, {"RegistrationToken": "tok-ok"})
+            ent_stub.add_response(
+                "get_entitlements",
+                {
+                    "Entitlements": [
+                        {
+                            "ProductCode": PRODUCT,
+                            "Dimension": "managed_cluster",
+                            "CustomerAWSAccountId": PURCHASE["CustomerAWSAccountId"],
+                            "LicenseArn": PURCHASE["LicenseArn"],
+                            "Value": {"IntegerValue": 3},
+                            "ExpirationDate": future_exp,
+                        }
+                    ]
+                },
+                {
+                    "ProductCode": PRODUCT,
+                    "Filter": {
+                        "CUSTOMER_AWS_ACCOUNT_ID": [PURCHASE["CustomerAWSAccountId"]],
+                        "LICENSE_ARN": [PURCHASE["LicenseArn"]],
+                        "DIMENSION": ["managed_cluster"],
+                    },
+                    "MaxResults": 25,
+                },
+            )
+            resp = self._call(
+                app,
+                "/marketplace/register",
+                method="POST",
+                body=urlencode({"x-amzn-marketplace-token": "tok-ok"}).encode("utf-8"),
+                content_type="application/x-www-form-urlencoded",
+                REMOTE_ADDR="127.0.0.1",
+                HTTP_X_FORWARDED_PROTO="https",
+            )
+        self.assertEqual(resp["status"], 202)
+        claim = json.loads(resp["raw"].decode("utf-8"))["claim"]
+
+        # Bootstrap org membership and bind via authenticated API
+        box = MeteringOutbox(self.database, SELLER, PRODUCT)
+        try:
+            reg = RegistrationRegistry(box, contract_gw, ISSUER, contract_dimension="managed_cluster")
+            reg.set_membership("org-contract", "user-1", "owner")
+        finally:
+            box.close()
+
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        bearer = jwt.encode(
+            {
+                "iss": ISSUER,
+                "sub": "user-1",
+                "aud": "runix-fs-api",
+                "client_id": "console-test",
+                "jti": "jti-contract-test-1",
+                "scope": "runix:fs",
+                "iat": now_ts,
+                "exp": now_ts + 300,
+            },
+            self.private,
+            algorithm="RS256",
+            headers={"kid": "wsgi-test-key", "typ": "at+jwt"},
+        )
+        b_resp = self._call(
+            app,
+            "/api/marketplace/bind",
+            method="POST",
+            body=json.dumps({"organization_id": "org-contract", "claim": claim}).encode("utf-8"),
+            REMOTE_ADDR="127.0.0.1",
+            HTTP_X_FORWARDED_PROTO="https",
+            HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        )
+        self.assertEqual(b_resp["status"], 200)
+        self.assertEqual(json.loads(b_resp["raw"].decode("utf-8"))["organization_id"], "org-contract")
+
+        p_resp = self._call(
+            app,
+            "/api/fs/purchases?organization_id=org-contract",
+            method="GET",
+            REMOTE_ADDR="127.0.0.1",
+            HTTP_X_FORWARDED_PROTO="https",
+            HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        )
+        self.assertEqual(p_resp["status"], 200)
+        p_payload = json.loads(p_resp["raw"].decode("utf-8"))
+        self.assertEqual(len(p_payload["purchases"]), 1)
+        self.assertEqual(p_payload["purchases"][0]["contract_dimension"], "managed_cluster")
+        self.assertEqual(p_payload["purchases"][0]["entitled_quantity"], 3)
+        self.assertIn("entitled_expires_at", p_payload["purchases"][0])
+
+        # 3) Expired contract entitlement is denied on bind() and marked entitlement_expired on list_purchases()
+        box = MeteringOutbox(self.database, SELLER, PRODUCT)
+        try:
+            with box.transaction():
+                box.db.execute(
+                    "UPDATE registration_claims SET issued = ? WHERE license = ?",
+                    (now_ts - 30, PURCHASE["LicenseArn"]),
+                )
+                box.db.execute(
+                    "UPDATE contract_entitlements SET verified_at = ?, expires_at = ? WHERE license = ?",
+                    (now_ts - 20, now_ts - 10, PURCHASE["LicenseArn"]),
+                )
+        finally:
+            box.close()
+
+        expired_bind = self._call(
+            app,
+            "/api/marketplace/bind",
+            method="POST",
+            body=json.dumps({"organization_id": "org-contract", "claim": claim}).encode("utf-8"),
+            REMOTE_ADDR="127.0.0.1",
+            HTTP_X_FORWARDED_PROTO="https",
+            HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        )
+        self.assertEqual(expired_bind["status"], 403)
+
+        p_exp = self._call(
+            app,
+            "/api/fs/purchases?organization_id=org-contract",
+            method="GET",
+            REMOTE_ADDR="127.0.0.1",
+            HTTP_X_FORWARDED_PROTO="https",
+            HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        )
+        self.assertEqual(p_exp["status"], 200)
+        exp_purchase = json.loads(p_exp["raw"].decode("utf-8"))["purchases"][0]
+        self.assertEqual(exp_purchase["state"], "entitlement_expired")
+        self.assertNotIn("entitled_quantity", exp_purchase)
+
+    def test_browser_account_app_enforces_saas_contract_entitlements(self):
+        entitlements = boto3.client(
+            "marketplace-entitlement",
+            region_name="us-east-1",
+            aws_access_key_id="test-only",
+            aws_secret_access_key="test-only",
+        )
+        sts = Mock()
+        sts.get_caller_identity.return_value = {"Account": SELLER}
+        contract_gw = ContractGateway(sts, self.client, entitlements, SELLER, PRODUCT)
+        contract_api = ControlPlaneApp(
+            self.database,
+            SELLER,
+            PRODUCT,
+            self.verifier,
+            ORIGIN,
+            contract_gw,
+            contract_dimension="managed_cluster",
+        )
+        provider = OidcProvider(
+            ISSUER,
+            "console-test",
+            ISSUER + "/authorize",
+            ISSUER + "/token",
+            ORIGIN + "/account/callback",
+        )
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        browser = BrowserAccountApp(
+            contract_api,
+            provider,
+            self.jwks,
+            CodeTokenClient(provider, "test-client-secret"),
+            clock=lambda: now,
+        )
+        wrapped = TrustedProxyMiddleware(browser)
+
+        # Browser POST /marketplace/register MUST deny buyer with no active entitlement
+        with Stubber(self.client) as meter_stub, Stubber(entitlements) as ent_stub:
+            meter_stub.add_response("resolve_customer", PURCHASE, {"RegistrationToken": "tok-browser-deny"})
+            ent_stub.add_response(
+                "get_entitlements",
+                {"Entitlements": []},
+                {
+                    "ProductCode": PRODUCT,
+                    "Filter": {
+                        "CUSTOMER_AWS_ACCOUNT_ID": [PURCHASE["CustomerAWSAccountId"]],
+                        "LICENSE_ARN": [PURCHASE["LicenseArn"]],
+                        "DIMENSION": ["managed_cluster"],
+                    },
+                    "MaxResults": 25,
+                },
+            )
+            deny_resp = self._call(
+                wrapped,
+                "/marketplace/register",
+                method="POST",
+                body=urlencode({"x-amzn-marketplace-token": "tok-browser-deny"}).encode("utf-8"),
+                content_type="application/x-www-form-urlencoded",
+                REMOTE_ADDR="127.0.0.1",
+                HTTP_X_FORWARDED_PROTO="https",
+            )
+        self.assertEqual(deny_resp["status"], 403)
+
+        # Browser POST /marketplace/register succeeds with active entitlement and persists quantity+expiry
+        future_exp = now + timedelta(days=365)
+        with Stubber(self.client) as meter_stub, Stubber(entitlements) as ent_stub:
+            meter_stub.add_response("resolve_customer", PURCHASE, {"RegistrationToken": "tok-browser-ok"})
+            ent_stub.add_response(
+                "get_entitlements",
+                {
+                    "Entitlements": [
+                        {
+                            "ProductCode": PRODUCT,
+                            "Dimension": "managed_cluster",
+                            "CustomerAWSAccountId": PURCHASE["CustomerAWSAccountId"],
+                            "LicenseArn": PURCHASE["LicenseArn"],
+                            "Value": {"IntegerValue": 2},
+                            "ExpirationDate": future_exp,
+                        }
+                    ]
+                },
+                {
+                    "ProductCode": PRODUCT,
+                    "Filter": {
+                        "CUSTOMER_AWS_ACCOUNT_ID": [PURCHASE["CustomerAWSAccountId"]],
+                        "LICENSE_ARN": [PURCHASE["LicenseArn"]],
+                        "DIMENSION": ["managed_cluster"],
+                    },
+                    "MaxResults": 25,
+                },
+            )
+            ok_resp = self._call(
+                wrapped,
+                "/marketplace/register",
+                method="POST",
+                body=urlencode({"x-amzn-marketplace-token": "tok-browser-ok"}).encode("utf-8"),
+                content_type="application/x-www-form-urlencoded",
+                REMOTE_ADDR="127.0.0.1",
+                HTTP_X_FORWARDED_PROTO="https",
+            )
+        self.assertEqual(ok_resp["status"], 303)
+        box = MeteringOutbox(self.database, SELLER, PRODUCT)
+        try:
+            row = box.db.execute(
+                "SELECT dimension, quantity, expires_at FROM contract_entitlements WHERE license=?",
+                (PURCHASE["LicenseArn"],),
+            ).fetchone()
+            self.assertEqual((row["dimension"], row["quantity"]), ("managed_cluster", 2))
+            self.assertEqual(row["expires_at"], int(future_exp.timestamp()))
+        finally:
+            box.close()
 
 
 if __name__ == "__main__":

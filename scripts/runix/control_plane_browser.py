@@ -153,7 +153,12 @@ class BrowserAccountApp:
             return self.login_page()
         box = MeteringOutbox(self.api.database, self.api.seller_account, self.api.product_code)
         try:
-            registry = RegistrationRegistry(box, self.api.gateway, self.provider.issuer)
+            registry = RegistrationRegistry(
+                box,
+                self.api.gateway,
+                self.provider.issuer,
+                contract_dimension=self.api.contract_dimension,
+            )
             sessions = BrowserSessions(box, self.provider.issuer, self.api.origin)
             flow = OidcFlow(box, self.provider, self.verifier, self.client)
             pending = digest(cookies['pending']) if 'pending' in cookies else None

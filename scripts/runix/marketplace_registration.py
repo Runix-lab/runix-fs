@@ -37,7 +37,7 @@ def subject_id(value):
 
 
 class RegistrationRegistry:
-    def __init__(self, outbox, gateway, issuer):
+    def __init__(self, outbox, gateway, issuer, *, contract_dimension=None):
         parsed = urlsplit(issuer)
         if (parsed.scheme != 'https' or not parsed.hostname or parsed.username
                 or parsed.password or parsed.query or parsed.fragment or len(issuer) > 2048):
@@ -45,7 +45,15 @@ class RegistrationRegistry:
         if gateway is not None and (gateway.product_code != outbox.product_code
                 or gateway.seller_account != outbox.seller_account):
             raise ValueError('Resolver and database seller/product differ')
+        if contract_dimension is not None:
+            if not isinstance(contract_dimension, str) or not re.fullmatch(
+                r'[A-Za-z][A-Za-z0-9_]{1,63}', contract_dimension
+            ):
+                raise ValueError('Invalid SaaS Contract dimension name')
+            if gateway is not None and not hasattr(gateway, 'contract_entitlement'):
+                raise ValueError('ContractGateway is required when contract_dimension is configured')
         self.outbox, self.gateway, self.issuer = outbox, gateway, issuer
+        self.contract_dimension = contract_dimension
         self.db = outbox.db
         with outbox.transaction():
             self.db.execute('''CREATE TABLE IF NOT EXISTS registration_settings (
@@ -66,6 +74,11 @@ class RegistrationRegistry:
                 state TEXT NOT NULL CHECK(state='pending_license_verification'))''')
             self.db.execute('''CREATE TABLE IF NOT EXISTS personal_organizations (
                 subject TEXT PRIMARY KEY, org TEXT NOT NULL UNIQUE, created INTEGER NOT NULL)''')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS contract_entitlements (
+                license TEXT PRIMARY KEY, dimension TEXT NOT NULL,
+                quantity INTEGER NOT NULL CHECK(quantity > 0),
+                verified_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL CHECK(expires_at > verified_at))''')
 
     def create_personal_organization(self, principal, now):
         """Authenticated metadata-only workspace, one per subject; no role repair."""
@@ -122,11 +135,33 @@ class RegistrationRegistry:
             raise MarketplaceUnavailable('Marketplace registration unavailable')
         # Resolve before persisting. Neither the raw token nor its hash is stored.
         purchase = self.gateway.resolve_registration(aws_token)
+        entitled = None
+        if self.contract_dimension is not None:
+            qty, expiry = self.gateway.contract_entitlement(purchase, self.contract_dimension, now)
+            # AWS GetEntitlements timestamps carry millisecond precision (.999Z); truncate
+            # conservatively downward to whole seconds so expiry is never extended.
+            expires_at = instant(expiry.replace(microsecond=0))
+            if expires_at <= current:
+                raise MarketplaceDenied('Contract entitlement already expired')
+            entitled = (qty, expires_at)
         claim = secrets.token_urlsafe(32)
         digest = hashlib.sha256(claim.encode('ascii')).hexdigest()
         with self.outbox.transaction():
             self.outbox.bind_purchase(purchase)
             self.outbox.assert_not_stopped(purchase)
+            if entitled is not None:
+                qty, expires_at = entitled
+                self.db.execute('''INSERT INTO contract_entitlements(license,dimension,quantity,verified_at,expires_at)
+                    VALUES(?,?,?,?,?)
+                    ON CONFLICT(license) DO UPDATE SET
+                        dimension=excluded.dimension,
+                        quantity=excluded.quantity,
+                        verified_at=excluded.verified_at,
+                        expires_at=excluded.expires_at
+                    WHERE excluded.verified_at > contract_entitlements.verified_at
+                       OR (excluded.verified_at = contract_entitlements.verified_at
+                           AND excluded.expires_at >= contract_entitlements.expires_at)''',
+                    (purchase.license_arn, self.contract_dimension, qty, current, expires_at))
             self.db.execute('INSERT INTO registration_claims VALUES(?,?,?,?)',
                             (digest, purchase.license_arn, current, current + ttl_seconds))
         return claim
@@ -143,6 +178,19 @@ class RegistrationRegistry:
                 raise MarketplaceDenied('Unknown or expired registration claim')
             if self.outbox.stop_info(row['license']):
                 raise MarketplaceDenied('Subscription stopped; binding denied')
+            if self.contract_dimension is not None:
+                ent = self.db.execute(
+                    'SELECT dimension, quantity, verified_at, expires_at FROM contract_entitlements WHERE license=?',
+                    (row['license'],),
+                ).fetchone()
+                if (
+                    ent is None
+                    or ent['dimension'] != self.contract_dimension
+                    or ent['quantity'] <= 0
+                    or ent['verified_at'] < row['issued']
+                    or ent['expires_at'] <= current
+                ):
+                    raise MarketplaceDenied('Active non-expired SaaS Contract entitlement required')
             existing = self.db.execute('SELECT * FROM org_purchases WHERE license=?', (row['license'],)).fetchone()
             if existing is not None and existing['org'] != org:
                 raise MarketplaceDenied('Purchase already belongs to an organization')
@@ -157,17 +205,38 @@ class RegistrationRegistry:
             return dict(intent)
 
     def list_purchases(self, principal, org, now):
+        current = instant(now)
         with self.outbox.transaction():
             self._authorize(principal, org, now)
-            rows = self.db.execute('''SELECT p.license, l.account, l.agreement, i.state
+            rows = self.db.execute('''SELECT p.license, l.account, l.agreement, i.state,
+                    e.dimension AS contract_dimension, e.quantity AS entitled_quantity,
+                    e.expires_at AS entitled_expires_at
                 FROM org_purchases p JOIN licenses l ON l.license=p.license
                 JOIN provisioning_intents i ON i.license=p.license
+                LEFT JOIN contract_entitlements e ON e.license=p.license
                 WHERE p.org=? ORDER BY p.license''', (org,)).fetchall()
             result = []
             for row in rows:
-                value = dict(row)
+                value = {
+                    'license': row['license'],
+                    'account': row['account'],
+                    'agreement': row['agreement'],
+                    'state': row['state'],
+                }
                 if self.outbox.stop_info(row['license']):
                     value['state'] = 'stopped_reconciliation'
+                elif self.contract_dimension is not None:
+                    if (
+                        row['entitled_quantity'] is not None
+                        and row['contract_dimension'] == self.contract_dimension
+                        and row['entitled_expires_at'] is not None
+                        and row['entitled_expires_at'] > current
+                    ):
+                        value['contract_dimension'] = row['contract_dimension']
+                        value['entitled_quantity'] = row['entitled_quantity']
+                        value['entitled_expires_at'] = row['entitled_expires_at']
+                    else:
+                        value['state'] = 'entitlement_expired'
                 result.append(value)
             return result
 

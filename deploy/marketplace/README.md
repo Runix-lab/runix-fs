@@ -6,7 +6,7 @@ runbook for the existing AWS Marketplace Staging SaaS product:
 - **Seller Account**: configured via `RUNIX_MARKETPLACE_SELLER_ACCOUNT`
 - **Product ID**: `prod-xw6kihs3wveu2` (override via `RUNIX_MARKETPLACE_PRODUCT_ID`)
 - **Product Code**: `m9i25gk20n1l4tvuild27fwd` (override via `RUNIX_MARKETPLACE_PRODUCT_CODE`)
-- **Pricing Model**: AWS Marketplace SaaS Subscription (`storage_gib_hour`)
+- **Pricing Model**: AWS Marketplace **SaaS Contract** (`managed_cluster`, `Types: ["Entitled"]`, `ConfigurableUpfrontPricingTerm`: `P1M` / `P12M` + Private Offers)
 - **Fulfillment URL**: `https://fs.runixcloud.io/marketplace/register`
 
 ## 1. Least-Privilege IAM Policy (Marketplace Seller Account)
@@ -24,6 +24,7 @@ with only the required Marketplace permissions:
       "Effect": "Allow",
       "Action": [
         "aws-marketplace:DescribeEntity",
+        "aws-marketplace:ListEntities",
         "aws-marketplace:ListChangeSets",
         "aws-marketplace:DescribeChangeSet",
         "aws-marketplace:StartChangeSet"
@@ -53,33 +54,64 @@ All AWS Marketplace Catalog API operations run strictly in `us-east-1`.
 ```bash
 export RUNIX_MARKETPLACE_SELLER_ACCOUNT="<12_DIGIT_SELLER_ACCOUNT_ID>"
 
-# 1) Read-only inspect existing Staging product prod-xw6kihs3wveu2
+# 1) Read-only inspect existing Staging product prod-xw6kihs3wveu2, existing DeliveryOptions/Dimensions/Targeting, and linked Offer ID
 python3 scripts/runix/marketplace_submit.py --inspect
 
-# 2) Build and review ChangeSet JSON + Offer pricing draft locally (no AWS mutation)
+# 2) Build and review SaaS Contract ChangeSet JSON + Offer@1.0 pricing draft locally (no AWS mutation)
 python3 scripts/runix/marketplace_submit.py \
   --build-changeset \
   --fulfillment-url https://fs.runixcloud.io/marketplace/register \
-  --price-per-gib-hour <APPROVED_USD_RATE> \
-  --test-account <TEST_BUYER_ACCOUNT_ID>
+  --contract-price P1M=2500.00 \
+  --contract-price P12M=24000.00 \
+  --test-account <SEPARATE_TEST_BUYER_ACCOUNT_ID>
 
-# 3) Submit SaaSProduct@1.0 metadata/delivery/dimension/targeting ChangeSet
-#    (omit --price-per-gib-hour here; --apply refuses to silently drop OfferPricingDraft)
+# 3) Submit SaaSProduct@1.0 metadata/AddDeliveryOptions/AddDimensions(Entitled)/targeting ChangeSet
+#    (omit --contract-price here; --apply refuses to silently drop OfferPricingDraft;
+#     if --inspect shows an existing delivery option or dimension, pass
+#     --delivery-change-type UpdateDeliveryOptions --delivery-option-id do-...
+#     and/or --dimension-change-type UpdateDimensions)
 python3 scripts/runix/marketplace_submit.py \
   --apply \
   --fulfillment-url https://fs.runixcloud.io/marketplace/register \
-  --test-account <TEST_BUYER_ACCOUNT_ID> \
+  --test-account <SEPARATE_TEST_BUYER_ACCOUNT_ID> \
   --confirm-product-id prod-xw6kihs3wveu2 \
   --approved-by-owner
+# WAIT for DescribeChangeSet(change_set_id) == SUCCEEDED before proceeding!
 
-# 4) Configure the approved non-zero USD rate on the linked Offer entity in
-#    AWS Marketplace Management Portal / Offer API before moving to Limited.
+# 4) Preview & submit Offer@1.0 ConfigurableUpfrontPricingTerm (with AWS Constraints: Allowed)
+#    on the linked Public Offer ID (explicit --contract-price is required; verifies Offer ProductId
+#    and blocks overwriting Private Offers unless --allow-private-offer is passed)
+python3 scripts/runix/marketplace_submit.py \
+  --build-offer-changeset \
+  --offer-id <OFFER_ID_FROM_INSPECT> \
+  --contract-price P1M=2500.00 \
+  --contract-price P12M=24000.00
+
+python3 scripts/runix/marketplace_submit.py \
+  --apply-offer \
+  --product-id prod-xw6kihs3wveu2 \
+  --offer-id <OFFER_ID_FROM_INSPECT> \
+  --contract-price P1M=2500.00 \
+  --contract-price P12M=24000.00 \
+  --confirm-offer-id <OFFER_ID_FROM_INSPECT> \
+  --approved-by-owner
+# WAIT for DescribeChangeSet == SUCCEEDED, then re-run --inspect to verify live Offer terms!
+
+# 5) Generate Draft -> Limited (ReleaseProduct) and Limited -> Public (UpdateVisibility) payloads:
+python3 scripts/runix/marketplace_submit.py --build-visibility-changeset Limited
+python3 scripts/runix/marketplace_submit.py --build-visibility-changeset Public
+# IMPORTANT: In Limited visibility, NEVER test-purchase the $2,500 Public Offer (SaaS Contracts
+# are prepaid and NOT self-cancellable). Instead create a $0.01/$1.00 Private Offer targeted to
+# a separate test buyer AWS account, verify ResolveCustomer + GetEntitlements(managed_cluster),
+# then promote Limited -> Public so buyers can search it in the AWS Marketplace catalog.
 ```
 
 > **AWS Pricing Lock Warning**: AWS Marketplace permanently locks the pricing
 > model once a listing transitions to `Limited`, and all-zero pricing converts
-> the listing to `Free`. Always verify the approved non-zero rate and test buyer
-> account before applying Limited visibility.
+> the listing to `Free`. Always verify `DescribeChangeSet == SUCCEEDED`,
+> `Types: ["Entitled"]`, `PricingModel: "Contract"`, `Constraints: Allowed`,
+> and non-zero `P1M`/`P12M` USD contract rates on the live Offer before running
+> `ReleaseProduct`.
 
 ## 3. Production Host Topologies & Secret Isolation Checklist
 
@@ -154,9 +186,17 @@ without dedicating an idle storage VM:
    `source: ["aws.agreement-marketplace"]` routed to a private SQS queue with
    DLQ, feeding `marketplace_lifecycle.py` and `marketplace_runixfs_driver.py`
    `reconcile_revocations()`.
-6. Schedule an hourly metering timer calling `sample_and_meter()` and
-   `MeteringOutbox.send_batch()` (`BatchMeterUsage`), and monitor
-   `metering_manual_reconciliation` for any outage gaps or expired windows.
+6. In `config.json`, set `"pricing_model": "contract"` and
+   `"contract_dimension": "managed_cluster"` so `control_plane_wsgi.py`
+   instantiates `ContractGateway` and enforces live
+   `marketplace-entitlement:GetEntitlements` (`ContractGateway.contract_entitlement()`)
+   during `POST /marketplace/register` (both API and browser flows), persists
+   `(dimension, quantity, verified_at, expires_at)` in `contract_entitlements`,
+   and enforces non-expired entitlement validity during `POST /api/marketplace/bind`,
+   `POST /account/bind`, and `GET /api/fs/purchases` (omitting `entitled_quantity`
+   once stopped or expired). Do NOT enable the PAYG `MeteringOutbox` timer on a
+   pure Contract listing unless an `ExternallyMetered` overage dimension is
+   added later.
 
 ## 4. Backup, Restore & Rollback
 

@@ -28,7 +28,7 @@ import boto3
 
 from control_plane_auth import AccessTokenVerifier
 from control_plane_http import ControlPlaneApp, QuietRequestHandler, reject_constant, unique_object
-from marketplace_adapter import MarketplaceDenied, MarketplaceUnavailable, RegistrationGateway
+from marketplace_adapter import ContractGateway, MarketplaceDenied, MarketplaceUnavailable, RegistrationGateway
 
 DEFAULT_TRUSTED_PROXIES = ("127.0.0.1/32", "::1/128")
 MAX_TRUSTED_PROXIES = 16
@@ -53,7 +53,9 @@ REQUIRED_CONFIG_KEYS = frozenset({
     "jwks",
     "public_origin",
 })
-OPTIONAL_CONFIG_KEYS = frozenset({"browser", "trusted_proxies"})
+OPTIONAL_CONFIG_KEYS = frozenset({"browser", "trusted_proxies", "pricing_model", "contract_dimension"})
+ALLOWED_PRICING_MODELS = frozenset({"contract", "payg"})
+DEFAULT_CONTRACT_DIMENSION = "managed_cluster"
 IPV4_MAPPED_PREFIX = ipaddress.IPv6Network("::ffff:0:0/96")
 
 
@@ -173,14 +175,33 @@ def build_wsgi_app(config, gateway=None):
         config["client_ids"],
         config["jwks"],
     )
+    pricing_model = config.get("pricing_model")
+    has_contract_dim = "contract_dimension" in config
+    contract_dimension = config.get("contract_dimension")
+    if pricing_model is not None and pricing_model not in ALLOWED_PRICING_MODELS:
+        raise ValueError(f"Unsupported pricing_model {pricing_model!r}")
+    if pricing_model == "payg" and has_contract_dim:
+        raise ValueError("contract_dimension is forbidden when pricing_model is 'payg'")
+    if has_contract_dim:
+        if not isinstance(contract_dimension, str) or not contract_dimension:
+            raise ValueError("contract_dimension must be a non-empty dimension API name")
+    elif pricing_model == "contract":
+        contract_dimension = DEFAULT_CONTRACT_DIMENSION
     if gateway is None:
         for name in ("botocore", "boto3", "urllib3"):
             logging.getLogger(name).setLevel(logging.WARNING)
-        gateway = RegistrationGateway.from_session(
-            boto3.Session(),
-            config["seller_account"],
-            config["product_code"],
-        )
+        if contract_dimension is not None:
+            gateway = ContractGateway.from_session(
+                boto3.Session(),
+                config["seller_account"],
+                config["product_code"],
+            )
+        else:
+            gateway = RegistrationGateway.from_session(
+                boto3.Session(),
+                config["seller_account"],
+                config["product_code"],
+            )
     api = ControlPlaneApp(
         config["database"],
         config["seller_account"],
@@ -188,6 +209,7 @@ def build_wsgi_app(config, gateway=None):
         verifier,
         config["public_origin"],
         gateway,
+        contract_dimension=contract_dimension,
     )
     app = api
     if "browser" in config:

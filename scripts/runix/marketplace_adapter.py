@@ -115,7 +115,8 @@ class ContractGateway(RegistrationGateway):
         super().__init__(sts, metering, seller_account, product_code)
         self.entitlements = entitlements
 
-    def contract_quantity(self, purchase, dimension, now):
+    def contract_entitlement(self, purchase, dimension, now):
+        """Return (quantity, expiration_datetime) for a verified active SaaS Contract entitlement."""
         validate_purchase(purchase, self.product_code)
         if not isinstance(dimension, str) or not re.fullmatch(r"[A-Za-z0-9_]+", dimension):
             raise ValueError("A dimension API name is required")
@@ -131,7 +132,7 @@ class ContractGateway(RegistrationGateway):
             "MaxResults": 25,
         }
         seen_tokens = set()
-        quantity = None
+        found = None
         for _page_number in range(100):
             page = self._call(self.entitlements.get_entitlements, **parameters)
             for entitlement in page.get("Entitlements", []):
@@ -156,17 +157,20 @@ class ContractGateway(RegistrationGateway):
                     or expiry.tzinfo is None
                     or expiry.utcoffset() is None
                     or expiry <= now
-                    or quantity is not None
+                    or found is not None
                 ):
                     raise MarketplaceDenied("Invalid, expired or ambiguous entitlement")
-                quantity = amount
+                found = (amount, expiry)
             next_token = page.get("NextToken")
             if not next_token:
-                if quantity is None:
+                if found is None:
                     raise MarketplaceDenied("No active Contract entitlement")
-                return quantity
+                return found
             if next_token in seen_tokens:
                 raise MarketplaceUnavailable("Entitlement pagination did not advance")
             seen_tokens.add(next_token)
             parameters["NextToken"] = next_token
         raise MarketplaceUnavailable("Entitlement pagination exceeded safety limit")
+
+    def contract_quantity(self, purchase, dimension, now):
+        return self.contract_entitlement(purchase, dimension, now)[0]

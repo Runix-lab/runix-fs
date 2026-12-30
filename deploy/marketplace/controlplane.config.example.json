@@ -2,6 +2,8 @@
   "database": "/var/lib/runixfs-cp/marketplace.db",
   "seller_account": "000000000000",
   "product_code": "m9i25gk20n1l4tvuild27fwd",
+  "pricing_model": "contract",
+  "contract_dimension": "managed_cluster",
   "issuer": "https://identity.runixcloud.io",
   "audience": "runix-fs-api",
   "client_ids": ["runix-fs-console"],
