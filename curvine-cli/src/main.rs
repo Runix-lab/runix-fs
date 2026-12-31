@@ -15,28 +15,28 @@
 // cmds::bench::execute monomorphizes deep UnifiedFileSystem async types.
 #![recursion_limit = "256"]
 
-mod alloc;
 mod cmds;
 mod commands;
+mod upgrade;
 mod util;
 
 use clap::{error::ErrorKind, CommandFactory, Parser};
 use commands::Commands;
+use curvine_build_info::version;
 use curvine_config::{ClusterConf, ConfigLoader};
 use curvine_core_error::{err_box, CommonResult};
-use curvine_job_client::JobMasterClient;
-use curvine_job_client::TransferClient;
 use curvine_net::net::InetAddr;
 use curvine_runtime::common::{Logger, Utils};
 use curvine_runtime::runtime::RpcRuntime;
-use curvine_sys::version;
+use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::UnifiedFileSystem;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(
     author,
-    version = env!("CARGO_PKG_VERSION"),
+    version = version::full_version(),
     about,
     long_about = None
 )]
@@ -140,8 +140,40 @@ impl CurvineArgs {
     }
 }
 
-fn main() -> CommonResult<()> {
-    let args = CurvineArgs::parse();
+fn main() -> ExitCode {
+    // Print a failure once, in Display form. Returning the error from `main`
+    // would make `Result`'s `Termination` impl print it again with `Debug`.
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Name users type for the CLI: `build/bin/cv` wraps the `curvine-cli` binary.
+const COMPLETION_BIN_NAME: &str = "cv";
+
+/// Write the completion script for `shell` to `out`.
+fn write_completion(shell: clap_complete::Shell, out: &mut dyn std::io::Write) {
+    let mut cmd = CurvineArgs::command();
+    clap_complete::generate(shell, &mut cmd, COMPLETION_BIN_NAME, out);
+}
+
+fn prepare_cli_conf(mut conf: ClusterConf) -> ClusterConf {
+    // CLI invocations are one-shot processes that exit once their command
+    // finishes; disabling client session heartbeats prevents an immediate
+    // initial ClientHeartbeat RPC from racing with exit and logging resets on
+    // the master or registering transient client sessions.
+    conf.client.heartbeat_interval_ms = 0;
+    conf
+}
+
+fn run() -> CommonResult<()> {
+    // Mutable so the offline subcommand can be taken out before any client is
+    // built.
+    let mut args = CurvineArgs::parse();
     if args.version_json {
         let json = match version::component_version_json("cli") {
             Ok(json) => json,
@@ -161,84 +193,68 @@ fn main() -> CommonResult<()> {
 
     Utils::set_panic_exit_hook();
 
+    // Offline maintenance talks to files, not to the cluster, so it runs before
+    // any UnifiedFileSystem is created. Taking the command here is safe: the
+    // matching branch returns and leaves the fall-through path untouched.
+    if matches!(&args.command, Some(Commands::MetaUpgrade(_))) {
+        if let Some(Commands::MetaUpgrade(command)) = args.command.take() {
+            return command.execute(args.conf.as_deref());
+        }
+    }
+
+    if let Some(Commands::Completion { shell }) = args.command {
+        write_completion(shell, &mut std::io::stdout());
+        return Ok(());
+    }
+
     if matches!(args.command, Some(Commands::Version)) {
-        println!("curvine-cli {}", env!("CARGO_PKG_VERSION"));
+        // Same string as `--version`: the release version plus the commit this
+        // binary was built from. Never `env!("CARGO_PKG_VERSION")`, which
+        // ignores BUILD_VERSION and reports the stale Cargo workspace number.
+        println!("curvine-cli {}", version::full_version());
         return Ok(());
     }
 
     let enable_default_discovery = matches!(args.command, Some(Commands::Bench(_)));
     let conf_load = args.get_conf_with_source(enable_default_discovery)?;
-    let conf = conf_load.conf;
+    let conf = prepare_cli_conf(conf_load.conf);
     let conf_source = conf_load.source;
     Logger::init(conf.cli.log.clone());
 
     let rt = Arc::new(conf.client_rpc_conf().create_runtime());
     let curvine_fs = UnifiedFileSystem::with_rt(conf.clone(), rt.clone())?;
     let fs_client = curvine_fs.fs_client();
-    let load_client = JobMasterClient::new(fs_client.clone());
-    let transfer_client = if conf.transfer.enabled {
-        Some(TransferClient::with_rt(&conf, rt.clone())?)
-    } else {
-        None
-    };
+    let transfer_client = TransferClient::with_rt(&conf, rt.clone())?;
 
     rt.block_on(async move {
-        let result = match args.command {
+        match args.command {
             Some(Commands::Bench(cmd)) => cmd.execute(curvine_fs, conf_source.clone()).await,
             Some(Commands::Fs(cmd)) => cmd.execute(curvine_fs).await,
             Some(Commands::Fsck(cmd)) => cmd.execute(fs_client).await,
             Some(Commands::Report(cmd)) => cmd.execute(curvine_fs).await,
-            Some(Commands::Load(cmd)) => match transfer_client.clone() {
-                Some(transfer_client) => cmd.execute_transfer(curvine_fs.clone(), transfer_client).await,
-                None => cmd.execute_legacy(load_client.clone()).await,
-            },
-            Some(Commands::Export(cmd)) => match transfer_client.clone() {
-                Some(transfer_client) => cmd.execute_transfer(curvine_fs.clone(), transfer_client).await,
-                None => cmd.execute_legacy(load_client.clone()).await,
-            },
-            Some(Commands::LoadStatus(cmd)) => match transfer_client.clone() {
-                Some(transfer_client) => cmd.execute_transfer_only(transfer_client).await,
-                None => cmd.execute(load_client.clone()).await,
-            },
+            Some(Commands::Load(cmd)) => {
+                cmd.execute_transfer(curvine_fs.clone(), transfer_client.clone())
+                    .await
+            }
+            Some(Commands::Export(cmd)) => {
+                cmd.execute_transfer(curvine_fs.clone(), transfer_client.clone())
+                    .await
+            }
             Some(Commands::TransferStatus(cmd)) => {
-                let Some(transfer_client) = transfer_client.clone() else {
-                    return err_box!(
-                        "transfer-status requires transfer.enabled=true and a running transfer service"
-                    );
-                };
-                cmd.execute_transfer_only(transfer_client).await
+                cmd.execute_transfer_only(transfer_client.clone()).await
             }
-            Some(Commands::CancelLoad(cmd)) => match transfer_client.clone() {
-                Some(transfer_client) => cmd.execute_transfer_only(transfer_client).await,
-                None => cmd.execute(load_client.clone()).await,
-            },
             Some(Commands::CancelTransfer(cmd)) => {
-                let Some(transfer_client) = transfer_client.clone() else {
-                    return err_box!(
-                        "cancel-transfer requires transfer.enabled=true and a running transfer service"
-                    );
-                };
-                cmd.execute_transfer_only(transfer_client).await
+                cmd.execute_transfer_only(transfer_client.clone()).await
             }
-            Some(Commands::Transfer(cmd)) => {
-                let Some(transfer_client) = transfer_client.clone() else {
-                    return err_box!(
-                        "transfer requires transfer.enabled=true and a running transfer service"
-                    );
-                };
-                cmd.execute(transfer_client).await
-            }
-            Some(Commands::Mount(cmd)) => cmd.execute(curvine_fs).await,
+            Some(Commands::Transfer(cmd)) => cmd.execute(transfer_client.clone()).await,
+            Some(Commands::Mount(cmd)) => cmd.execute(curvine_fs, transfer_client.clone()).await,
             Some(Commands::UnMount(cmd)) => cmd.execute(fs_client).await,
             Some(Commands::Node(cmd)) => cmd.execute(fs_client, conf.clone()).await,
-            Some(Commands::Version) | None => Ok(()),
-        };
-
-        if let Err(e) = &result {
-            eprintln!("Error: {}", e);
+            Some(Commands::Snapshot(cmd)) => cmd.execute(fs_client).await,
+            // Handled before the client is created.
+            Some(Commands::MetaUpgrade(_)) => Ok(()),
+            Some(Commands::Version) | Some(Commands::Completion { .. }) | None => Ok(()),
         }
-
-        result
     })
 }
 
@@ -300,6 +316,19 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_create_subcommand_is_available() {
+        let args = CurvineArgs::try_parse_from(["curvine", "snapshot", "create"])
+            .expect("snapshot create should parse");
+
+        assert!(matches!(args.command, Some(Commands::Snapshot(_))));
+
+        let args = CurvineArgs::try_parse_from(["curvine", "snapshot", "create", "--force"])
+            .expect("snapshot create --force should parse");
+
+        assert!(matches!(args.command, Some(Commands::Snapshot(_))));
+    }
+
+    #[test]
     fn version_json_does_not_require_subcommand() {
         let args = CurvineArgs::try_parse_from(["curvine", "--version-json"])
             .expect("version json should parse without subcommand");
@@ -314,6 +343,39 @@ mod tests {
             .expect("bare invocation should parse so main can emit MissingSubcommand");
 
         assert!(args.command.is_none());
+    }
+
+    #[test]
+    fn completion_subcommand_parses_every_shell() {
+        for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+            let args = CurvineArgs::try_parse_from(["curvine", "completion", shell])
+                .unwrap_or_else(|e| panic!("completion {shell} should parse: {e}"));
+            assert!(matches!(args.command, Some(Commands::Completion { .. })));
+        }
+        assert!(CurvineArgs::try_parse_from(["curvine", "completion", "tcsh"]).is_err());
+        assert!(CurvineArgs::try_parse_from(["curvine", "completion"]).is_err());
+    }
+
+    #[test]
+    fn completion_scripts_generate_for_every_shell() {
+        use clap::ValueEnum;
+        for shell in clap_complete::Shell::value_variants() {
+            let mut out = Vec::new();
+            write_completion(*shell, &mut out);
+            let script = String::from_utf8(out).expect("completion script is UTF-8");
+            assert!(!script.is_empty(), "{shell} script is empty");
+            // Match whole words so sibling names such as `fsck` and `umount`
+            // cannot satisfy the checks for `fs` and `mount`.
+            let words: std::collections::HashSet<&str> =
+                script.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            assert!(words.contains("cv"), "{shell} script does not mention cv");
+            for sub in ["fs", "report", "mount", "completion"] {
+                assert!(
+                    words.contains(sub),
+                    "{shell} script misses subcommand {sub}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -332,5 +394,13 @@ mod tests {
         .expect("mount config should use -c while cluster config uses --conf");
 
         assert!(matches!(args.command, Some(Commands::Mount(_))));
+    }
+
+    #[test]
+    fn cli_conf_disables_client_heartbeat() {
+        let mut conf = ClusterConf::default();
+        assert!(conf.client.heartbeat_interval_ms > 0);
+        conf = prepare_cli_conf(conf);
+        assert_eq!(conf.client.heartbeat_interval_ms, 0);
     }
 }

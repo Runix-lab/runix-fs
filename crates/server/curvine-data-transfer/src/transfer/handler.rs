@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use curvine_error::FsError;
-use curvine_error::FsResult;
+// Modification notice: Runix Lab enforced role-based denial for Tenant
+// callers on standalone Transfer RPC endpoints, 2026-12-23.
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
-use curvine_model::TransferState;
+use curvine_model::{TransferState, TransferTaskCounts};
+use curvine_net::net::{AuthIdentity, AuthRole};
 use curvine_proto::{
     CancelTransferRequest, CancelTransferResponse, GetTransferStatusRequest,
     GetTransferStatusResponse, ListTransferTenantsRequest, ListTransfersRequest,
@@ -29,6 +31,7 @@ use crate::transfer::{progress_to_proto, task_summary_to_proto, TransferService,
 
 pub struct TransferHandler<S> {
     service: TransferService<S>,
+    auth_identity: Option<AuthIdentity>,
 }
 
 impl<S> TransferHandler<S>
@@ -36,7 +39,17 @@ where
     S: TransferStore,
 {
     pub fn new(service: TransferService<S>) -> Self {
-        Self { service }
+        Self {
+            service,
+            auth_identity: None,
+        }
+    }
+
+    pub fn with_auth(service: TransferService<S>, auth_identity: Option<AuthIdentity>) -> Self {
+        Self {
+            service,
+            auth_identity,
+        }
     }
 
     fn submit_transfer(&self, msg: &Message) -> FsResult<Message> {
@@ -52,9 +65,19 @@ where
 
     fn get_transfer_status(&self, msg: &Message) -> FsResult<Message> {
         let req: GetTransferStatusRequest = msg.parse_header()?;
-        let (job, task_summary, tasks, next_page_token) =
+        let (job, task_summary, tasks, next_page_token) = if req.include_tasks.unwrap_or(true) {
             self.service
-                .get_transfer_status(&req.job_id, req.page_size, req.page_token)?;
+                .get_transfer_status(&req.job_id, req.page_size, req.page_token)?
+        } else {
+            // Status-only poll: the job summary is enough; skip listing and
+            // sorting every task.
+            (
+                self.service.get_transfer_metadata(&req.job_id)?,
+                TransferTaskCounts::default(),
+                Vec::new(),
+                None,
+            )
+        };
         let response = GetTransferStatusResponse {
             job_id: job.job_id,
             run_id: job.run_id,
@@ -73,7 +96,10 @@ where
             lease_epoch: Some(job.lease_epoch),
             lease_expire_at: Some(job.lease_expire_at),
             cv_metadata_epoch: job.cv_metadata_epoch,
-            task_summary: Some(task_summary_to_proto(task_summary)),
+            task_summary: req
+                .include_tasks
+                .unwrap_or(true)
+                .then(|| task_summary_to_proto(task_summary)),
         };
         Ok(Builder::success(msg).proto_header(response).build())
     }
@@ -155,8 +181,20 @@ where
     type Error = FsError;
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
+        if let Some(identity) = &self.auth_identity {
+            if identity.role == AuthRole::Tenant {
+                return Err(FsError::io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transfer RPC is forbidden for tenant callers",
+                )));
+            }
+        }
         match RpcCode::from(msg.code()) {
             RpcCode::SubmitTransfer => self.submit_transfer(msg),
+            RpcCode::SubmitLoadHints => {
+                let response = self.service.submit_load_hints(msg.parse_header()?)?;
+                Ok(Builder::success(msg).proto_header(response).build())
+            }
             RpcCode::GetTransferStatus => self.get_transfer_status(msg),
             RpcCode::RetryTransfer => self.retry_transfer(msg),
             RpcCode::ListTransfers => self.list_transfers(msg),

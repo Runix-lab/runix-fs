@@ -64,6 +64,14 @@ impl LibFilesystem {
             .block_on(async { self.inner().delete(&path, recursive).await })
     }
 
+    /// Deletes without waiting for the master to reclaim the entry; the returned
+    /// counts are zero because the purge has not run yet.
+    pub fn delete_async(&self, path: impl AsRef<str>, recursive: bool) -> FsResult<DeleteResult> {
+        let path = Path::from_str(path)?;
+        self.rt()
+            .block_on(async { self.inner().delete_async(&path, recursive).await })
+    }
+
     pub fn get_status(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
         let path = Path::from_str(path)?;
         self.rt()
@@ -82,6 +90,26 @@ impl LibFilesystem {
         let path = Path::from_str(path)?;
         self.rt()
             .block_on(async { self.inner().list_status_bytes(&path).await })
+    }
+
+    /// Deprecated: use [`Self::glob_entries`] for Hadoop `globStatus`
+    /// semantics. This keeps the previous `glob_status` behavior for downstream
+    /// Rust callers, where a literal directory expands to its children.
+    #[deprecated(note = "use glob_entries: a literal path should yield its own status")]
+    pub fn glob_status(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+        let path = Path::from_str(path)?;
+        self.rt()
+            .block_on(async { self.inner().glob_status_bytes(&path).await })
+    }
+
+    /// Expands a glob pattern server-side and returns the matched entries
+    /// themselves as serialized `ListStatusResponse` bytes (the `list_status`
+    /// shape). A literal path yields that path's own status, not its children
+    /// (Hadoop's `globStatus` contract).
+    pub fn glob_entries(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+        let path = Path::from_str(path)?;
+        self.rt()
+            .block_on(async { self.inner().glob_entries_bytes(&path).await })
     }
 
     pub fn open(&self, path: impl AsRef<str>) -> FsResult<LibFsReader> {
@@ -109,6 +137,19 @@ impl LibFilesystem {
         let writer = self
             .rt()
             .block_on(async { self.inner().append(&path).await })?;
+        Ok(LibFsWriter::new(
+            self.rt().clone(),
+            writer,
+            self.inner().conf(),
+        ))
+    }
+
+    /// Like [`Self::append`], but a missing file is an error instead of being created.
+    pub fn append_existing(&self, path: impl AsRef<str>) -> FsResult<LibFsWriter> {
+        let path = Path::from_str(path)?;
+        let writer = self
+            .rt()
+            .block_on(async { self.inner().append_existing(&path).await })?;
         Ok(LibFsWriter::new(
             self.rt().clone(),
             writer,

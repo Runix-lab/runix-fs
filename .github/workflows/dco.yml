@@ -1,0 +1,111 @@
+# Check that every commit in a pull request carries a Developer Certificate
+# of Origin sign-off (https://developercertificate.org/, see the DCO file).
+# The workflow only reads commit metadata through the API; it never checks
+# out or runs code from the PR.
+name: DCO
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  dco:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check Signed-off-by trailers
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const total = pr.commits;
+
+            let commits = [];
+            if (total <= 250) {
+              commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+            }
+
+            // GitHub's pulls.listCommits caps at 250 commits, and downstream fork sync
+            // PRs merge large upstream histories whose historical squash commits use
+            // GitHub noreply author emails. When a PR exceeds 250 commits or contains
+            // merge commits, verify every first-parent commit back to the merge base
+            // via the Git API (still zero checkout of untrusted PR code).
+            const hasMerge = commits.some((c) => c.parents && c.parents.length > 1);
+            if (commits.length !== total || hasMerge) {
+              const cmp = await github.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead: `${pr.base.sha}...${pr.head.sha}`,
+                per_page: 1,
+              });
+              const stopSha = cmp.data.merge_base_commit.sha;
+              core.info(`Verifying first-parent commits from ${pr.head.sha.slice(0, 8)} to merge-base ${stopSha.slice(0, 8)} (PR total: ${total})`);
+
+              const firstParent = [];
+              let cur = pr.head.sha;
+              const maxHops = 250;
+              while (cur && cur !== stopSha) {
+                if (firstParent.length >= maxHops) {
+                  core.setFailed(
+                    `Exceeded ${maxHops} first-parent commits before reaching merge-base ${stopSha.slice(0, 8)}. ` +
+                    'Split the pull request so every first-parent commit can be checked.'
+                  );
+                  return;
+                }
+                const { data } = await github.rest.repos.getCommit({ owner, repo, ref: cur });
+                firstParent.push(data);
+                cur = data.parents && data.parents.length > 0 ? data.parents[0].sha : null;
+              }
+              if (cur !== stopSha) {
+                core.setFailed(`Reached root before merge-base ${stopSha.slice(0, 8)}; cannot verify DCO.`);
+                return;
+              }
+              commits = firstParent;
+            }
+
+            const signoff = /^Signed-off-by: (.+) <([^<>]+)>\s*$/gim;
+            const failures = [];
+            for (const c of commits) {
+              const sha = c.sha.slice(0, 8);
+              if (c.parents.length > 1) {
+                core.info(`${sha}: merge commit, skipped`);
+                continue;
+              }
+              if (c.author && c.author.type === 'Bot') {
+                core.info(`${sha}: bot commit, skipped`);
+                continue;
+              }
+              const author = c.commit.author;
+              const emails = [...c.commit.message.matchAll(signoff)].map((m) => m[2].toLowerCase());
+              if (emails.includes(author.email.toLowerCase())) {
+                core.info(`${sha}: signed off by ${author.email}`);
+              } else if (emails.length > 0) {
+                failures.push(`${sha}: Signed-off-by (${emails.join(', ')}) does not match the author email ${author.email}`);
+              } else {
+                failures.push(`${sha}: no Signed-off-by trailer`);
+              }
+            }
+
+            if (failures.length > 0) {
+              core.setFailed([
+                'Some commits are missing a DCO sign-off:',
+                ...failures.map((f) => `  - ${f}`),
+                '',
+                'Sign off by committing with `git commit -s`. To fix existing commits on your branch:',
+                '  git rebase --signoff origin/main',
+                '  git push --force-with-lease',
+                'See the "Sign Your Commits" section of CONTRIBUTING.md.',
+              ].join('\n'));
+            } else {
+              core.info(`All ${commits.length} commits are signed off.`);
+            }

@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported BlockAuthorizer for Worker
+// tenant block authorization, 2026-12-23.
 mod worker_handler;
-pub use self::worker_handler::{ConnectionPeer, WorkerHandler};
+pub use self::worker_handler::{BlockAuthorizer, ConnectionPeer, WorkerHandler};
 
 mod write_handler;
 pub use self::write_handler::WriteHandler;
@@ -32,3 +34,6 @@ pub use self::block_handler::BlockHandler;
 
 mod router_handler;
 pub use self::router_handler::WorkerRouterHandler;
+
+#[cfg(test)]
+mod worker_connection_lifecycle_tests;

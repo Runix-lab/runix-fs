@@ -25,7 +25,6 @@ use curvine_fs_api::{StateReader, StateWriter};
 use curvine_model::{FileStatus, SetAttrOpts};
 use curvine_runtime::common::{FastHashMap, LocalTime};
 use curvine_runtime::sync::AtomicCounter;
-use log::info;
 use std::collections::hash_map::Iter;
 
 /// Snapshot of dentry state before `unlink`, used to roll back local mutations when
@@ -109,13 +108,8 @@ impl DirTree {
         }
     }
 
-    pub fn lookup_valid_inode_mut(
-        &mut self,
-        ino: u64,
-        name: Option<&str>,
-        ttl: u64,
-    ) -> Option<&mut Inode> {
-        let inode = self.get_inode_mut(ino, name)?;
+    pub fn lookup_valid_inode(&self, ino: u64, name: Option<&str>, ttl: u64) -> Option<&Inode> {
+        let inode = self.get_inode(ino, name)?;
         if !inode.cache_valid(ttl) {
             return None;
         }
@@ -215,6 +209,12 @@ impl DirTree {
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
+        // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
+        // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
+        // failure after that bump would leave a kernel ref for a dirent the kernel never
+        // receives, i.e. one it never sends a FORGET for. Checking here also leaves the rest of
+        // this function infallible, so a failed lookup does not mutate the tree at all.
+        self.get_dir_mut_check(parent)?;
 
         let ino = match self.get_inode_mut(parent, Some(name)) {
             Some(inode) => {
@@ -284,6 +284,69 @@ impl DirTree {
         self.get_inode_mut_check(ino, None)
     }
 
+    /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
+    ///
+    /// Used after unlink/rename removed one of several hard-link names: the
+    /// canonical path must not keep naming the removed entry, or the next
+    /// backend status refresh resolves a different file (or ENOENT).
+    fn repoint_to_surviving_link(&mut self, ino: u64) -> bool {
+        let replacement = self.inodes.iter().find_map(|(parent_ino, parent_inode)| {
+            parent_inode.dir.as_ref().and_then(|entry| {
+                entry.children.iter().find_map(|(child_name, child_ino)| {
+                    (*child_ino == ino).then(|| (*parent_ino, child_name.clone()))
+                })
+            })
+        });
+        if let Some((new_parent, new_name)) = replacement {
+            if let Some(inode) = self.get_inode_mut(ino, None) {
+                inode.parent = new_parent;
+                inode.name = new_name;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Read-only validation for one `lookup`, used by batched callers.
+    ///
+    /// Mirrors the fallible checks of `lookup` without mutating inode state,
+    /// dentry mappings or lookup counters. Returns the status a subsequent
+    /// `lookup` would report (a dirty inode keeps its local status).
+    pub fn preview_lookup_status(
+        &self,
+        parent: u64,
+        name: &str,
+        status: &FileStatus,
+    ) -> FuseResult<FileStatus> {
+        Self::validate_backend_id(status.id)?;
+        self.get_dir_check(parent)?;
+
+        let existing_ino = self.get_ino(parent, Some(name)).or_else(|| {
+            if status.id > FUSE_ROOT_ID as i64 {
+                self.get_inode(status.id as u64, None)
+                    .map(|inode| inode.ino)
+            } else {
+                None
+            }
+        });
+
+        if let Some(ino) = existing_ino {
+            let inode = self.get_inode_check(ino, None)?;
+            if inode.is_deleted() {
+                return err_fuse!(
+                    libc::ENOENT,
+                    "inode {} marked for deletion, suppress lookup revive",
+                    inode.ino
+                );
+            }
+            if inode.is_dirty() {
+                return Ok(inode.status.clone());
+            }
+        }
+
+        Ok(status.clone())
+    }
+
     pub fn unlink(
         &mut self,
         parent: u64,
@@ -322,19 +385,7 @@ impl DirTree {
         // was removed, repoint it at one of the surviving hard-link names.
         let mut repointed = false;
         if !last_link && was_canonical {
-            let replacement = self.inodes.iter().find_map(|(parent_ino, parent_inode)| {
-                parent_inode.dir.as_ref().and_then(|entry| {
-                    entry.children.iter().find_map(|(child_name, child_ino)| {
-                        (*child_ino == ino).then(|| (*parent_ino, child_name.clone()))
-                    })
-                })
-            });
-            if let Some((new_parent, new_name)) = replacement {
-                let inode = self.get_inode_mut_check(ino, None)?;
-                inode.parent = new_parent;
-                inode.name = new_name;
-                repointed = true;
-            }
+            repointed = self.repoint_to_surviving_link(ino);
         }
 
         if should_remove && !mark_delete {
@@ -355,6 +406,9 @@ impl DirTree {
 
     pub fn restore_unlink(&mut self, rb: UnlinkRollback) -> FuseResult<()> {
         if self.get_inode(rb.ino, None).is_none() {
+            if let Ok(dir) = self.get_dir_mut_check(rb.parent) {
+                dir.clear_deleted_child(&rb.name);
+            }
             return Ok(());
         }
 
@@ -503,19 +557,23 @@ impl DirTree {
         let old_ino = self.get_ino_check(old_id, Some(old_name))?;
 
         // If the target exists, unlink it first to avoid inode leaks.
+        let mut replaced_survivor: Option<(u64, bool)> = None;
         // Same inode (rename-in-place / hard-link corner cases): POSIX requires success with no-op.
         if let Some(existing_ino) = self.get_ino(new_id, Some(new_name)) {
             if existing_ino == old_ino {
                 return Ok(());
             }
-            let should_remove = {
+            let (should_remove, was_canonical) = {
                 let inode = self.get_inode_mut_check(existing_ino, None)?;
+                let was_canonical = inode.parent == new_id && inode.name == new_name;
                 inode.sub_ref(1);
                 inode.sub_link(1);
-                inode.should_unref()
+                (inode.should_unref(), was_canonical)
             };
             if should_remove {
                 self.remove_inode(existing_ino);
+            } else {
+                replaced_survivor = Some((existing_ino, was_canonical));
             }
         }
 
@@ -530,6 +588,19 @@ impl DirTree {
         let inode = self.get_inode_mut_check(old_ino, None)?;
         inode.parent = new_id;
         inode.name = new_name.to_string();
+
+        if let Some((survivor, was_canonical)) = replaced_survivor {
+            if was_canonical {
+                // The replaced name now points at the renamed source. Repoint
+                // the survivor only after the new entry is in place, otherwise
+                // the search still finds the entry that is about to be replaced.
+                self.repoint_to_surviving_link(survivor);
+            }
+            if let Some(inode) = self.get_inode_mut(survivor, None) {
+                inode.bump_status_ctime(LocalTime::mills() as i64);
+                inode.invalid_cache();
+            }
+        }
 
         Ok(())
     }
@@ -583,7 +654,7 @@ impl DirTree {
 
         let mut path = String::with_capacity(seg_bytes);
         for seg in segments.iter().rev() {
-            if !path.is_empty() && &path[path.len() - 1..] != FUSE_PATH_SEPARATOR {
+            if !path.is_empty() && !path.ends_with(FUSE_PATH_SEPARATOR) {
                 path.push_str(FUSE_PATH_SEPARATOR);
             }
             path.push_str(seg);
@@ -611,10 +682,17 @@ impl DirTree {
                 return Ok(());
             };
             inode.mark_delete = false;
+            inode.deferred_delete_path = None;
+            inode.deferred_delete_master_id = None;
             (inode.parent, inode.name.clone())
         };
-        let dir = self.get_dir_mut_check(parent)?;
-        dir.clear_deleted_child(&name);
+        // A missing parent directory means there is no deleted_children entry
+        // left to clear: the ancestor was evicted. Treat it as nothing to do
+        // (same convention as `clear_unlink_state`) instead of failing the
+        // whole successful deferred delete with ENOENT (#1395).
+        if let Ok(dir) = self.get_dir_mut_check(parent) {
+            dir.clear_deleted_child(&name);
+        }
         Ok(())
     }
 
@@ -641,6 +719,59 @@ impl DirTree {
         match inode {
             None => false,
             Some(inode) => inode.is_deleted(),
+        }
+    }
+
+    /// Record the unlink-time Curvine path and master file id for a pending
+    /// deferred delete.
+    ///
+    /// `fs_unlink` calls this right after `unlink(.., true)` under `lock_path`,
+    /// so the stored path is exactly what the unlink resolved and the correct
+    /// backend deletion target for the release-time fallback (#1395). The
+    /// master id lets release verify the path still points at the same file
+    /// before deleting it (renames after unlink can reuse the name).
+    pub fn set_deferred_delete_path(&mut self, ino: u64, path: String) {
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.deferred_delete_path = Some(path);
+            // The master file id captured when this inode was materialized
+            // (before `status.id` was re-stamped with the FUSE ino).
+            inode.deferred_delete_master_id = inode.master_id;
+        }
+    }
+
+    /// The recorded unlink-time path of a pending deferred delete, if any.
+    pub fn deferred_delete_path(&self, ino: u64) -> Option<String> {
+        self.get_inode(ino, None)
+            .filter(|inode| inode.is_deleted())
+            .and_then(|inode| inode.deferred_delete_path.clone())
+    }
+
+    /// The recorded master file id of a pending deferred delete, if any.
+    pub fn deferred_delete_master_id(&self, ino: u64) -> Option<i64> {
+        self.get_inode(ino, None)
+            .filter(|inode| inode.is_deleted())
+            .and_then(|inode| inode.deferred_delete_master_id)
+    }
+
+    /// The master-side file id captured when `ino` was materialized, before
+    /// `status.id` is re-stamped with the FUSE ino (#1395).
+    pub fn master_id(&self, ino: u64) -> Option<i64> {
+        self.get_inode(ino, None).and_then(|inode| inode.master_id)
+    }
+
+    /// Overwrite the master file id recorded for `ino` (#2692).
+    ///
+    /// `fs_create` feeds `lookup` a handle snapshot already re-stamped with
+    /// the FUSE ino, so an inode first materialized by that lookup records the
+    /// ino instead of the backend file id. The create caller passes the id from
+    /// the backend status it just opened, which is authoritative for that
+    /// path.
+    pub fn set_master_id(&mut self, ino: u64, master_id: i64) {
+        if master_id <= 0 {
+            return;
+        }
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.master_id = Some(master_id);
         }
     }
 
@@ -709,30 +840,77 @@ impl DirTree {
         self.inodes.iter()
     }
 
-    pub fn clear(&mut self, has_handle: impl Fn(u64) -> bool) {
-        let now = LocalTime::mills();
+    /// Finds expired inodes that may be evicted, returning their inode numbers. Runs under the
+    /// read lock, so it must not mutate.
+    ///
+    /// The result is **advisory**: a snapshot taken under one lock hold, not an eviction decision.
+    /// `evict` must re-run `can_evict` and the open-handle check under the write lock, because a
+    /// candidate can be re-referenced by a LOOKUP, opened, marked for delete, or get a child again
+    /// before its batch runs.
+    ///
+    /// Every read taken here is therefore only a pre-filter -- including `n_lookup` inside
+    /// `can_evict`, which is why that counter may be read without stronger ordering guarantees; the
+    /// load that actually decides an eviction is the one `evict` takes under the write lock.
+    ///
+    /// The snapshot is a full `Vec<u64>` of expired inos: 8 bytes each, so ~8 MB for a million
+    /// candidates, allocated before the first batch is evicted. That is deliberate -- evicting
+    /// while scanning would either hold the write lock for the whole sweep (what this split
+    /// replaced) or force a rescan from the start for every batch.
+    pub fn evict_candidates(&self, has_handle: impl Fn(u64) -> bool) -> Vec<u64> {
         let ttl = self.cache_ttl;
-
-        let removed: Vec<(u64, u64, String)> = self
-            .inodes
+        self.inodes
             .values()
             .filter(|inode| inode.can_evict(ttl) && !has_handle(inode.ino))
-            .map(|i| (i.ino, i.parent, i.name.clone()))
-            .collect();
+            .map(|inode| inode.ino)
+            .collect()
+    }
 
-        for (ino, parent, name) in &removed {
-            if let Some(dir) = self.inodes.get_mut(parent) {
-                dir.remove_child(name)
+    pub fn reclaim_unreferenced(&mut self, ino: u64, parent: u64, name: &str) -> bool {
+        if matches!(self.get_ino(parent, Some(name)), Some(current) if current != ino) {
+            return false;
+        }
+        let Some(inode) = self.inodes.get(&ino) else {
+            return false;
+        };
+        let has_children = inode
+            .dir
+            .as_ref()
+            .is_some_and(|dir| !dir.children.is_empty());
+        if !inode.should_unref() || has_children {
+            return false;
+        }
+        if let Some(dir) = self.inodes.get_mut(&parent) {
+            dir.remove_child(name);
+        }
+        self.remove_inode(ino);
+        true
+    }
+
+    /// Evicts `inos`, re-checking each one: the tree may have changed since
+    /// `evict_candidates` ran under a separate lock.
+    pub fn evict(&mut self, inos: &[u64], has_handle: impl Fn(u64) -> bool) -> usize {
+        let ttl = self.cache_ttl;
+        let mut evicted = 0;
+        for ino in inos {
+            let Some(inode) = self.inodes.get(ino) else {
+                continue;
+            };
+            // Mandatory, not redundant. This write-lock hold is where the eviction decision is
+            // taken; the candidate came from a scan under a *different* lock hold and may have been
+            // re-looked-up, opened, marked deleted, or given a child since. Removing this check
+            // would evict a live inode.
+            if !inode.can_evict(ttl) || has_handle(*ino) {
+                continue;
+            }
+            let parent = inode.parent;
+            let name = inode.name.clone();
+            if let Some(dir) = self.inodes.get_mut(&parent) {
+                dir.remove_child(&name)
             }
             self.remove_inode(*ino);
+            evicted += 1;
         }
-
-        info!(
-            "DirTree::clear: evicted {} expired inodes, remaining {}, cost {} ms",
-            removed.len(),
-            self.inodes.len(),
-            LocalTime::mills() - now
-        );
+        evicted
     }
 }
 
@@ -748,6 +926,13 @@ mod test {
     use crate::FUSE_ROOT_ID;
     use curvine_config::FuseConf;
     use curvine_model::FileStatus;
+
+    /// Unbatched scan + evict in one call, for tests only. Production eviction goes through
+    /// `NodeState::clear`, which releases the write lock between batches.
+    fn evict_all(t: &mut DirTree, has_handle: impl Fn(u64) -> bool) {
+        let candidates = t.evict_candidates(&has_handle);
+        t.evict(&candidates, &has_handle);
+    }
 
     fn dir_st(name: &str, id: i64) -> FileStatus {
         FileStatus {
@@ -782,7 +967,7 @@ mod test {
             .unwrap()
             .ino;
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 1);
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 1);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 1);
 
         t.rename(FUSE_ROOT_ID, "f", 100, "g").unwrap();
         assert!(t.get_inode(FUSE_ROOT_ID, Some("f")).is_none());
@@ -798,7 +983,7 @@ mod test {
 
         t.forget(f, 2).unwrap();
         assert!(t.get_inode(f, None::<&str>).is_some());
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 0);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 0);
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 1);
         assert_eq!(t.get_inode(100, Some("g")).unwrap().ino, f);
 
@@ -819,12 +1004,12 @@ mod test {
             .unwrap()
             .ino;
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 1);
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 1);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 1);
         t.unlink(FUSE_ROOT_ID, "x", false).unwrap();
         // ref_ctr=0 but n_lookup=1 → should_unref() false → inode kept
         assert!(t.get_inode(f, None).is_some());
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 0);
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 1);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 1);
 
         // forget clears n_lookup → should_unref() true → inode removed
         t.forget(f, 1).unwrap();
@@ -835,15 +1020,55 @@ mod test {
         assert!(t.get_inode(f, None).is_none());
     }
 
+    #[test]
+    fn reclaim_unreferenced_tolerates_missing_dentry() {
+        let mut t = DirTree::default();
+        let mut status = dir_st("d", 300);
+        status.nlink = 2;
+        let d = t.lookup(FUSE_ROOT_ID, "d", status, true).unwrap().ino;
+        t.forget(d, 1).unwrap();
+        assert_eq!(t.get_inode_check(d, None).unwrap().n_lookup(), 0);
+
+        t.unlink(FUSE_ROOT_ID, "d", true).unwrap();
+        assert!(t.get_ino(FUSE_ROOT_ID, Some("d")).is_none());
+        assert!(t.reclaim_unreferenced(d, FUSE_ROOT_ID, "d"));
+        assert!(t.get_inode(d, None).is_none());
+    }
+
+    #[test]
+    fn reclaim_unreferenced_keeps_recreated_name() {
+        let mut t = DirTree::default();
+        let mut status = dir_st("d", 310);
+        status.nlink = 2;
+        let d = t.lookup(FUSE_ROOT_ID, "d", status, true).unwrap().ino;
+        t.forget(d, 1).unwrap();
+        t.unlink(FUSE_ROOT_ID, "d", true).unwrap();
+
+        let replacement = t
+            .lookup(FUSE_ROOT_ID, "d", dir_st("d", 311), true)
+            .unwrap()
+            .ino;
+        assert!(!t.reclaim_unreferenced(d, FUSE_ROOT_ID, "d"));
+        assert!(
+            t.get_inode(d, None).is_some(),
+            "the tombstone stays while the name points elsewhere"
+        );
+        assert_eq!(
+            t.get_ino(FUSE_ROOT_ID, Some("d")),
+            Some(replacement),
+            "the replacement dentry must survive"
+        );
+    }
+
     /// After forget clears n_lookup on a looked-up file, unlink should remove the inode.
     #[test]
     fn create_then_forget_then_unlink() {
         let mut t = DirTree::default();
         t.lookup(FUSE_ROOT_ID, "c", file_st("c", 200), true)
             .unwrap();
-        let n0 = t.get_inode_check(200, None).unwrap().n_lookup;
+        let n0 = t.get_inode_check(200, None).unwrap().n_lookup();
         t.forget(200, n0).unwrap();
-        assert_eq!(t.get_inode_check(200, None).unwrap().n_lookup, 0);
+        assert_eq!(t.get_inode_check(200, None).unwrap().n_lookup(), 0);
         t.unlink(FUSE_ROOT_ID, "c", false).unwrap();
         assert!(t.get_inode(200, None).is_none());
     }
@@ -860,11 +1085,11 @@ mod test {
             .unwrap()
             .ino;
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 1);
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 0);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 0);
 
         // Path A: repeat readdir on same name leaves n_lookup at 0.
         t.lookup(FUSE_ROOT_ID, "r", file_st("r", 0), false).unwrap();
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 0);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 0);
     }
 
     /// READDIRPLUS keeps the kernel-lookup-ref semantics of a real
@@ -876,9 +1101,37 @@ mod test {
             .lookup(FUSE_ROOT_ID, "p", file_st("p", 0), true)
             .unwrap()
             .ino;
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 1);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 1);
         t.lookup(FUSE_ROOT_ID, "p", file_st("p", 0), true).unwrap();
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 2);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 2);
+    }
+
+    /// A `lookup` that fails must not materialize the child with a kernel lookup ref: READDIRPLUS
+    /// batches lookups and bails out on the first error, and the kernel never sends a FORGET for
+    /// dirents it did not receive, so such a ref would pin the inode forever. The parent directory
+    /// is resolved before the child is created, so an unusable parent fails before the bump.
+    #[test]
+    fn failed_lookup_takes_no_kernel_lookup_ref() {
+        let mut t = DirTree::default();
+        let before = t.inode_lens();
+
+        // Missing parent.
+        assert!(t.lookup(4242, "x", file_st("x", 900), true).is_err());
+        assert!(t.get_inode(900, None::<&str>).is_none());
+
+        // Parent that is not a directory.
+        let f = t
+            .lookup(FUSE_ROOT_ID, "f", file_st("f", 0), true)
+            .unwrap()
+            .ino;
+        assert!(t.lookup(f, "y", file_st("y", 901), true).is_err());
+        assert!(t.get_inode(901, None::<&str>).is_none());
+
+        assert_eq!(
+            t.inode_lens(),
+            before + 1,
+            "only the explicit file lookup may create an inode"
+        );
     }
 
     /// A file the kernel no longer references, seen only by
@@ -893,7 +1146,7 @@ mod test {
             .unwrap()
             .ino;
         // No kernel lookup ref, one local dcache dentry ref.
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, 0);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 0);
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 1);
 
         t.unlink(FUSE_ROOT_ID, "d", false).unwrap();
@@ -908,9 +1161,9 @@ mod test {
         let mut t = DirTree::default();
         t.lookup(FUSE_ROOT_ID, "d", file_st("d", 300), true)
             .unwrap();
-        let n0 = t.get_inode_check(300, None).unwrap().n_lookup;
+        let n0 = t.get_inode_check(300, None).unwrap().n_lookup();
         t.forget(300, n0).unwrap();
-        assert_eq!(t.get_inode_check(300, None).unwrap().n_lookup, 0);
+        assert_eq!(t.get_inode_check(300, None).unwrap().n_lookup(), 0);
 
         t.unlink(FUSE_ROOT_ID, "d", true).unwrap();
         assert!(t.get_inode(300, None).is_some());
@@ -929,7 +1182,7 @@ mod test {
         let i = t.lookup(FUSE_ROOT_ID, "p", st.clone(), true).unwrap().ino;
         t.lookup(FUSE_ROOT_ID, "p", st, true).unwrap();
         assert_eq!(t.get_inode_check(i, None).unwrap().ref_ctr, 1);
-        assert_eq!(t.get_inode_check(i, None).unwrap().n_lookup, 2);
+        assert_eq!(t.get_inode_check(i, None).unwrap().n_lookup(), 2);
     }
 
     #[test]
@@ -947,7 +1200,7 @@ mod test {
         assert_eq!(inode.parent, 700);
         assert_eq!(inode.name, "b");
         assert_eq!(inode.ref_ctr, 2);
-        assert_eq!(inode.n_lookup, 2);
+        assert_eq!(inode.n_lookup(), 2);
         assert_eq!(t.try_get_path(i, None).unwrap().full_path(), "/d/b");
     }
 
@@ -1017,6 +1270,41 @@ mod test {
         assert_eq!(p.full_path(), "/a/b/c");
     }
 
+    /// Segments ending in a multi-byte UTF-8 character must not be sliced at a byte index.
+    #[test]
+    fn try_get_path_multibyte_intermediate_dir() {
+        let mut t = DirTree::default();
+        let a_ino = t
+            .lookup(FUSE_ROOT_ID, "中文目录", dir_st("中文目录", 0), true)
+            .unwrap()
+            .ino;
+        let mut b = dir_st("子目录", 0);
+        b.path = "/中文目录/子目录".to_owned();
+        let b_ino = t.lookup(a_ino, "子目录", b, true).unwrap().ino;
+
+        let p = t.try_get_path(a_ino, Some("file.bin")).unwrap();
+        assert_eq!(p.full_path(), "/中文目录/file.bin");
+        let p = t.try_get_path(b_ino, Some("文件.bin")).unwrap();
+        assert_eq!(p.full_path(), "/中文目录/子目录/文件.bin");
+        let p = t.try_get_path(b_ino, None).unwrap();
+        assert_eq!(p.full_path(), "/中文目录/子目录");
+    }
+
+    #[test]
+    fn try_get_path_multibyte_fs_path_from_conf() {
+        let conf = FuseConf {
+            fs_path: "/数据".to_string(),
+            ..Default::default()
+        };
+        let mut t = DirTree::new(conf);
+        let d_ino = t
+            .lookup(FUSE_ROOT_ID, "sub", dir_st("sub", 0), true)
+            .unwrap()
+            .ino;
+        let p = t.try_get_path(d_ino, Some("x")).unwrap();
+        assert_eq!(p.full_path(), "/数据/sub/x");
+    }
+
     #[test]
     fn try_get_path_prefixes_fs_path_from_conf() {
         let conf = FuseConf {
@@ -1083,11 +1371,79 @@ mod test {
             .unwrap()
             .ino;
         let n_ref = t.get_inode_check(f, None).unwrap().ref_ctr;
-        let n_lookup = t.get_inode_check(f, None).unwrap().n_lookup;
+        let n_lookup = t.get_inode_check(f, None).unwrap().n_lookup();
         t.link(f, 400, "hard", file_st("hard", f as i64)).unwrap();
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, n_ref + 1);
-        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup, n_lookup + 1);
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), n_lookup + 1);
         assert_eq!(t.get_inode(400, Some("hard")).unwrap().ino, f);
+    }
+
+    /// Renaming over one name of a multiply-linked inode removes that link. The
+    /// surviving names must see nlink-1 and the master-bumped ctime.
+    #[test]
+    fn rename_over_surviving_link_bumps_ctime_and_nlink() {
+        let mut t = DirTree::default();
+        let dst = t
+            .lookup(FUSE_ROOT_ID, "dst", file_st("dst", 0), true)
+            .unwrap()
+            .ino;
+        let mut linked = file_st("lnk", dst as i64);
+        linked.nlink = 2;
+        t.link(dst, FUSE_ROOT_ID, "lnk", linked).unwrap();
+        let src = t
+            .lookup(FUSE_ROOT_ID, "src", file_st("src", 0), true)
+            .unwrap()
+            .ino;
+        let before = t.get_inode_check(dst, None).unwrap().clone_status().ctime();
+
+        t.rename(FUSE_ROOT_ID, "src", FUSE_ROOT_ID, "dst").unwrap();
+
+        let inode = t.get_inode_check(dst, None).unwrap();
+        assert_eq!(inode.nlink, 1);
+        assert!(inode.clone_status().ctime() > before);
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("dst")), Some(src));
+        // The survivor must resolve through the remaining name, not through
+        // the path now owned by the renamed source.
+        let survivor_path = t.get_path(dst).unwrap().full_path().to_string();
+        assert_eq!(survivor_path, "/lnk", "{survivor_path}");
+    }
+
+    /// Rename over one of three hard links, then unlink the one the survivor
+    /// was repointed to: the canonical path must still name a real link.
+    #[test]
+    fn rename_over_then_unlink_keeps_survivor_path_real() {
+        let mut t = DirTree::default();
+        let a = t
+            .lookup(FUSE_ROOT_ID, "a", file_st("a", 0), true)
+            .unwrap()
+            .ino;
+        let mut st = file_st("b", a as i64);
+        st.nlink = 2;
+        t.link(a, FUSE_ROOT_ID, "b", st).unwrap();
+        let mut st = file_st("c", a as i64);
+        st.nlink = 3;
+        t.link(a, FUSE_ROOT_ID, "c", st).unwrap();
+        let src = t
+            .lookup(FUSE_ROOT_ID, "x", file_st("x", 0), true)
+            .unwrap()
+            .ino;
+
+        t.rename(FUSE_ROOT_ID, "x", FUSE_ROOT_ID, "a").unwrap();
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("a")), Some(src));
+        let after_rename = t.get_path(a).unwrap().full_path().to_string();
+        assert_ne!(after_rename, "/a", "survivor must leave the replaced name");
+
+        let repointed_name = after_rename.trim_start_matches('/').to_string();
+        t.unlink(FUSE_ROOT_ID, &repointed_name, true).unwrap();
+
+        let survivor_path = t.get_path(a).unwrap().full_path().to_string();
+        assert_ne!(survivor_path, "/a", "{survivor_path}");
+        let name = survivor_path.trim_start_matches('/');
+        assert_eq!(
+            t.get_ino(FUSE_ROOT_ID, Some(name)),
+            Some(a),
+            "canonical {survivor_path} must resolve to the survivor"
+        );
     }
 
     /// Hard links must not rewrite the inode's canonical parent/name; get_path
@@ -1166,7 +1522,7 @@ mod test {
         // ref_ctr=0 but n_lookup=2 (lookup + link), inode stays until forget
         assert!(t.get_inode(f_ino, None).is_some());
         assert_eq!(t.get_inode_check(f_ino, None).unwrap().ref_ctr, 0);
-        assert_eq!(t.get_inode_check(f_ino, None).unwrap().n_lookup, 2);
+        assert_eq!(t.get_inode_check(f_ino, None).unwrap().n_lookup(), 2);
 
         // forget clears n_lookup; inode is removed
         t.forget(f_ino, 2).unwrap();
@@ -1202,7 +1558,7 @@ mod test {
         // old dst inode kept (n_lookup=1), ref_ctr zero
         assert!(t.get_inode(dst, None).is_some());
         assert_eq!(t.get_inode_check(dst, None).unwrap().ref_ctr, 0);
-        assert_eq!(t.get_inode_check(dst, None).unwrap().n_lookup, 1);
+        assert_eq!(t.get_inode_check(dst, None).unwrap().n_lookup(), 1);
 
         // forget removes inode from dcache
         t.forget(dst, 1).unwrap();
@@ -1227,7 +1583,7 @@ mod test {
             .unwrap()
             .ino;
         assert_eq!(t.get_inode_check(dst, None).unwrap().ref_ctr, 1);
-        assert_eq!(t.get_inode_check(dst, None).unwrap().n_lookup, 2);
+        assert_eq!(t.get_inode_check(dst, None).unwrap().n_lookup(), 2);
 
         t.rename(FUSE_ROOT_ID, "src", FUSE_ROOT_ID, "dst").unwrap();
 
@@ -1237,7 +1593,7 @@ mod test {
         // old dst: ref_ctr=0, n_lookup=2 → should_unref() false → inode kept
         assert!(t.get_inode(dst, None).is_some());
         assert_eq!(t.get_inode_check(dst, None).unwrap().ref_ctr, 0);
-        assert_eq!(t.get_inode_check(dst, None).unwrap().n_lookup, 2);
+        assert_eq!(t.get_inode_check(dst, None).unwrap().n_lookup(), 2);
 
         // forget clears n_lookup; inode removed
         t.forget(dst, 2).unwrap();
@@ -1265,7 +1621,7 @@ mod test {
             .ino;
         t.unlink(FUSE_ROOT_ID, "f1", false).unwrap();
         assert_eq!(t.get_inode_check(f1, None).unwrap().ref_ctr, 0);
-        assert_eq!(t.get_inode_check(f1, None).unwrap().n_lookup, 1);
+        assert_eq!(t.get_inode_check(f1, None).unwrap().n_lookup(), 1);
         t.get_inode_mut(f1, None).unwrap().last_access = 0; // force past TTL
 
         // Case 2: still linked, fresh last_access → not evicted (per-inode TTL not expired)
@@ -1326,7 +1682,7 @@ mod test {
         t.get_inode_mut(d3, None).unwrap().last_access = 0;
 
         // Run clear; treat f3 as having an open handle
-        t.clear(|ino| ino == f3);
+        evict_all(&mut t, |ino| ino == f3);
 
         assert!(
             t.get_inode(f1, None::<&str>).is_some(),
@@ -1373,11 +1729,45 @@ mod test {
             .ino;
         t0.forget(fx, 1).unwrap();
         t0.get_inode_mut(fx, None).unwrap().last_access = 0;
-        t0.clear(|_| false);
+        evict_all(&mut t0, |_| false);
         assert!(
             t0.get_inode(fx, None::<&str>).is_none(),
             "cache_ttl=0 still evicts when last_access + ttl <= now"
         );
+    }
+
+    /// `evict` runs under a different lock hold than `evict_candidates`, so it
+    /// must re-validate every candidate instead of trusting the earlier scan.
+    #[test]
+    fn evict_rechecks_candidates_changed_after_scan() {
+        let mut tree = DirTree::default();
+        let expired = |tree: &mut DirTree, name: &str| {
+            let ino = tree
+                .lookup(FUSE_ROOT_ID, name, file_st(name, 0), true)
+                .unwrap()
+                .ino;
+            tree.forget(ino, 1).unwrap();
+            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            ino
+        };
+        let relooked = expired(&mut tree, "relooked");
+        let opened = expired(&mut tree, "opened");
+        let gone = expired(&mut tree, "gone");
+
+        let mut candidates = tree.evict_candidates(|_| false);
+        candidates.sort_unstable();
+        let mut want = vec![relooked, opened, gone];
+        want.sort_unstable();
+        assert_eq!(candidates, want);
+
+        tree.lookup(FUSE_ROOT_ID, "relooked", file_st("relooked", 0), true)
+            .unwrap();
+        assert_eq!(tree.evict(&[gone], |_| false), 1);
+
+        assert_eq!(tree.evict(&candidates, |ino| ino == opened), 0);
+        assert!(tree.get_inode(FUSE_ROOT_ID, Some("relooked")).is_some());
+        assert!(tree.get_inode(FUSE_ROOT_ID, Some("opened")).is_some());
+        assert!(tree.get_inode(gone, None::<&str>).is_none());
     }
 
     /// The kernel may continue addressing an inode by nodeid until it sends FORGET.
@@ -1391,7 +1781,7 @@ mod test {
             .ino;
         tree.get_inode_mut(ino, None).unwrap().last_access = 0;
 
-        tree.clear(|_| false);
+        evict_all(&mut tree, |_| false);
 
         assert!(
             tree.get_inode(ino, None::<&str>).is_some(),
@@ -1412,7 +1802,7 @@ mod test {
         tree.unlink(FUSE_ROOT_ID, "pending", true).unwrap();
         tree.get_inode_mut(ino, None).unwrap().last_access = 0;
 
-        tree.clear(|_| false);
+        evict_all(&mut tree, |_| false);
 
         assert!(
             tree.pending_delete(ino),
@@ -1426,7 +1816,7 @@ mod test {
         );
 
         tree.clear_mark_delete(ino).unwrap();
-        tree.clear(|_| false);
+        evict_all(&mut tree, |_| false);
         assert!(
             tree.get_inode(ino, None::<&str>).is_none(),
             "completed deferred-delete state may be evicted after TTL expiry"
@@ -1499,5 +1889,62 @@ mod test {
                 .id,
             12_345
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::DirTree;
+    use crate::FUSE_ROOT_ID;
+    use curvine_config::FuseConf;
+    use curvine_model::FileStatus;
+
+    /// Mirrors the READDIRPLUS flow: entry 1 previews fine, entry 2 is stale.
+    /// The failure must happen before entry 1 commits anything to the dcache.
+    #[test]
+    fn batch_preflight_rejects_later_stale_entry_before_any_commit() {
+        let mut tree = DirTree::new(FuseConf::default());
+
+        let first = FileStatus::with_name(100, "first".to_string(), false);
+        let stale = FileStatus::with_name(200, "stale".to_string(), false);
+        let stale_ino = tree
+            .lookup(FUSE_ROOT_ID, "stale", stale.clone(), true)
+            .unwrap()
+            .ino;
+        tree.unlink(FUSE_ROOT_ID, "stale", true).unwrap();
+        let stale_refs = tree.get_inode(stale_ino, None).unwrap().n_lookup();
+
+        // Entry 1 passes preflight but must not be committed yet.
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "first", &first)
+            .is_ok());
+
+        // Entry 2 fails preflight and aborts the whole batch.
+        let err = tree
+            .preview_lookup_status(FUSE_ROOT_ID, "stale", &stale)
+            .unwrap_err();
+        assert!(err.to_string().contains("marked for deletion"));
+
+        // Entry 1 left no dentry, no inode and no lookup reference behind.
+        assert!(tree.get_inode(FUSE_ROOT_ID, Some("first")).is_none());
+        assert!(tree.get_inode(100, None).is_none());
+        assert_eq!(
+            tree.get_inode(stale_ino, None).unwrap().n_lookup(),
+            stale_refs,
+            "preflight must not change lookup refcounts"
+        );
+    }
+
+    #[test]
+    fn preview_of_valid_entry_does_not_take_a_lookup_ref() {
+        let tree = DirTree::new(FuseConf::default());
+        let entry = FileStatus::with_name(300, "entry".to_string(), false);
+
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "entry", &entry)
+            .is_ok());
+
+        assert!(tree.get_inode(FUSE_ROOT_ID, Some("entry")).is_none());
+        assert!(tree.get_inode(300, None).is_none());
     }
 }

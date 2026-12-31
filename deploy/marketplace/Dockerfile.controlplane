@@ -1,0 +1,32 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/scripts/runix
+
+RUN groupadd --gid 1000 runixfs && \
+    useradd --uid 1000 --gid 1000 --home-dir /app --shell /usr/sbin/nologin runixfs
+
+WORKDIR /app
+
+COPY scripts/runix/requirements-marketplace.txt /app/scripts/runix/requirements-marketplace.txt
+RUN pip install --no-cache-dir -r /app/scripts/runix/requirements-marketplace.txt gunicorn==23.0.0
+
+COPY scripts/runix/control_plane_*.py /app/scripts/runix/
+COPY scripts/runix/marketplace_*.py /app/scripts/runix/
+COPY scripts/runix/static /app/scripts/runix/static
+COPY images/marketplace/runix-logo-320.png /app/images/marketplace/runix-logo-320.png
+
+# Keep /app owned by root:root (read-only to uid 1000); grant 0700 only to state dir.
+RUN chmod -R a+rX /app/scripts /app/images && \
+    mkdir -p /var/lib/runixfs-cp && \
+    chown 1000:1000 /var/lib/runixfs-cp && \
+    chmod 0700 /var/lib/runixfs-cp
+
+USER 1000:1000
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python3 -c "import http.client, json, os, urllib.parse; f = open(os.environ['RUNIXFS_CONTROLPLANE_CONFIG']); origin = json.load(f)['public_origin']; f.close(); host = urllib.parse.urlsplit(origin).netloc; c = http.client.HTTPConnection('127.0.0.1', 8080, timeout=3); c.request('GET', '/health/live', headers={'Host': host, 'X-Forwarded-Proto': 'https'}); r = c.getresponse(); assert r.status == 200"
+
+CMD ["gunicorn", "--workers", "2", "--threads", "4", "--timeout", "35", "--graceful-timeout", "15", "--forwarded-allow-ips=", "--bind", "0.0.0.0:8080", "--access-logfile", "-", "--access-logformat", "%(h)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s %(L)ss", "--error-logfile", "-", "control_plane_wsgi:create_app()"]

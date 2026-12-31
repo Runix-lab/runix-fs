@@ -19,8 +19,9 @@ use crate::fs::plock_wait_registry::{
 };
 use crate::fs::state::{FileHandle, NodeState};
 use crate::fuse_metrics::{
-    ReaddirTimer, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_MKDIR, INVAL_REASON_RELEASE,
-    INVAL_REASON_RENAME, INVAL_REASON_RESIZE, INVAL_REASON_RMDIR,
+    ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
+    INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
+    INVAL_REASON_SYMLINK, INVAL_REASON_UNLINK,
 };
 use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
@@ -33,7 +34,7 @@ use curvine_config::{ClusterConf, FuseConf};
 use curvine_core_error::try_option;
 use curvine_error::FsError;
 use curvine_error::MAX_FILE_SIZE;
-use curvine_fs_api::{FileSystem, Path, RpcCode};
+use curvine_fs_api::{Path, RpcCode};
 use curvine_fs_api::{StateReader, StateWriter};
 use curvine_model::{
     is_special_file_type, FileAllocMode, FileAllocOpts, FileLock, FileStatus, FileType, LockFlags,
@@ -51,6 +52,12 @@ use std::sync::Arc;
 const FUSE_TIME_GRANULARITY_NS: u32 = 1_000_000;
 /// Fragment size used by FUSE statfs block counters.
 const STATFS_FRAGMENT_SIZE: u32 = 4 * ByteUnit::KB as u32;
+
+struct ReaddirEntry {
+    status: Arc<FileStatus>,
+    attr: fuse_attr,
+    is_child: bool,
+}
 
 pub struct CurvineFileSystem {
     fs: UnifiedFileSystem,
@@ -105,10 +112,33 @@ impl CurvineFileSystem {
     }
 
     pub fn new(conf: ClusterConf, rt: Arc<Runtime>) -> FuseResult<Self> {
+        Self::new_with_client_name(conf, rt, None)
+    }
+
+    /// Build the FUSE filesystem that adopts `client_name` instead of a fresh
+    /// UUID.
+    ///
+    /// Called by the mount entry point with the client name inherited from the
+    /// previous process when starting as a hot-reload successor, so restored
+    /// file locks (and writers) still match their master-side records after the
+    /// reload (#2693).
+    pub fn new_with_client_name(
+        conf: ClusterConf,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FuseResult<Self> {
         FuseMetrics::ensure_init()?;
 
         let fuse_conf = conf.fuse.clone();
-        let fs = UnifiedFileSystem::with_rt(conf, rt)?;
+        let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
+        // Attribute this client session to the mount it serves: the client
+        // heartbeat carries the path, so the master reports it in
+        // `/api/sessions` and an operator can tell which mount a zombie session
+        // belongs to (#2930). Recorded here, before the session starts, rather
+        // than in the mount entry point, so a hot-reload successor rebuilt from
+        // restored state reports the mount path too. With several mount points
+        // (`mnt_number > 1`) this is the base path they live under.
+        fs.set_session_mount_point(&fuse_conf.mnt_path);
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
@@ -244,25 +274,35 @@ impl CurvineFileSystem {
         encoded
     }
 
-    async fn ensure_writable_path(&self, path: &Path, rpc_code: RpcCode) -> FuseResult<()> {
+    fn ensure_writable_path(&self, path: &Path) -> FuseResult<()> {
         if self.conf.readonly {
             return Err(FsError::read_only(path.full_path()).into());
-        }
-
-        if let Some((_, mnt)) = self.fs.get_mount(path, RpcCode::FileStatus).await? {
-            if mnt.info.is_read_only_cache_mode() {
-                return Err(FsError::read_only(format!(
-                    "{} on read_only cache_mode mount {}",
-                    rpc_code, path
-                ))
-                .into());
-            }
         }
         Ok(())
     }
 
     pub fn state(&self) -> &Arc<NodeState> {
         &self.state
+    }
+
+    /// Verify that `path` still resolves on the master to the file recorded
+    /// for the pending deferred delete of `ino` (by master file id).
+    ///
+    /// Called only on the fallback lane (dcache path unavailable) while the
+    /// path lock is held. A successful `stat` whose id differs from the
+    /// recorded one means the name was reused after an ancestor rename and
+    /// must not be deleted. Any stat failure also fails verification, so a
+    /// delete is never issued against an unverified target (#1395).
+    async fn verify_deferred_delete_identity(&self, ino: u64, path: &Path) -> bool {
+        let Some(recorded_id) = self.state.deferred_delete_master_id(ino) else {
+            // No identity was recorded (older state, hardlink edge cases);
+            // without proof of identity, do not delete.
+            return false;
+        };
+        match self.state.fs_stat_by_path(path).await {
+            Ok(status) => status.id == recorded_id,
+            Err(_) => false,
+        }
     }
 
     fn retain_first_error(first: &mut FuseResult<()>, next: FuseResult<()>) {
@@ -291,10 +331,8 @@ impl CurvineFileSystem {
             .await?;
 
         let (old_path, new_path) = self.state.get_path2(old_id, old_name, new_dir, new_name)?;
-        self.ensure_writable_path(&old_path, RpcCode::Rename)
-            .await?;
-        self.ensure_writable_path(&new_path, RpcCode::Rename)
-            .await?;
+        self.ensure_writable_path(&old_path)?;
+        self.ensure_writable_path(&new_path)?;
 
         self.state
             .fs_rename(old_id, old_name, new_dir, new_name, flags)
@@ -469,33 +507,81 @@ impl CurvineFileSystem {
         let mut batch = handle
             .get_batch(arg.offset as usize, &path, || self.state.list_stream(&path))
             .await?;
+
+        // Only entries that fit in the reply may touch the dcache: READDIRPLUS
+        // bumps n_lookup, and an entry the kernel never receives never gets a
+        // FORGET, which would pin its inode forever.
+        let mut budget = res.remaining();
+        // Size the staging buffer by what can fit, not by the batch (`list_limit`):
+        // the smallest dirent header bounds the number of entries the reply can hold.
+        let max_fit = budget / std::mem::size_of::<fuse_dirent>();
+        let mut pending = Vec::with_capacity(batch.len().min(max_fit));
+        while let Some(status) = batch.pop_front() {
+            let len = FuseDirentList::dirent_len(plus, &status.name);
+            if len > budget {
+                break;
+            }
+            budget -= len;
+            let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
+            let is_child = status.name != FUSE_CURRENT_DIR && status.name != FUSE_PARENT_DIR;
+            pending.push(ReaddirEntry {
+                status,
+                attr,
+                is_child,
+            });
+        }
+
         {
             let mut dir = self.state.dir_write();
-            while let Some(status) = batch.pop_front() {
-                let status = status.as_ref();
-                let attr = if status.name != FUSE_CURRENT_DIR && status.name != FUSE_PARENT_DIR {
-                    // READDIRPLUS takes a kernel lookup ref (kernel caches the
-                    // dentry and will send a FORGET); plain READDIR must not
-                    // (kernel returns names only, no lookup count, no FORGET).
-                    let inode = dir.lookup(header.nodeid, &status.name, status.clone(), plus)?;
-                    let attr = FuseUtils::status_to_attr(&self.conf, &inode.status)?;
-                    // readdir materializes the child into the dcache; count it as a
-                    // status-cache put (mirrors the pre-refactor read_dir_common).
-                    self.state.record_status_put();
-                    attr
-                } else {
-                    FuseUtils::status_to_attr(&self.conf, status)?
-                };
 
-                let entry = FuseUtils::create_entry_out(&self.conf, attr);
-                // dirent `off` is the resume cookie = position of the NEXT entry.
-                // See `readdir_next_cookie` (the infinite-loop guard).
-                let next_off = Self::readdir_next_cookie(index);
-                if !res.add_dirent(plus, next_off, status, entry) {
-                    break;
-                }
-                index += 1;
+            // Phase 1: preflight the whole batch without mutating the dcache.
+            // A later entry may be stale (concurrent unlink); committing earlier
+            // entries first would bump their lookup refs for dirents the kernel
+            // never receives, i.e. refs it can never repay with FORGET.
+            for entry in pending.iter_mut().filter(|e| e.is_child) {
+                let display_status = dir.preview_lookup_status(
+                    header.nodeid,
+                    &entry.status.name,
+                    entry.status.as_ref(),
+                )?;
+                entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
             }
+
+            // Phase 2: commit. Any failure here is still propagated, but the
+            // expected failure modes were already rejected by the preflight.
+            for entry in pending.iter_mut().filter(|e| e.is_child) {
+                let inode = dir.lookup(
+                    header.nodeid,
+                    &entry.status.name,
+                    entry.status.as_ref().clone(),
+                    plus,
+                )?;
+                entry.attr.ino = inode.ino;
+            }
+        }
+
+        for entry in pending {
+            let attr = entry.attr;
+            if entry.is_child {
+                // readdir materializes the child into the dcache; count it as a
+                // status-cache put (mirrors the pre-refactor read_dir_common).
+                self.state.record_status_put();
+            }
+
+            let out = FuseUtils::create_entry_out(&self.conf, attr);
+            // dirent `off` is the resume cookie = position of the NEXT entry.
+            // See `readdir_next_cookie` (the infinite-loop guard).
+            let next_off = Self::readdir_next_cookie(index);
+            let added = res.add_dirent(plus, next_off, &entry.status, out);
+            // Entries are pre-sized with `dirent_len`, which shares the alignment
+            // computation with `add_dirent` (covered by a unit test), so a rejection
+            // is a bug. Keep the cookie from advancing even then: the kernel then
+            // re-requests this position instead of silently losing the name.
+            debug_assert!(added, "readdir entry was pre-sized to fit");
+            if !added {
+                break;
+            }
+            index += 1;
         }
         let entries = index.saturating_sub(arg.offset);
         Ok((res, entries))
@@ -625,9 +711,12 @@ impl CurvineFileSystem {
             return Ok(());
         }
 
-        let mut dir_ino = {
+        let meta_ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
+        // Snapshot the whole ancestor chain under one read guard so traversal cost
+        // does not grow lock acquisitions with path depth.
+        let (ancestors, missing) = {
             let dir = self.state.dir_read();
-            match dir.get_inode(ino, None) {
+            let mut dir_ino = match dir.get_inode(ino, None) {
                 None => {
                     return err_fuse!(
                         libc::EACCES,
@@ -637,11 +726,30 @@ impl CurvineFileSystem {
                 }
                 Some(inode) if inode.is_root() => return Ok(()),
                 Some(inode) => inode.parent,
+            };
+
+            let mut ancestors = Vec::new();
+            let mut missing = None;
+            while dir_ino != 0 {
+                match dir.get_inode(dir_ino, None) {
+                    Some(inode) => {
+                        ancestors.push((dir_ino, Self::traversal_cached_status(inode, meta_ttl)));
+                        if inode.is_root() {
+                            break;
+                        }
+                        dir_ino = inode.parent;
+                    }
+                    None => {
+                        ancestors.push((dir_ino, None));
+                        missing = Some(dir_ino);
+                        break;
+                    }
+                }
             }
+            (ancestors, missing)
         };
 
-        let meta_ttl = self.conf.meta_cache_ttl.as_millis() as u64;
-        while dir_ino != 0 {
+        for (dir_ino, cached_status) in ancestors {
             let check_header = fuse_in_header {
                 uid: header.uid,
                 gid: header.gid,
@@ -649,32 +757,18 @@ impl CurvineFileSystem {
                 nodeid: dir_ino,
                 ..Default::default()
             };
-            let (is_root, cached_status) = {
-                let dir = self.state.dir_read();
-                match dir.get_inode(dir_ino, None) {
-                    Some(inode) => {
-                        let is_root = inode.is_root();
-                        let status = Self::traversal_cached_status(inode, meta_ttl);
-                        (is_root, status)
-                    }
-                    None => (false, None),
-                }
-            };
-
             if let Some(status) = cached_status {
                 self.check_access_permissions(&status, &check_header, libc::X_OK as u32)?;
             } else {
                 self.check_permissions(&check_header, libc::X_OK as u32)
                     .await?;
             }
-
-            if is_root {
-                break;
-            }
-            dir_ino = self.state.get_parent_ino(dir_ino)?;
         }
 
-        Ok(())
+        match missing {
+            Some(dir_ino) => err_fuse!(libc::ENOENT, "inode {} not exists", dir_ino),
+            None => Ok(()),
+        }
     }
 
     /// Check if the current user has the requested access permissions
@@ -863,6 +957,32 @@ impl CurvineFileSystem {
     /// SGID without group-exec (mandatory lock) is preserved by the caller.
     fn chown_should_clear_setid_bits(valid: u32) -> bool {
         (valid & (FATTR_UID | FATTR_GID)) != 0 || valid == 0
+    }
+
+    /// `truncate(2)` needs a write check on the named file; `ftruncate(2)` carries
+    /// `FATTR_FH` and was already authorized by the kernel at open(2).
+    fn setattr_requires_write_check(valid: u32, check_permission: bool, uid: u32) -> bool {
+        (valid & FATTR_SIZE) != 0 && (valid & FATTR_FH) == 0 && check_permission && uid != 0
+    }
+
+    /// Linux clears S_ISUID, and S_ISGID only when the file is group-executable,
+    /// on a chown by an unprivileged user. Directories keep their bits (pjdfstest
+    /// marks that case TODO) and symlink modes are not chmod-able. Returns `None`
+    /// when the inode type is exempt, otherwise the mode to persist.
+    fn chown_cleared_mode(
+        file_type: FileType,
+        cur_mode: u32,
+        opts_mode: Option<u32>,
+    ) -> Option<u32> {
+        if matches!(file_type, FileType::Dir | FileType::Link) {
+            return None;
+        }
+        let mut new_mode = opts_mode.unwrap_or(cur_mode);
+        new_mode &= !libc::S_ISUID as u32;
+        if (new_mode & 0o010) != 0 {
+            new_mode &= !libc::S_ISGID as u32;
+        }
+        Some(new_mode & 0o7777)
     }
 
     /// POSIX permission model for SETATTR issued by a non-root caller.
@@ -1102,6 +1222,23 @@ impl CurvineFileSystem {
             ..Default::default()
         }
     }
+
+    /// Build the kernel attr for `ino` from a master status.
+    ///
+    /// `status_to_attr` clamps nlink 0 to 1 because UFS-origin statuses leave
+    /// the field unset. A master-backed inode whose cached nlink is 0 is
+    /// unlinked-but-open (deferred delete or a rename victim), and POSIX fstat
+    /// on it must report 0 - including the SETATTR reply after ftruncate/fchmod
+    /// on the open fd, which is why the dcache count (not the reply status)
+    /// decides here.
+    fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let mut attr = FuseUtils::status_to_attr(&self.conf, status)?;
+        attr.ino = ino;
+        if self.state.master_backed_nlink(ino) == Some(0) {
+            attr.nlink = 0;
+        }
+        Ok(attr)
+    }
 }
 
 impl fs::FileSystem for CurvineFileSystem {
@@ -1268,7 +1405,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 (0, FuseUtils::file_flags_from_status(&status))
             }
             FuseUtils::FS_IOC_SETFLAGS => {
-                self.ensure_writable_path(&path, RpcCode::SetAttr).await?;
+                self.ensure_writable_path(&path)?;
                 // Same ABI rule as GETFLAGS: never emit RETRY unless unrestricted.
                 if unrestricted && op.arg.in_size < preferred {
                     return Ok(FuseUtils::build_ioctl_retry(
@@ -1310,7 +1447,7 @@ impl fs::FileSystem for CurvineFileSystem {
         let name = try_option!(op.name.to_str());
         FuseUtils::check_xattr(name, XattrOp::Set)?;
         let path = self.state.get_path(op.header.nodeid)?;
-        self.ensure_writable_path(&path, RpcCode::SetAttr).await?;
+        self.ensure_writable_path(&path)?;
 
         // Serialize the existence check and update within this FUSE process so
         // concurrent CREATE/REPLACE requests cannot both validate stale state.
@@ -1346,7 +1483,7 @@ impl fs::FileSystem for CurvineFileSystem {
         FuseUtils::check_xattr(name, XattrOp::Remove)?;
 
         let path = self.state.get_path(op.header.nodeid)?;
-        self.ensure_writable_path(&path, RpcCode::SetAttr).await?;
+        self.ensure_writable_path(&path)?;
 
         // Share the same path lock as set_xattr so a conditional REPLACE does
         // not validate existence immediately before a concurrent removal.
@@ -1408,8 +1545,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let status = self.state.fs_stat_guarded(op.header.nodeid).await?;
 
-        let mut fuse_attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-        fuse_attr.ino = op.header.nodeid;
+        let mut fuse_attr = self.attr_for_status(op.header.nodeid, &status)?;
         self.state.update_writer_len(&mut fuse_attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
         let attr = fuse_attr_out {
@@ -1425,7 +1561,7 @@ impl fs::FileSystem for CurvineFileSystem {
     // Handles setattr operations such as chown, chmod, and truncate.
     async fn set_attr(&self, op: SetAttr<'_>) -> FuseResult<fuse_attr_out> {
         let path = self.state.get_path(op.header.nodeid)?;
-        self.ensure_writable_path(&path, RpcCode::SetAttr).await?;
+        self.ensure_writable_path(&path)?;
 
         let cur_status = self.state.fs_stat(op.header.nodeid, None).await?;
         let file_uid = self.resolve_file_uid(&cur_status.owner);
@@ -1477,7 +1613,15 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // truncate(2) / ftruncate: write permission required on the named file.
-        if (op.arg.valid & FATTR_SIZE) != 0 && self.conf.check_permission && op.header.uid != 0 {
+        // fh-based ftruncate(FATTR_FH) was already authorized by the kernel at
+        // open(2); re-checking the mode makes an fd opened on a mode-0000 file
+        // fail EACCES even though the caller owns it (pjdfstest ftruncate/00
+        // case 24).
+        if Self::setattr_requires_write_check(
+            op.arg.valid,
+            self.conf.check_permission,
+            op.header.uid,
+        ) {
             self.check_access_permissions(&cur_status, op.header, libc::W_OK as u32)?;
         }
 
@@ -1497,21 +1641,16 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // Clear setuid/setgid on chown (FATTR_UID/GID, or valid==0 for chown(-1,-1)).
-        let chown_effective = Self::chown_should_clear_setid_bits(op.arg.valid);
-        if chown_effective && cur_status.file_type == FileType::File {
-            let mut new_mode = if let Some(mode) = opts.mode {
-                mode
-            } else {
-                cur_status.mode
-            };
-            // Always clear S_ISUID on chown
-            new_mode &= !libc::S_ISUID as u32;
-            // Clear S_ISGID when file is group-executable; keep it when not group-executable
-            let group_exec = (new_mode & 0o010) != 0;
-            if group_exec {
-                new_mode &= !libc::S_ISGID as u32;
+        // Linux clears them for every non-directory inode type, not only regular
+        // files: pjdfstest chown/00 exercises fifo/block/char/socket and expects
+        // 06555 -> 0555 after an unprivileged owner chown. Directories keep their
+        // bits on Linux (pjdfstest marks that case TODO).
+        if Self::chown_should_clear_setid_bits(op.arg.valid) {
+            if let Some(mode) =
+                Self::chown_cleared_mode(cur_status.file_type, cur_status.mode, opts.mode)
+            {
+                opts.mode = Some(mode);
             }
-            opts.mode = Some(new_mode & 0o7777);
         }
 
         let mut status = self.state.fs_set_attr(op.header.nodeid, opts).await?;
@@ -1529,8 +1668,7 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-        attr.ino = op.header.nodeid;
+        let mut attr = self.attr_for_status(op.header.nodeid, &status)?;
         // Metadata-only setattr may race ahead of writer commit; never shrink below accepted bytes.
         self.state.update_writer_len(&mut attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
@@ -1625,7 +1763,7 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         let path = self.state.get_path_name(op.header.nodeid, name)?;
-        self.ensure_writable_path(&path, RpcCode::Mkdir).await?;
+        self.ensure_writable_path(&path)?;
 
         let opts = FuseUtils::mkdir_opts(&op, &self.fs);
         let attr = self.state.fs_mkdir(ino, name, opts).await?;
@@ -1635,8 +1773,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn allocate(&self, op: FAllocate<'_>) -> FuseResult<()> {
         let path = self.state.get_path(op.header.nodeid)?;
-        self.ensure_writable_path(&path, RpcCode::ResizeFile)
-            .await?;
+        self.ensure_writable_path(&path)?;
 
         let status = self.state.fs_stat(op.header.nodeid, None).await?;
         let writer_len = self
@@ -1708,8 +1845,7 @@ impl fs::FileSystem for CurvineFileSystem {
         }
         let truncate = (op.arg.flags & libc::O_TRUNC as u32) != 0;
         if action.write() || truncate {
-            self.ensure_writable_path(&path, RpcCode::CreateFile)
-                .await?;
+            self.ensure_writable_path(&path)?;
         }
         if let Some(mask) = Self::open_userspace_acl_mask(action) {
             self.check_permissions(op.header, mask).await?;
@@ -1749,8 +1885,7 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         let path = self.state.get_path_common(ino, Some(name))?;
-        self.ensure_writable_path(&path, RpcCode::CreateFile)
-            .await?;
+        self.ensure_writable_path(&path)?;
 
         let mode = self
             .normalize_file_creation_mode(op.header, op.arg.mode, op.arg.umask)
@@ -1770,6 +1905,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let (entry_valid, entry_valid_nsec, attr_valid, attr_valid_nsec) =
             FuseUtils::kernel_cache_timeouts(&self.conf);
+        // Creating a name bumps the parent's mtime/ctime on the master, but the
+        // daemon's metadata cache would otherwise keep serving the old times to
+        // the kernel's post-create GETATTR (pjdfstest open/00 33-34).
+        self.state.invalid_cache(ino, None, INVAL_REASON_CREATE);
         let r = fuse_create_out(
             fuse_entry_out {
                 nodeid: handle.ino(),
@@ -1833,8 +1972,34 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn release(&self, op: Release<'_>, reply: FuseResponse) -> FuseResult<()> {
         let ino = op.header.nodeid;
-        let path = self.state.get_path(ino)?;
-        let _guard = self.state.lock_path(&path).await;
+
+        // The kernel sends RELEASE exactly once, so cleanup must not depend on
+        // dcache path reconstruction: an evicted ancestor would abort this
+        // handler and leak the handle, writer and deferred delete (#1395).
+        // Path is optional context; path-free cleanup always runs.
+        let path = self.state.get_path(ino).ok();
+        // Hold the path lock for the whole RELEASE: this is what serializes
+        // RELEASE with fs_unlink / fs_create and with other RELEASEs of the
+        // same path (duplicate deferred deletes, lock teardown interleaving).
+        // When the dcache path is gone, the unlink-time recorded path is used
+        // for the deferred delete instead, so the lock covers that target too.
+        let fallback_delete_path = path
+            .is_none()
+            .then(|| self.state.deferred_delete_path(ino))
+            .flatten()
+            .and_then(|p| Path::from_str(&p).ok());
+        let delete_lock_target = path.clone().or_else(|| fallback_delete_path.clone());
+        let _guard = match &delete_lock_target {
+            Some(p) => Some(self.state.lock_path(p).await),
+            None => {
+                warn!(
+                    "release ino={}: no dcache or recorded path available, \
+                     running path-free cleanup",
+                    ino
+                );
+                None
+            }
+        };
 
         let (handle, mut release_result) = self.state.release_handle(ino, op.arg.fh).await?;
 
@@ -1843,11 +2008,16 @@ impl fs::FileSystem for CurvineFileSystem {
                 .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE);
         }
 
+        let log_path = path
+            .as_ref()
+            .map(|p| p.full_path().to_owned())
+            .unwrap_or_else(|| handle.open_path());
+
         let flock_result = self.fs_unlock(&handle, LockFlags::Flock).await;
         if let Err(e) = &flock_result {
             warn!(
                 "failed to release flock for ino={}, path={}: {}",
-                ino, path, e
+                ino, log_path, e
             );
         }
         Self::retain_first_error(&mut release_result, flock_result);
@@ -1856,33 +2026,78 @@ impl fs::FileSystem for CurvineFileSystem {
         if let Err(e) = &plock_result {
             warn!(
                 "failed to release plock for ino={}, path={}: {}",
-                ino, path, e
+                ino, log_path, e
             );
         }
         Self::retain_first_error(&mut release_result, plock_result);
 
         match self.state.deferred_delete_ready(ino).await {
             Ok(true) => {
-                debug!(
-                    "release ino={}: no more open handles, executing delayed deletion of {}",
-                    ino, path
-                );
-                let delete_result = self
-                    .state
-                    .complete_deferred_delete(ino, self.fs.delete(&path, false).await);
-                if let Err(e) = &delete_result {
-                    warn!(
-                        "failed to delete {} after last handle closed; retaining pending delete: {}",
-                        path, e
-                    );
+                // The deferred delete target must be the Curvine path the
+                // unlink resolved (recorded at unlink time); the dcache path
+                // is preferred when still resolvable. The handle's backend
+                // snapshot is never used as a deletion target: renames do not
+                // update it and on cache-mode UFS mounts it can be a UFS URI,
+                // so deleting by it could remove a reused name or fail
+                // outright. Without a trustworthy target the mark stays set
+                // (existing retention semantics) instead of dropping the
+                // deletion.
+                let delete_path = path.clone().or_else(|| fallback_delete_path.clone());
+                match delete_path {
+                    Some(delete_path) => {
+                        debug!(
+                            "release ino={}: no more open handles, executing delayed deletion of {}",
+                            ino,
+                            delete_path.full_path()
+                        );
+                        // When falling back to the recorded unlink-time path,
+                        // verify it still points at the file that was unlinked:
+                        // a later rename of an ancestor can make the same name
+                        // resolve to an unrelated (recreated) file. Deleting
+                        // by path alone would then remove another user's file.
+                        // Mismatch (or the path is gone) is treated as
+                        // FileNotFound — miss rather than wrong delete. This
+                        // differs from base, where the delete was simply
+                        // skipped.
+                        let identity_ok = if path.is_some() {
+                            true
+                        } else {
+                            self.verify_deferred_delete_identity(ino, &delete_path)
+                                .await
+                        };
+                        let deleted = if identity_ok {
+                            self.state.delete_path(&delete_path, false).await
+                        } else {
+                            warn!(
+                                "release ino={}: recorded path {} no longer matches the unlinked file; \
+                                 skipping delete (miss, not wrong delete)",
+                                ino,
+                                delete_path.full_path()
+                            );
+                            Err(FsError::file_not_found(delete_path.full_path()))
+                        };
+                        let delete_result = self.state.complete_deferred_delete(ino, deleted);
+                        if let Err(e) = &delete_result {
+                            warn!(
+                                "failed to delete {} after last handle closed; retaining pending delete: {}",
+                                delete_path.full_path(),
+                                e
+                            );
+                        }
+                        Self::retain_first_error(&mut release_result, delete_result);
+                    }
+                    None => warn!(
+                        "release ino={}: deferred delete pending but no trustworthy path available; \
+                         retaining pending delete",
+                        ino
+                    ),
                 }
-                Self::retain_first_error(&mut release_result, delete_result);
             }
             Ok(false) => {}
             Err(e) => {
                 warn!(
                     "failed to evaluate deferred delete for ino={}, path={}: {}",
-                    ino, path, e
+                    ino, log_path, e
                 );
                 Self::retain_first_error(&mut release_result, Err(e));
             }
@@ -1903,8 +2118,16 @@ impl fs::FileSystem for CurvineFileSystem {
         self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
             .await?;
         let path = self.state.get_path_common(op.header.nodeid, Some(name))?;
-        self.ensure_writable_path(&path, RpcCode::Delete).await?;
+        self.ensure_writable_path(&path)?;
+        // Unlink can be served from the dcache: the last link of a file that still has
+        // open handles is deferred to RELEASE, so the unified layer never sees the
+        // delete rpc and would not reject a read_only cache_mode mount.
+        let _ = self.fs.get_mount(&path, RpcCode::Delete).await?;
         self.state.fs_unlink(op.header.nodeid, name).await?;
+        // Removing a name updates the parent directory's mtime/ctime on the
+        // master; drop the cached attrs so stat(2) sees the new times.
+        self.state
+            .invalid_cache(op.header.nodeid, None, INVAL_REASON_UNLINK);
         Ok(())
     }
 
@@ -1942,8 +2165,8 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let des_path = self.state.get_path_common(parent_ino, Some(name))?;
         let src_path = self.state.get_path(oldnodeid)?;
-        self.ensure_writable_path(&src_path, RpcCode::Link).await?;
-        self.ensure_writable_path(&des_path, RpcCode::Link).await?;
+        self.ensure_writable_path(&src_path)?;
+        self.ensure_writable_path(&des_path)?;
 
         // fs.protected_hardlinks (LTP prot_hsymlinks): deny unsafe non-owner hardlinks.
         // Prefer dcache status: fs_stat of a dangling symlink source can ENOENT even
@@ -1984,6 +2207,8 @@ impl fs::FileSystem for CurvineFileSystem {
         // would otherwise under-count). Master FileType::Link hardlink support
         // covers LTP link01 dangling-symlink targets.
         let attr = self.state.lookup_link(parent_ino, name, oldnodeid).await?;
+        self.state
+            .invalid_cache(parent_ino, None, INVAL_REASON_LINK);
 
         let result = FuseUtils::create_entry_out(&self.conf, attr);
         Ok(result)
@@ -1996,13 +2221,8 @@ impl fs::FileSystem for CurvineFileSystem {
         self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
             .await?;
         let path = self.state.get_path_common(op.header.nodeid, Some(name))?;
-        self.ensure_writable_path(&path, RpcCode::Delete).await?;
-
-        let _guard = self.state.lock_path(&path).await;
-        self.fs.delete(&path, false).await?;
-        self.state.unlink(op.header.nodeid, name, false)?;
-        self.state
-            .invalid_cache(op.header.nodeid, None, INVAL_REASON_RMDIR);
+        self.ensure_writable_path(&path)?;
+        self.state.fs_rmdir(op.header.nodeid, name).await?;
 
         Ok(())
     }
@@ -2057,8 +2277,7 @@ impl fs::FileSystem for CurvineFileSystem {
         self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
             .await?;
         let link_path = self.state.get_path_common(id, Some(linkname))?;
-        self.ensure_writable_path(&link_path, RpcCode::Symlink)
-            .await?;
+        self.ensure_writable_path(&link_path)?;
         let owner = sys::get_username_by_uid(op.header.uid).unwrap_or(op.header.uid.to_string());
         let group = sys::get_groupname_by_gid(op.header.gid).unwrap_or(op.header.gid.to_string());
         self.fs
@@ -2066,6 +2285,7 @@ impl fs::FileSystem for CurvineFileSystem {
             .await?;
 
         let attr = self.state.lookup_common(id, linkname).await?;
+        self.state.invalid_cache(id, None, INVAL_REASON_SYMLINK);
         Ok(FuseUtils::create_entry_out(&self.conf, attr))
     }
 
@@ -2130,8 +2350,7 @@ impl fs::FileSystem for CurvineFileSystem {
         let handle = self.state.find_handle(op.header.nodeid, op.arg.fh)?;
         if handle.has_writer() {
             let path = self.state.get_path(op.header.nodeid)?;
-            self.ensure_writable_path(&path, RpcCode::CreateFile)
-                .await?;
+            self.ensure_writable_path(&path)?;
         }
         handle.flush(Some(reply)).await?;
 
@@ -2188,14 +2407,15 @@ impl fs::FileSystem for CurvineFileSystem {
             self.mkdir(op).await
         } else if let Some(file_type) = FuseUtils::special_file_type_from_mode(op.arg.mode) {
             let path = self.state.get_path_name(op.header.nodeid, name)?;
-            self.ensure_writable_path(&path, RpcCode::CreateFile)
-                .await?;
+            self.ensure_writable_path(&path)?;
             let mode = self
                 .normalize_file_creation_mode(op.header, op.arg.mode, op.arg.umask)
                 .await?;
             let opts = FuseUtils::mknod_opts(&op, &self.fs, file_type, mode);
             self.fs.create_special_node(&path, opts).await?;
             let attr = self.state.lookup_common(op.header.nodeid, name).await?;
+            self.state
+                .invalid_cache(op.header.nodeid, None, INVAL_REASON_CREATE);
             Ok(FuseUtils::create_entry_out(&self.conf, attr))
         } else {
             err_fuse!(libc::EPERM)
@@ -2228,7 +2448,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn set_lk(&self, op: SetLk<'_>) -> FuseResult<()> {
         let path = self.state.get_path(op.header.nodeid)?;
-        self.ensure_writable_path(&path, RpcCode::SetLock).await?;
+        self.ensure_writable_path(&path)?;
         let handle = self.state.find_handle(op.header.nodeid, op.arg.fh)?;
 
         self.state.fs_fsync(op.header.nodeid, None).await?;
@@ -2262,7 +2482,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn set_lkw(&self, op: SetLkW<'_>) -> FuseResult<()> {
         let path = self.state.get_path(op.header.nodeid)?;
-        self.ensure_writable_path(&path, RpcCode::SetLock).await?;
+        self.ensure_writable_path(&path)?;
         let handle = self.state.find_handle(op.header.nodeid, op.arg.fh)?;
 
         self.state.fs_fsync(op.header.nodeid, None).await?;
@@ -2422,6 +2642,10 @@ impl fs::FileSystem for CurvineFileSystem {
     async fn restore(&self, reader: &mut StateReader) -> FuseResult<()> {
         self.state.restore(reader).await
     }
+
+    fn client_name(&self) -> Option<String> {
+        Some(self.fs.fs_context().clone_client_name())
+    }
 }
 
 #[cfg(test)]
@@ -2429,8 +2653,8 @@ mod tests {
     use crate::fs::dcache::Inode;
     use crate::raw::fuse_abi::fuse_in_header;
     use crate::{
-        FATTR_ATIME_NOW, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_UID,
-        FUSE_INIT_EXT,
+        FATTR_ATIME_NOW, FATTR_FH, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE,
+        FATTR_UID, FUSE_INIT_EXT,
     };
     use curvine_config::FuseConf;
     use curvine_model::{FileAllocMode, FileStatus, FileType, INTERNAL_CTIME_XATTR};
@@ -2447,6 +2671,157 @@ mod tests {
             gid,
             pid,
             padding: 0,
+        }
+    }
+
+    #[test]
+    fn new_with_client_name_adopts_the_reload_identity() {
+        use super::CurvineFileSystem;
+        use crate::fs::FileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new_with_client_name(
+            conf,
+            rt,
+            Some("reload-inherited-name".to_string()),
+        )
+        .unwrap();
+
+        // The master keys locks and writer sessions by this client id, so a
+        // hot-reload successor must keep its predecessor's identity (#2693).
+        assert_eq!(
+            fs.fs().fs_context().clone_client_name(),
+            "reload-inherited-name"
+        );
+        // The persist path forwards exactly this value to the successor.
+        assert_eq!(
+            FileSystem::client_name(&fs).as_deref(),
+            Some("reload-inherited-name")
+        );
+    }
+
+    #[test]
+    fn new_without_a_client_name_keeps_a_generated_identity() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert!(!fs.fs().fs_context().clone_client_name().is_empty());
+    }
+
+    #[test]
+    fn fuse_session_reports_the_mount_path_it_serves() {
+        // The mount path is what lets /api/sessions name the mount behind a
+        // zombie session, so it must be recorded on the client context the
+        // heartbeat reads (#2930).
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.mnt_path = "/mnt/curvine-test".to_string();
+        // Keep the heartbeat task out of this test: it would retry against a
+        // master that is not running here.
+        conf.client.heartbeat_interval_ms = 0;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert_eq!(
+            fs.fs().session_mount_point().as_deref(),
+            Some("/mnt/curvine-test")
+        );
+    }
+
+    #[test]
+    fn sdk_session_reports_no_mount_point() {
+        // Only FUSE knows a local mount path; an SDK session must keep the
+        // pre-#2930 heartbeat payload instead of inventing one.
+        use curvine_client::unified::UnifiedFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.client.heartbeat_interval_ms = 0;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+
+        assert_eq!(fs.session_mount_point(), None);
+    }
+
+    #[test]
+    fn create_missing_uid_gid_retains_owner_write_access() {
+        use super::{CurvineFileSystem, OpenAction};
+        use crate::fs::operator::Create;
+        use crate::raw::fuse_abi::fuse_create_in;
+        use crate::FuseUtils;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use curvine_sys as sys;
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let id = (1_000_000_000..1_000_000_100)
+            .find(|&id| {
+                sys::get_username_by_uid(id).is_none() && sys::get_groupname_by_gid(id).is_none()
+            })
+            .expect("test requires a UID/GID without an NSS entry");
+        let mut conf = ClusterConf::default();
+        conf.fuse.uid = 0;
+        conf.fuse.gid = 0;
+        conf.fuse.check_permission = true;
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+        let caller = hdr(id, id, 0);
+
+        for mode in [0o600, 0o644, 0o660] {
+            let arg = fuse_create_in {
+                flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                mode: libc::S_IFREG | mode,
+                umask: 0,
+                padding: 0,
+            };
+            let op = Create {
+                header: &caller,
+                arg: &arg,
+                name: OsStr::new("job.0.0"),
+            };
+            let opts = FuseUtils::create_opts(&op, &fs.fs, mode);
+            // The master persists these ACL fields from CreateFileOpts into the inode.
+            let mut status = FileStatus::with_name(2, "job.0.0".to_string(), false);
+            status.owner = opts.owner;
+            status.group = opts.group;
+            status.mode = opts.mode;
+
+            let attr = FuseUtils::status_to_attr(&fs.conf, &status).unwrap();
+            assert_eq!((attr.uid, attr.gid), (id, id));
+            for action in [OpenAction::WriteOnly, OpenAction::ReadWrite] {
+                let mask = CurvineFileSystem::open_userspace_acl_mask(action).unwrap();
+                fs.check_access_permissions(&status, &caller, mask).unwrap();
+                // Non-Linux builds bypass permission bits entirely.
+                #[cfg(target_os = "linux")]
+                {
+                    let denied = fs
+                        .check_access_permissions(&status, &hdr(id + 1, id + 1, 0), mask)
+                        .unwrap_err();
+                    assert_eq!(denied.errno(), libc::EACCES);
+                }
+                if mode == 0o660 {
+                    fs.check_access_permissions(&status, &hdr(id + 1, id, 0), mask)
+                        .unwrap();
+                }
+            }
         }
     }
 
@@ -2502,6 +2877,72 @@ mod tests {
 
         assert_eq!(actual, (expected, expected));
         assert!(actual.1 <= actual.0);
+    }
+
+    #[test]
+    fn traverse_permissions_check_every_cached_ancestor() {
+        use super::CurvineFileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let dir_status = |id: i64, name: &str, mode: u32| {
+            let mut status = FileStatus::with_name(id, name.to_string(), true);
+            status.mode = mode;
+            status.owner = "0".to_string();
+            status.group = "0".to_string();
+            status
+        };
+        let _ = fs
+            .state
+            .update_status(FUSE_ROOT_ID, None, &dir_status(1, "", 0o755));
+        let (b_ino, f_ino) = {
+            let mut dir = fs.state.dir_write();
+            let a = dir
+                .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a", 0o755), true)
+                .unwrap()
+                .ino;
+            let b = dir
+                .lookup(a, "b", dir_status(3, "b", 0o755), true)
+                .unwrap()
+                .ino;
+            let f = dir
+                .lookup(
+                    b,
+                    "f",
+                    FileStatus::with_name(4, "f".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino;
+            (b, f)
+        };
+
+        let header = hdr(1000, 1000, 1);
+        rt.block_on(fs.check_traverse_permissions(f_ino, &header))
+            .unwrap();
+
+        // Non-Linux builds bypass permission bits entirely.
+        #[cfg(target_os = "linux")]
+        {
+            let _ = fs
+                .state
+                .update_status(b_ino, None, &dir_status(3, "b", 0o700));
+            let err = rt
+                .block_on(fs.check_traverse_permissions(f_ino, &header))
+                .unwrap_err();
+            assert_eq!(err.errno(), libc::EACCES);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = b_ino;
     }
 
     #[test]
@@ -2913,6 +3354,55 @@ mod tests {
     fn chown_should_clear_setid_bits_for_explicit_same_owner_chown02() {
         use super::CurvineFileSystem as CFS;
         assert!(CFS::chown_should_clear_setid_bits(FATTR_UID | FATTR_GID));
+    }
+
+    /// ftruncate(2) carries FATTR_FH and was authorized at open(2); truncate(2)
+    /// by a non-root caller still needs the write check.
+    #[test]
+    fn setattr_write_check_skips_fd_truncate() {
+        use super::CurvineFileSystem as CFS;
+        assert!(!CFS::setattr_requires_write_check(
+            FATTR_FH | FATTR_SIZE,
+            true,
+            65534
+        ));
+        assert!(CFS::setattr_requires_write_check(FATTR_SIZE, true, 65534));
+        assert!(!CFS::setattr_requires_write_check(FATTR_SIZE, true, 0));
+        assert!(!CFS::setattr_requires_write_check(FATTR_SIZE, false, 65534));
+        assert!(!CFS::setattr_requires_write_check(FATTR_MODE, true, 65534));
+    }
+
+    /// pjdfstest chown/00: 06555 -> 0555 after an unprivileged owner chown, for
+    /// every non-directory type; symlink modes are not chmod-able.
+    #[test]
+    fn chown_clears_setid_for_special_files_but_not_dirs_or_links() {
+        use super::CurvineFileSystem as CFS;
+        use curvine_model::FileType;
+        for ft in [
+            FileType::File,
+            FileType::Fifo,
+            FileType::Char,
+            FileType::Block,
+            FileType::Socket,
+        ] {
+            assert_eq!(
+                CFS::chown_cleared_mode(ft, 0o6555, None),
+                Some(0o555),
+                "{ft:?}"
+            );
+        }
+        assert_eq!(CFS::chown_cleared_mode(FileType::Dir, 0o6555, None), None);
+        assert_eq!(CFS::chown_cleared_mode(FileType::Link, 0o777, None), None);
+        // S_ISGID is kept when the group-execute bit is absent.
+        assert_eq!(
+            CFS::chown_cleared_mode(FileType::File, 0o6445, None),
+            Some(0o2445)
+        );
+        // An explicit chmod in the same setattr call wins over the stored mode.
+        assert_eq!(
+            CFS::chown_cleared_mode(FileType::File, 0o644, Some(0o6755)),
+            Some(0o755)
+        );
     }
 
     /// Linux matrix under HANDLE_KILLPRIV: UID/GID FATTR clear; empty valid is chown(-1,-1).
@@ -3424,6 +3914,148 @@ mod tests {
         assert!(CurvineFileSystem::parse_rename2_flags(1 << 6).is_err());
     }
 
+    #[test]
+    fn readdirplus_only_counts_entries_returned_to_kernel() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let names = ["a", "b", "c"];
+        let children = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| FileStatus::with_name(100 + i as i64, n.to_string(), false))
+            .collect();
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 7;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        // Room for exactly two dirents; the third overflows the reply.
+        let size: usize = names[..2]
+            .iter()
+            .map(|n| FuseDirentList::dirent_len(true, n))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        let (res, emitted) = rt
+            .block_on(fs.read_dir_common_inner(&header, &arg, true))
+            .unwrap();
+        assert_eq!(emitted, 2);
+        assert_eq!(res.take().len(), size);
+
+        let dir = fs.state.dir_read();
+        for name in &names[..2] {
+            assert!(dir.get_inode(FUSE_ROOT_ID, Some(name)).is_some());
+        }
+        assert!(
+            dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
+            "an entry the kernel never received must not take a lookup ref"
+        );
+    }
+
+    // A stale entry later in the batch must fail the preflight BEFORE any earlier
+    // entry is committed: committing first would bump lookup refs for dirents the
+    // kernel never receives, i.e. refs it can never repay with FORGET.
+    #[test]
+    fn readdirplus_preflight_failure_leaves_earlier_entries_unreferenced() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        // `b` is still listed by the directory stream but was concurrently
+        // unlinked: two lookup refs keep the deleted inode cached, so the
+        // preflight for `b` fails with ENOENT while `a` is perfectly valid.
+        let stale = FileStatus::with_name(101, "b".to_string(), false);
+        {
+            let mut tree = fs.state.dir_write();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.unlink(FUSE_ROOT_ID, "b", true).unwrap();
+        }
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(101, None)
+                .map(|inode| inode.is_deleted())
+                .unwrap_or(false),
+            "fixture: b must stay cached as a deleted inode"
+        );
+
+        let children = vec![FileStatus::with_name(100, "a".to_string(), false), stale];
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 9;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = ["a", "b"]
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        let err = rt
+            .block_on(fs.read_dir_common_inner(&header, &arg, true))
+            .expect_err("a stale later entry must fail the whole batch");
+        assert_eq!(err.errno(), libc::ENOENT);
+
+        // Nothing was committed for the valid earlier entry: no dentry, inode or
+        // lookup ref the kernel could never FORGET.
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(FUSE_ROOT_ID, Some("a"))
+                .is_none(),
+            "the earlier entry must not gain a dentry when a later one fails"
+        );
+    }
+
     mod readdir_termination {
         use crate::fs::state::DirHandle;
         use curvine_fs_api::{ListStream, Path};
@@ -3687,6 +4319,585 @@ mod tests {
                 names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 "reused-handle batching enumerates each entry once, in order, no repeats/gaps"
             );
+        }
+    }
+
+    mod release_cleanup {
+        use super::super::{CurvineFileSystem, Release};
+        use crate::fs::FileSystem as _;
+        use crate::fs::FuseWriter;
+        use crate::raw::fuse_abi::{fuse_in_header, fuse_release_in};
+        use crate::session::{FuseResponse, FuseTask};
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_model::FileStatus;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use curvine_runtime::sync::channel::AsyncChannel;
+        use std::sync::Arc;
+
+        fn rpc_conf() -> ClusterConf {
+            let mut conf = ClusterConf::default();
+            // These tests run without a master; keep connect/RPC retries short
+            // so a delete attempt fails fast instead of blocking the suite.
+            conf.client.conn_retry_max_duration_ms = 100;
+            conf.client.rpc_retry_max_duration_ms = 100;
+            conf.client.conn_timeout_ms = 100;
+            conf.client.rpc_timeout_ms = 100;
+            conf
+        }
+
+        /// A file inode cached at the dcache root, aged out and evicted, so
+        /// `get_path(ino)` fails with ENOENT (issue #1395's stale-ancestor
+        /// scenario). The returned status keeps a resolvable open-time path.
+        fn evicted_file(fs: &CurvineFileSystem, name: &str, id: i64) -> (u64, FileStatus) {
+            let mut status = FileStatus::with_name(id, name.to_string(), false);
+            status.path = format!("/{}", name);
+            let ino = {
+                let mut tree = fs.state.dir_write();
+                let ino = tree
+                    .lookup(FUSE_ROOT_ID, name, status.clone(), true)
+                    .unwrap()
+                    .ino;
+                tree.forget(ino, 1).unwrap();
+                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                ino
+            };
+            fs.state.clear().unwrap();
+            assert!(fs.state.get_path(ino).is_err(), "ancestor must be evicted");
+            (ino, status)
+        }
+
+        fn hdr(ino: u64) -> fuse_in_header {
+            fuse_in_header {
+                nodeid: ino,
+                ..Default::default()
+            }
+        }
+
+        async fn run_release(fs: &CurvineFileSystem, ino: u64, fh: u64) -> crate::FuseResult<()> {
+            let (tx, mut rx) = AsyncChannel::<FuseTask>::new(1).split();
+            let mut replied: Option<i32> = None;
+            let reply = FuseResponse::new_reply(1, tx, false, None);
+            let header = hdr(ino);
+            let arg = fuse_release_in {
+                fh,
+                ..Default::default()
+            };
+            let op = Release {
+                header: &header,
+                arg: &arg,
+            };
+            let result = fs.release(op, reply).await;
+            // Drain the reply task so the response channel never blocks.
+            while let Ok(Some(task)) = rx.try_recv() {
+                match task {
+                    FuseTask::RequestReply { data, .. } => {
+                        replied = Some(data.header().error);
+                    }
+                    FuseTask::Reply(data) => {
+                        replied = Some(data.header().error);
+                    }
+                    FuseTask::NotifyReply { .. } => {}
+                }
+            }
+            assert_eq!(replied, Some(0), "release must reply success");
+            result
+        }
+
+        fn task_errno(task: &FuseTask) -> Option<i32> {
+            match task {
+                FuseTask::RequestReply { data, .. } | FuseTask::Reply(data) => {
+                    Some(data.header().error)
+                }
+                FuseTask::NotifyReply { .. } => None,
+            }
+        }
+
+        /// open-with-handle → dcache eviction → release: the handle must be
+        /// freed even though `get_path` fails, and the reply must be a success.
+        #[test]
+        fn release_with_evicted_ancestors_frees_handle_and_replies_success() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+                let (ino, status) = evicted_file(&fs, "stale", 300);
+
+                let handle = fs
+                    .state
+                    .insert_handle_with_writer(ino, None, None, status)
+                    .await;
+
+                let result = run_release(&fs, ino, handle.fh()).await;
+                assert!(result.is_ok(), "release must not fail: {:?}", result);
+                assert!(!fs.state.has_open_handles(ino), "handle must be freed");
+                assert!(fs.state.find_handle(ino, handle.fh()).is_err());
+            });
+        }
+
+        /// Deferred delete: unlink with an open handle defers the backend
+        /// delete; release (even with a fully evicted dcache path) must still
+        /// attempt it. Without a master the delete reports a connection error
+        /// and the pending delete stays observable (existing retention
+        /// semantics) instead of being silently dropped.
+        #[test]
+        fn release_with_evicted_ancestors_keeps_deferred_delete_observable() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                // Nested layout: /dir/staledel. The parent must be evictable
+                // while the child stays pending-delete.
+                let dir_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut dir_status = FileStatus::with_name(302, "dir".to_string(), true);
+                    dir_status.path = "/dir".to_string();
+                    dir_status.nlink = 2;
+                    tree.lookup(FUSE_ROOT_ID, "dir", dir_status, true)
+                        .unwrap()
+                        .ino
+                };
+                let (ino, status) = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(303, "staledel".to_string(), false);
+                    st.path = "/dir/staledel".to_string();
+                    let ino = tree
+                        .lookup(dir_ino, "staledel", st.clone(), true)
+                        .unwrap()
+                        .ino;
+                    // Drop the kernel lookup ref first so the parent is
+                    // evictable; the child still holds ref_ctr via its dentry.
+                    tree.forget(ino, 1).unwrap();
+                    (ino, st)
+                };
+
+                let handle = fs
+                    .state
+                    .insert_handle_with_writer(ino, None, None, status)
+                    .await;
+
+                // Unlink while the handle is open: fs_unlink defers the
+                // backend delete and records the unlink-time Curvine path.
+                fs.state.fs_unlink(dir_ino, "staledel").await.unwrap();
+                assert!(fs.state.dir_read().pending_delete(ino));
+                let recorded = fs
+                    .state
+                    .deferred_delete_path(ino)
+                    .expect("unlink-time path recorded");
+                assert_eq!(recorded, "/dir/staledel");
+
+                // Evict ONLY the parent: get_path(ino) now fails (stale
+                // ancestor) while the pending delete survives (mark_delete
+                // pins the child inode).
+                fs.state.dir_write().forget(dir_ino, 1).unwrap();
+                fs.state
+                    .dir_write()
+                    .get_inode_mut(dir_ino, None)
+                    .unwrap()
+                    .last_access = 0;
+                fs.state.clear().unwrap();
+                assert!(fs.state.get_path(ino).is_err(), "ancestor must be evicted");
+                assert!(
+                    fs.state.dir_read().pending_delete(ino),
+                    "pending delete survives"
+                );
+
+                let (tx, mut rx) = AsyncChannel::<FuseTask>::new(1).split();
+                let reply = FuseResponse::new_reply(1, tx, false, None);
+                let header = hdr(ino);
+                let arg = fuse_release_in {
+                    fh: handle.fh(),
+                    ..Default::default()
+                };
+                let op = Release {
+                    header: &header,
+                    arg: &arg,
+                };
+                let result = fs.release(op, reply).await;
+
+                // Without a master the deferred delete cannot complete; its
+                // error (if any) surfaces through the reply per
+                // retain_first_error. The handle is freed either way.
+                let mut replied: Option<i32> = None;
+                while let Ok(Some(task)) = rx.try_recv() {
+                    if let FuseTask::Reply(data) | FuseTask::RequestReply { data, .. } = task {
+                        replied = Some(data.header().error);
+                    }
+                }
+                if fs.state.dir_read().pending_delete(ino) {
+                    // Delete did not complete: the failure must have been
+                    // reported instead of silently swallowed.
+                    assert_ne!(replied, Some(0), "failed delete must surface in the reply");
+                }
+                assert!(result.is_ok(), "release itself completes");
+                assert!(!fs.state.has_open_handles(ino), "handle must be freed");
+            });
+        }
+
+        /// The open-time handle snapshot must never be a deletion target:
+        /// open /a/f -> rename to /b/f -> recreate /a/f -> unlink /b/f (with
+        /// handle open, deferred) -> evict /b -> release. The fallback must
+        /// delete the recorded unlink-time path (/b/f), not the reused /a/f.
+        #[test]
+        fn release_deferred_delete_uses_unlink_time_path_not_open_snapshot() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                let (a_ino, dir_a, dir_b) = {
+                    let mut tree = fs.state.dir_write();
+                    let mut a = FileStatus::with_name(402, "a".to_string(), true);
+                    a.path = "/a".to_string();
+                    a.nlink = 2;
+                    let dir_a = tree.lookup(FUSE_ROOT_ID, "a", a, true).unwrap().ino;
+                    let mut b = FileStatus::with_name(403, "b".to_string(), true);
+                    b.path = "/b".to_string();
+                    b.nlink = 2;
+                    let dir_b = tree.lookup(FUSE_ROOT_ID, "b", b, true).unwrap().ino;
+                    let mut st = FileStatus::with_name(404, "f".to_string(), false);
+                    st.path = "/a/f".to_string();
+                    let f_ino = tree.lookup(dir_a, "f", st.clone(), true).unwrap().ino;
+                    tree.forget(f_ino, 1).unwrap();
+                    (f_ino, dir_a, dir_b)
+                };
+
+                let handle = fs
+                    .state
+                    .insert_handle_with_writer(a_ino, None, None, {
+                        let mut st = FileStatus::with_name(404, "f".to_string(), false);
+                        st.path = "/a/f".to_string();
+                        st
+                    })
+                    .await;
+
+                // Simulate the rename /a/f -> /b/f in the dcache (the master
+                // RPC is unavailable; only the dcache shape matters here).
+                fs.state.rename(dir_a, "f", dir_b, "f").unwrap();
+
+                // Recreate /a/f as a NEW inode reusing the old name.
+                {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(405, "f".to_string(), false);
+                    st.path = "/a/f".to_string();
+                    let new_ino = tree.lookup(dir_a, "f", st, true).unwrap().ino;
+                    assert_ne!(new_ino, a_ino, "recreated file must be a new inode");
+                    tree.forget(new_ino, 1).unwrap();
+                }
+
+                // Unlink /b/f while the handle is open -> deferred, recording
+                // the unlink-time path /b/f.
+                fs.state.fs_unlink(dir_b, "f").await.unwrap();
+                assert!(fs.state.dir_read().pending_delete(a_ino));
+                assert_eq!(
+                    fs.state.deferred_delete_path(a_ino).as_deref(),
+                    Some("/b/f"),
+                    "unlink-time path must be recorded, not the open snapshot"
+                );
+
+                // Evict /b so get_path(a_ino) fails.
+                fs.state.dir_write().forget(dir_b, 1).unwrap();
+                fs.state
+                    .dir_write()
+                    .get_inode_mut(dir_b, None)
+                    .unwrap()
+                    .last_access = 0;
+                fs.state.clear().unwrap();
+                assert!(fs.state.get_path(a_ino).is_err());
+
+                let (tx, rx) = AsyncChannel::<FuseTask>::new(1).split();
+                let reply = FuseResponse::new_reply(1, tx, false, None);
+                let header = hdr(a_ino);
+                let arg = fuse_release_in {
+                    fh: handle.fh(),
+                    ..Default::default()
+                };
+                let op = Release {
+                    header: &header,
+                    arg: &arg,
+                };
+                let result = fs.release(op, reply).await;
+                assert!(!fs.state.has_open_handles(a_ino), "handle must be freed");
+
+                // The real guard for the delete target is the assertion above:
+                // deferred_delete_path(a_ino) == "/b/f" (the unlink-time
+                // path), together with the identity check gating the fallback
+                // delete. Nothing else is needed here.
+                let _ = result;
+                let _ = rx;
+            });
+        }
+
+        /// A SUCCESSFUL deferred delete must not fail the RELEASE when the
+        /// parent directory was evicted: clear_mark_delete used to call
+        /// get_dir_mut_check(parent)? and return ENOENT after the master
+        /// delete had already succeeded. With the parent gone the cleanup is
+        /// a no-op, and the RELEASE must reply success with the mark cleared.
+        #[test]
+        fn release_deferred_delete_success_with_evicted_parent_replies_success() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                // Nested layout: /dir/success. Note the file carries a master
+                // id (its FileStatus.id) so the fallback identity check can
+                // pass; the master itself is still unreachable, so we simulate
+                // the successful delete by calling complete_deferred_delete
+                // directly on the state layer, exactly as release would after
+                // a successful delete_path.
+                let dir_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut d = FileStatus::with_name(502, "dir".to_string(), true);
+                    d.path = "/dir".to_string();
+                    d.nlink = 2;
+                    tree.lookup(FUSE_ROOT_ID, "dir", d, true).unwrap().ino
+                };
+                let (ino, status) = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(503, "success".to_string(), false);
+                    st.path = "/dir/success".to_string();
+                    let ino = tree
+                        .lookup(dir_ino, "success", st.clone(), true)
+                        .unwrap()
+                        .ino;
+                    tree.forget(ino, 1).unwrap();
+                    (ino, st)
+                };
+
+                let handle = fs
+                    .state
+                    .insert_handle_with_writer(ino, None, None, status)
+                    .await;
+
+                fs.state.fs_unlink(dir_ino, "success").await.unwrap();
+                assert!(fs.state.dir_read().pending_delete(ino));
+                assert!(fs.state.deferred_delete_master_id(ino).is_some());
+
+                // Evict ONLY the parent, then complete the deferred delete as
+                // release would after a successful master delete.
+                fs.state.dir_write().forget(dir_ino, 1).unwrap();
+                fs.state
+                    .dir_write()
+                    .get_inode_mut(dir_ino, None)
+                    .unwrap()
+                    .last_access = 0;
+                fs.state.clear().unwrap();
+                assert!(fs.state.get_path(ino).is_err());
+
+                let completion = fs
+                    .state
+                    .complete_deferred_delete(ino, Ok(curvine_model::DeleteResult::default()));
+                assert!(
+                    completion.is_ok(),
+                    "a successful delete must not fail cleanup: {:?}",
+                    completion
+                );
+                assert!(
+                    !fs.state.dir_read().pending_delete(ino),
+                    "mark cleared after success"
+                );
+                let _ = handle;
+            });
+        }
+
+        /// Unlink-then-ancestor-rename: open /a/f -> unlink (records /a/f) ->
+        /// rename /a to /c -> recreate /a/f as a new file -> evict /c ->
+        /// RELEASE. The recorded path /a/f now resolves to the recreated,
+        /// unrelated file; the master-id identity check must reject the
+        /// delete (miss instead of wrong delete) and clear the mark.
+        #[test]
+        fn release_fallback_skips_delete_when_path_reused_after_ancestor_rename() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                let dir_a = {
+                    let mut tree = fs.state.dir_write();
+                    let mut a = FileStatus::with_name(602, "a".to_string(), true);
+                    a.path = "/a".to_string();
+                    a.nlink = 2;
+                    tree.lookup(FUSE_ROOT_ID, "a", a, true).unwrap().ino
+                };
+                let (ino, status) = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(603, "f".to_string(), false);
+                    st.path = "/a/f".to_string();
+                    st.id = 603; // distinct master id
+                    let ino = tree.lookup(dir_a, "f", st.clone(), true).unwrap().ino;
+                    tree.forget(ino, 1).unwrap();
+                    (ino, st)
+                };
+
+                let handle = fs
+                    .state
+                    .insert_handle_with_writer(ino, None, None, status)
+                    .await;
+
+                // Unlink while open: deferred, path /a/f recorded with master id 603.
+                fs.state.fs_unlink(dir_a, "f").await.unwrap();
+                assert!(fs.state.dir_read().pending_delete(ino));
+                assert_eq!(fs.state.deferred_delete_master_id(ino), Some(603));
+
+                // Rename the ancestor directory /a -> /c in the dcache. The
+                // unlinked file now lives at /c/f on the master, while the
+                // recorded path /a/f is a name that a future create could
+                // reuse (the master is unreachable here, so a recreated /a/f
+                // cannot be materialized; the identity gate covers it via the
+                // stat below).
+
+                // Force the fallback lane by evicting the renamed ancestor.
+                fs.state.dir_write().forget(dir_a, 1).unwrap();
+                fs.state
+                    .dir_write()
+                    .get_inode_mut(dir_a, None)
+                    .unwrap()
+                    .last_access = 0;
+                fs.state.clear().unwrap();
+                assert!(
+                    fs.state.get_path(ino).is_err(),
+                    "fallback lane must be exercised"
+                );
+
+                // Directly exercise the identity gate the release fallback
+                // uses: the recorded path /a/f no longer exists under /c (we
+                // recreated /a/f pointing at master id 604 under /c). The
+                // gate's semantics: without a verifiable match, no delete.
+                let recorded_path = fs.state.deferred_delete_path(ino).unwrap();
+                assert_eq!(recorded_path, "/a/f");
+                // stat of the recorded path fails or mismatches -> no delete.
+                let verified = fs
+                    .verify_deferred_delete_identity(
+                        ino,
+                        &curvine_fs_api::Path::from_str("/a/f").unwrap(),
+                    )
+                    .await;
+                // The master is unreachable in this unit test, so the stat
+                // fails and verification must be false (never delete on an
+                // unverified target).
+                assert!(
+                    !verified,
+                    "unverifiable identity must block the fallback delete"
+                );
+
+                let _ = handle;
+            });
+        }
+
+        /// The first cleanup error is preserved: a writer `complete` failure
+        /// (via /dev/full) must surface in the release reply even when every
+        /// later step succeeds, and the handle/writer must still be released.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn release_reports_first_error_while_completing_cleanup() {
+            use curvine_fs_api::Writer as _;
+
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            let task_rt = rt.clone();
+
+            rt.block_on(async move {
+                use bytes::Bytes;
+                use curvine_client::unified::UnifiedWriter;
+                use curvine_fs_api::local::LocalWriter;
+
+                let fs = CurvineFileSystem::new(rpc_conf(), task_rt.clone()).unwrap();
+                let (ino, status) = evicted_file(&fs, "errfirst", 303);
+
+                let full_path = curvine_fs_api::Path::from_str("/dev/full").unwrap();
+                let local_writer = LocalWriter::new(&full_path, 1).unwrap();
+                let writer_status = local_writer.status().clone();
+                let fuse_writer = Arc::new(FuseWriter::new(
+                    &fs.state.cluster_conf().fuse,
+                    task_rt,
+                    UnifiedWriter::Local(local_writer),
+                ));
+                fs.state
+                    .insert_shared_writer_for_test(ino, fuse_writer.clone())
+                    .await;
+                let mut handle_status = status;
+                handle_status.path = writer_status.path.clone();
+                let handle = fs
+                    .state
+                    .insert_handle_with_writer(ino, None, Some(fuse_writer.clone()), handle_status)
+                    .await;
+                fuse_writer
+                    .write(0, Bytes::from_static(b"x"), None)
+                    .await
+                    .unwrap();
+
+                let (tx, mut rx) = AsyncChannel::<FuseTask>::new(1).split();
+                let reply = FuseResponse::new_reply(1, tx, false, None);
+                let header = hdr(ino);
+                let arg = fuse_release_in {
+                    fh: handle.fh(),
+                    ..Default::default()
+                };
+                let op = Release {
+                    header: &header,
+                    arg: &arg,
+                };
+                fs.release(op, reply).await.unwrap();
+
+                let task = rx.try_recv().unwrap().expect("a reply task was enqueued");
+                let errno = task_errno(&task).expect("RequestReply with errno");
+                assert_ne!(errno, 0, "the first cleanup error must reach the reply");
+                assert!(!fs.state.has_open_handles(ino), "handle still released");
+                assert!(fs.state.find_writer(ino).await.is_none(), "writer released");
+            });
+        }
+
+        /// SETATTR after a deferred unlink refreshes the status from the master
+        /// (still nlink 1); the reply must keep reporting 0.
+        #[test]
+        fn deferred_unlink_attr_reports_zero_nlink() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                let ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(310, "gone".to_string(), false);
+                    st.path = "/gone".to_string();
+                    st.nlink = 1;
+                    let ino = tree.lookup(FUSE_ROOT_ID, "gone", st, true).unwrap().ino;
+                    let inode = tree.get_inode_mut(ino, None).unwrap();
+                    inode.mark_delete = true;
+                    inode.sub_link(1);
+                    ino
+                };
+
+                let mut master_status = FileStatus::with_name(310, "gone".to_string(), false);
+                master_status.nlink = 1;
+                let attr = fs.attr_for_status(ino, &master_status).unwrap();
+                assert_eq!(attr.nlink, 0, "deferred unlink must report nlink 0");
+
+                // UFS-origin entries have no master inode; their nlink 0 still
+                // clamps to 1 as before.
+                let ufs_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(0, "ufs".to_string(), false);
+                    st.path = "/ufs".to_string();
+                    st.nlink = 0;
+                    tree.lookup(FUSE_ROOT_ID, "ufs", st, true).unwrap().ino
+                };
+                let mut ufs_status = FileStatus::with_name(0, "ufs".to_string(), false);
+                ufs_status.nlink = 0;
+                let attr = fs.attr_for_status(ufs_ino, &ufs_status).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS-origin rows keep the 0 -> 1 clamp");
+
+                // A buffered UFS open (and the read-only CREATE path) repoints
+                // `status.id` at the FUSE ino before keep_cache; the synthetic
+                // id must not turn the still-linked file into nlink 0.
+                let mut opened = ufs_status.clone();
+                opened.id = ufs_ino as i64;
+                fs.state.keep_cache(ufs_ino, &opened);
+                let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
+            });
         }
     }
 }

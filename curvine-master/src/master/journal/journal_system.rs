@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab wired SecurityConf Raft RPC auth/TLS into
+// JournalSystem initialization, 2026-12-23.
 use crate::master::fs::{MasterFilesystem, WorkerManager};
 use crate::master::journal::{JournalLoader, JournalWriter};
 use crate::master::meta::inode::ttl::TtlBucketList;
+use crate::master::meta::store::InodeStore;
 use crate::master::meta::FsDir;
 use crate::master::quota::eviction::evictor::{Evictor, LFUEvictor, LRUEvictor};
 use crate::master::quota::eviction::types::EvictionPolicy;
 use crate::master::quota::eviction::EvictionConf;
 use crate::master::{
-    JobManager, MasterMonitor, MetaRaftJournal, MountManager, QuotaManager, SyncFsDir,
-    SyncWorkerManager,
+    MasterMonitor, MetaRaftJournal, MountManager, QuotaManager, SyncFsDir, SyncWorkerManager,
 };
-use curvine_config::ClusterConf;
+use curvine_config::{ClusterConf, JournalBackend};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_raft::conf::JournalConfExt;
@@ -32,12 +34,13 @@ use curvine_raft::raft::storage::{AppStorage, LogStorage, RocksLogStorage};
 use curvine_raft::raft::{RaftClient, RaftResult, RoleMonitor, RoleStateListener};
 use curvine_runtime::common::FileUtils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
-use curvine_runtime::sync::StateCtl;
+use curvine_runtime::sync::{AtomicCounter, StateCtl};
 use prost::Message;
 use raft::eraftpb::Entry;
 use raft::Storage;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 // Send and replay metadata operation logs based on raft.
@@ -49,7 +52,6 @@ pub struct JournalSystem {
     master_monitor: MasterMonitor,
     mount_manager: Arc<MountManager>,
     quota_manager: Arc<QuotaManager>,
-    job_manager: Arc<JobManager>,
 }
 
 struct FsInitParts {
@@ -59,7 +61,6 @@ struct FsInitParts {
     fs: MasterFilesystem,
     mount_manager: Arc<MountManager>,
     quota_manager: Arc<QuotaManager>,
-    job_manager: Arc<JobManager>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -79,7 +80,6 @@ impl JournalSystem {
         master_monitor: MasterMonitor,
         mount_manager: Arc<MountManager>,
         quota_manager: Arc<QuotaManager>,
-        job_manager: Arc<JobManager>,
     ) -> Self {
         Self {
             rt,
@@ -89,18 +89,18 @@ impl JournalSystem {
             master_monitor,
             mount_manager,
             quota_manager,
-            job_manager,
         }
     }
 
     fn build_fs_parts(
         conf: &ClusterConf,
+        journal_conf: &curvine_config::JournalConf,
         rt: Arc<Runtime>,
         master_monitor: MasterMonitor,
     ) -> FsResult<FsInitParts> {
         let worker_manager = SyncWorkerManager::new(WorkerManager::new(conf)?);
-        let client = RaftClient::from_conf(rt.clone(), &conf.journal);
-        let journal_writer = Arc::new(JournalWriter::new(conf.testing, client, &conf.journal)?);
+        let client = RaftClient::from_conf(rt.clone(), journal_conf);
+        let journal_writer = Arc::new(JournalWriter::new(conf.testing, client, journal_conf)?);
 
         let ttl_bucket_list = Arc::new(TtlBucketList::new(
             conf.master.ttl_bucket_interval_ms() as i64
@@ -134,13 +134,6 @@ impl JournalSystem {
             conf.testing,
         );
 
-        let job_manager = Arc::new(JobManager::from_cluster_conf(
-            fs.clone(),
-            mount_manager.clone(),
-            rt,
-            conf,
-        ));
-
         Ok(FsInitParts {
             worker_manager,
             journal_writer,
@@ -148,7 +141,6 @@ impl JournalSystem {
             fs,
             mount_manager,
             quota_manager,
-            job_manager,
         })
     }
 
@@ -169,6 +161,16 @@ impl JournalSystem {
         );
 
         if meta_state == MasterDataDirState::RocksDb && journal_state == MasterDataDirState::RocksDb
+        {
+            return Ok(());
+        }
+
+        // An interrupted rebuild already validated the journal and discarded
+        // the derived meta store; the journal loader resets and replays it
+        // again on this start, so the half-built meta dir is not authoritative.
+        if journal_state == MasterDataDirState::RocksDb
+            && InodeStore::rebuild_marker_path(&meta_db_conf).try_exists()?
+            && meta_state != MasterDataDirState::RocksDb
         {
             return Ok(());
         }
@@ -273,6 +275,11 @@ impl JournalSystem {
     }
 
     pub fn from_conf(conf: &ClusterConf) -> FsResult<Self> {
+        if conf.journal.backend == JournalBackend::OpenRaft {
+            return err_box!(
+                "journal.backend=\"openraft\" is not wired yet; set journal.backend=\"raft-rs\""
+            );
+        }
         // Check the persistent marker before any directory formatting, even if
         // the configuration flag was removed during an interrupted recovery.
         let local_id = conf.journal.node_id()?;
@@ -296,8 +303,18 @@ impl JournalSystem {
         }
 
         let role_monitor = RoleMonitor::new();
-        let master_monitor = MasterMonitor::new(role_monitor.read_ctl(), StateCtl::new(0));
-        let parts = Self::build_fs_parts(conf, rt.clone(), master_monitor.clone())?;
+        let follower_readiness = role_monitor.follower_readiness();
+        let term = Arc::new(AtomicU64::new(0));
+        let applied_term = Arc::new(AtomicCounter::new(0));
+        let master_monitor = MasterMonitor::with_term_and_follower_readiness(
+            role_monitor.read_ctl(),
+            StateCtl::new(0),
+            term.clone(),
+            follower_readiness.clone(),
+        )
+        .with_applied_term(applied_term.clone());
+        let journal_conf = conf.journal_conf_with_security();
+        let parts = Self::build_fs_parts(conf, &journal_conf, rt.clone(), master_monitor.clone())?;
 
         let raft_journal = MetaRaftJournal::new(
             rt.clone(),
@@ -306,12 +323,15 @@ impl JournalSystem {
                 rt.clone(),
                 parts.fs_dir.clone(),
                 parts.mount_manager.clone(),
-                &conf.journal,
-                parts.job_manager.clone(),
+                &journal_conf,
+                conf,
                 log_store,
                 parts.journal_writer.clone(),
+                follower_readiness,
+                term,
+                applied_term,
             )?,
-            conf.journal.clone(),
+            journal_conf,
             role_monitor,
         );
 
@@ -323,7 +343,6 @@ impl JournalSystem {
             master_monitor,
             parts.mount_manager,
             parts.quota_manager,
-            parts.job_manager,
         );
 
         Ok(js)
@@ -333,7 +352,13 @@ impl JournalSystem {
     pub fn fs_only_for_test(conf: &ClusterConf) -> FsResult<MasterFilesystem> {
         let rt = conf.journal.create_runtime();
         let master_monitor = MasterMonitor::new(StateCtl::new(0), StateCtl::new(0));
-        Ok(Self::build_fs_parts(conf, rt, master_monitor)?.fs)
+        // Namespace mutations are gated on serving readiness (#2297), so a
+        // monitor that was never elected cannot create anything. Tests that need
+        // a follower, or a leader still replaying its inherited tail, set the
+        // role and term explicitly.
+        master_monitor.set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        let journal_conf = conf.journal_conf_with_security();
+        Ok(Self::build_fs_parts(conf, &journal_conf, rt, master_monitor)?.fs)
     }
 
     pub async fn start(self) -> FsResult<RoleStateListener> {
@@ -356,7 +381,6 @@ impl JournalSystem {
             master_monitor,
             mount_manager,
             quota_manager,
-            job_manager,
         } = self;
 
         let _ = rt.block_on(raft_journal.app_store().shutdown());
@@ -366,7 +390,6 @@ impl JournalSystem {
         drop(master_monitor);
         drop(mount_manager);
         drop(quota_manager);
-        drop(job_manager);
         match Arc::try_unwrap(rt) {
             Ok(rt) => rt.shutdown_background(),
             Err(rt) => drop(rt),
@@ -379,6 +402,11 @@ impl JournalSystem {
 
     pub fn worker_manager(&self) -> SyncWorkerManager {
         self.worker_manager.clone()
+    }
+
+    // The raft log store, i.e. the journal RocksDB.
+    pub fn log_store(&self) -> RocksLogStorage {
+        self.raft_journal.log_store().clone()
     }
 
     #[doc(hidden)]
@@ -410,10 +438,6 @@ impl JournalSystem {
 
     pub fn quota_manager(&self) -> Arc<QuotaManager> {
         self.quota_manager.clone()
-    }
-
-    pub fn job_manager(&self) -> Arc<JobManager> {
-        self.job_manager.clone()
     }
 
     // Create a snapshot manually, dedicated for testing.

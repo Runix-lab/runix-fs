@@ -1,0 +1,62 @@
+# Container-ready Master configuration for Runix FS Cloud Service (AWS Marketplace).
+# Install to `/etc/runixfs/master/master.toml` (mode 0600, owned by uid 1000).
+# Server cert SANs must include `master.fs.runixcloud.io`, `runixfs-master`, and `127.0.0.1`.
+
+format_master = false
+format_worker = false
+testing = false
+cluster_id = "runixfs"
+
+[master]
+hostname = "runixfs-master"
+rpc_port = 8995
+web_port = 9001
+meta_dir = "/var/lib/runixfs/meta"
+audit_logging_enabled = true
+redact_mount_secrets_in_rpc = true
+allow_privileged_mount_secrets_in_rpc = true
+web_write_enabled = false
+
+[master.rocksdb]
+disable_wal = false
+
+[journal]
+enable = true
+hostname = "runixfs-master"
+rpc_port = 8996
+journal_dir = "/var/lib/runixfs/journal"
+journal_addrs = [
+    { id = 1, hostname = "runixfs-master", port = 8996 },
+]
+
+[worker]
+hostname = "runixfs-worker"
+rpc_port = 8997
+web_port = 9002
+data_dir = ["[DISK]/var/lib/runixfs/data"]
+
+[client]
+hostname = "runixfs-master"
+master_addrs = [
+    { hostname = "runixfs-master", port = 8995 },
+]
+
+[security]
+auth_enabled = true
+web_auth_enabled = true
+admin_token = "REPLACE_WITH_64_HEX_ADMIN_TOKEN"
+worker_token = "REPLACE_WITH_64_HEX_WORKER_TOKEN"
+client_auth_token = "REPLACE_WITH_64_HEX_WORKER_TOKEN"
+
+tls_enabled = true
+tls_cert_path = "/etc/runixfs/master/tls/server.crt"
+tls_key_path = "/etc/runixfs/master/tls/server.key"
+tls_ca_path = "/etc/runixfs/master/tls/ca.crt"
+tls_require_client_cert = false
+
+web_tls_enabled = true
+web_tls_cert_path = "/etc/runixfs/master/tls/web.crt"
+web_tls_key_path = "/etc/runixfs/master/tls/web.key"
+
+client_tls_ca_path = "/etc/runixfs/master/tls/ca.crt"
+client_tls_server_name = "master.fs.runixcloud.io"

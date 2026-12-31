@@ -3,6 +3,9 @@ name = "curvine-config"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Curvine configuration."
 
 [dependencies]
 curvine-error = { workspace = true }
@@ -22,6 +25,9 @@ clap = { workspace = true }
 log = { workspace = true }
 if-addrs = { workspace = true }
 regex = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [features]
 default = []

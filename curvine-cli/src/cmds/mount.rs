@@ -12,18 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cmds::TransferStatusCommand;
 use crate::util::*;
 use clap::Parser;
 use curvine_core_error::{err_box, CommonResult};
-use curvine_error::{ErrorKind, FsError};
+use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::ProtoUtils;
-use curvine_model::{AccessMode, MountOptions, Provider, StorageType, TtlAction, WriteType};
+use curvine_model::{
+    covering_mount_for_cv, is_sensitive_config_key, normalize_mount_cv_path, resync_ufs_start,
+    AccessMode, MountInfo, MountOptions, Provider, StorageType, TransferCommand, TransferState,
+    TtlAction, WriteType,
+};
+use curvine_proto::display::{
+    access_mode_to_str, provider_to_str, storage_type_to_str, ttl_action_to_str, write_type_to_str,
+};
 use curvine_runtime::common::{ByteUnit, DurationUnit};
+use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::{UfsFileSystem, UnifiedFileSystem};
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 #[derive(Parser, Debug)]
 pub struct MountCommand {
@@ -46,12 +54,23 @@ pub struct MountCommand {
     #[arg(long = "check-path-consist", default_value_t = true, action = clap::ArgAction::Set)]
     check_path_consist: bool,
 
-    /// When reading, verify cache against UFS (mtime and len)
-    #[arg(long = "read-verify-ufs", default_value_t = false)]
-    read_verify_ufs: bool,
+    /// When reading, verify cache against UFS (mtime and len).
+    ///
+    /// Bare `--read-verify-ufs` means true; disable it with `--read-verify-ufs=false`
+    /// (the `=` is required so a following path is never taken as the value).
+    /// Omitted when used with --update, where the stored setting is kept.
+    #[arg(
+        long = "read-verify-ufs",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    read_verify_ufs: Option<bool>,
 
-    #[arg(long, default_value = "7d")]
-    ttl_ms: String,
+    /// Lifetime of cached data, such as 1h or 7d. 0 means cached data never expires.
+    /// Independent of --auto-cache. Default for new mounts: 7d. Omitted when used with --update.
+    #[arg(long)]
+    ttl_ms: Option<String>,
 
     #[arg(long)]
     replicas: Option<i32>,
@@ -64,20 +83,19 @@ pub struct MountCommand {
 
     #[arg(
         long,
-        default_value = "fs_mode",
-        help = "Write type: cache_mode, fs_mode"
+        help = "Write type: cache_mode, fs_mode. Default for a new regular mount: fs_mode. A bind view always inherits the source's write type; a bind whose write type differs is rejected. Cannot be changed on update: unmount and mount it again."
     )]
-    write_type: String,
+    write_type: Option<String>,
 
     #[arg(
         long,
-        help = "UFS provider: auto, oss-hdfs, opendal. Controls which implementation to use for the given scheme."
+        help = "UFS provider: auto, oss-hdfs, opendal, cosn. Controls which implementation to use for the given scheme."
     )]
     provider: Option<String>,
 
     #[arg(
         long,
-        help = "Whether to automatically submit a cache job on cache miss or invalid cache. Values: true, false. Default for new mounts: true."
+        help = "Whether to automatically submit a cache job on cache miss or invalid cache. Independent of --ttl-ms. Values: true, false. Default for new mounts: true."
     )]
     auto_cache: Option<bool>,
 
@@ -96,83 +114,62 @@ pub struct MountCommand {
     #[arg(long, default_value_t = false)]
     check: bool,
 
-    /// Perform a dry run: scan and report differences without create/delete/set_attr changes.
+    /// Skip the UFS reachability probe performed before mounting.
+    ///
+    /// A `role`/`auto` S3 mount or a `cosn.credentials.type=auto` COSN mount resolves its
+    /// credentials/configuration from the runtime environment of every participant, which the host
+    /// running `cv mount` usually does not have. Use this flag when the identity only exists on
+    /// the cluster side; UFS access failures then surface on the first data access instead of at
+    /// mount time.
+    #[arg(long = "skip-ufs-probe", default_value_t = false)]
+    skip_ufs_probe: bool,
+
+    /// Resync only: plan the resync and report what would change, without
+    /// changing any Curvine metadata.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 
+    /// Resync only: also load the data of every entry the resync creates.
+    /// Without it a created entry is UFS-only metadata and its data is read
+    /// through from the UFS on first access.
     #[arg(long, default_value_t = false)]
-    verbose: bool,
-}
+    load: bool,
 
-#[derive(Default)]
-struct ResyncStats {
-    scanned: usize,
-    skip_same_mtime: usize,
-    skip_ufs_time_zero: usize,
-    recreated: usize,
-    failed: usize,
-}
+    /// Follow the resync transfer job until it finishes (`cv mount resync`, and
+    /// the automatic resync of a first fs_mode mount).
+    #[arg(long, short = 'w', default_value_t = false)]
+    watch: bool,
 
-struct ResyncProgress {
-    label: String,
-    start: Instant,
-    last_print: Instant,
-    interval: Duration,
-}
+    /// Bind this view to an existing Curvine mount or a directory below it
+    /// (source cv path). The source's UFS and inode tree are shared;
+    /// `ufs_path` must be empty.
+    #[arg(long = "bind-source", value_name = "CV_PATH")]
+    bind_source: Option<String>,
 
-impl ResyncProgress {
-    fn new(label: impl Into<String>) -> Self {
-        let now = Instant::now();
-        Self {
-            label: label.into(),
-            start: now,
-            last_print: now.checked_sub(Duration::from_millis(500)).unwrap_or(now),
-            interval: Duration::from_millis(500),
-        }
-    }
-
-    fn tick(&mut self, stats: &ResyncStats, pending_dirs: usize) {
-        let now = Instant::now();
-        if now.duration_since(self.last_print) < self.interval {
-            return;
-        }
-        self.last_print = now;
-        self.render(stats, pending_dirs, false);
-    }
-
-    fn finish(&mut self, stats: &ResyncStats) {
-        self.render(stats, 0, true);
-    }
-
-    fn render(&self, stats: &ResyncStats, pending_dirs: usize, done: bool) {
-        let elapsed = self.start.elapsed().as_secs_f32();
-        let status = if done { "done" } else { "running" };
-        eprint!(
-            "\r[resync:{}] status={} elapsed={:.1}s scanned={} recreated={} skipped={} failed={} pending_dirs={}",
-            self.label,
-            status,
-            elapsed,
-            stats.scanned,
-            stats.recreated,
-            stats.skip_same_mtime + stats.skip_ufs_time_zero,
-            stats.failed,
-            pending_dirs
-        );
-        let _ = io::stderr().flush();
-        if done {
-            eprintln!();
-        }
-    }
-}
-
-fn is_cv_dir_missing(err: &FsError) -> bool {
-    matches!(err.kind(), ErrorKind::FileNotFound | ErrorKind::Expired)
+    /// Show the full effective configuration of the mount point that contains the given
+    /// Curvine path, including every `-c` property stored on the master. Mutually exclusive
+    /// with the mount/resync positional paths and --update.
+    #[arg(long, conflicts_with_all = ["ufs_path", "cv_path", "update"])]
+    info: Option<String>,
 }
 
 impl MountCommand {
-    pub async fn execute(&self, fs: UnifiedFileSystem) -> CommonResult<()> {
+    pub async fn execute(
+        &self,
+        fs: UnifiedFileSystem,
+        transfer_client: TransferClient,
+    ) -> CommonResult<()> {
         if self.ufs_path.trim() == "resync" {
-            return self.execute_resync(fs).await;
+            return self.execute_resync(fs, transfer_client).await;
+        }
+
+        // Show the full configuration of a single mount point.
+        if let Some(path) = self.info.as_deref() {
+            return self.execute_info(fs, path).await;
+        }
+
+        if let Some(source) = self.bind_source.as_deref() {
+            return self.execute_bind(fs, source).await;
         }
 
         // If no path argument is given, all mount points are listed.
@@ -309,209 +306,247 @@ impl MountCommand {
             );
         }
 
-        let mnt_opts = self.to_mnt_opts()?;
-        let should_auto_resync = !self.update
+        let mut mnt_opts = self.to_mnt_opts()?;
+        if self.update && mnt_opts.read_verify_ufs.is_none() {
+            // `MountOptions::read_verify_ufs` is optional so a master with this
+            // change keeps the stored value when the flag is omitted. A master
+            // built before it still decodes the field as a required `bool`
+            // (absent -> false) and would clear the stored setting, so echo the
+            // stored value here: `--update` then sends the right value on every
+            // master version.
+            let stored = fs.fs_client().get_mount_info(&cv_path).await?;
+            fill_stored_read_verify_ufs(&mut mnt_opts, stored.as_ref());
+        }
+        let s3_environment_credential = s3_uses_environment_credential(&mnt_opts.add_properties);
+        let cosn_environment_credential =
+            cosn_uses_environment_credential(&mnt_opts.add_properties);
+        // A first fs_mode mount imports the UFS tree's metadata. The resync runs
+        // as a transfer job on the cluster, under the cluster's UFS identity,
+        // so it does not depend on what this host can reach.
+        let first_fs_mode_mount = !self.update
             && matches!(mnt_opts.write_type, WriteType::FsMode)
             && fs.fs_client().get_mount_info(&cv_path).await?.is_none();
 
-        let ufs = UfsFileSystem::new(
-            &ufs_path,
-            mnt_opts.add_properties.clone(),
-            mnt_opts.provider,
-        )
-        .map_err(|err| {
-            FsError::common(format!(
-                "Unable to initialize UFS {}: {}. Verify the URI, mount configuration, and credentials.",
-                ufs_path.full_path(),
-                err
-            ))
-        })?;
-        ufs.list_status(&ufs_path).await.map_err(|err| {
-            FsError::common(format!(
-                "Unable to access UFS {}: {}. Verify the endpoint, credentials, and network connectivity.",
-                ufs_path.full_path(),
-                err
-            ))
-        })?;
+        if self.skip_ufs_probe {
+            println!("│ ⏭️  UFS probe skipped (--skip-ufs-probe).");
+        } else {
+            if s3_environment_credential {
+                eprintln!(
+                    "Warning: this mount resolves its S3 credential from the runtime environment of each participant.\n  \
+                     The probe below uses this host's identity; if this host has no source identity the probe fails.\n  \
+                     Re-run with --skip-ufs-probe to mount without probing."
+                );
+            } else if cosn_environment_credential {
+                eprintln!(
+                    "Warning: this mount reads its COSN configuration from the core-site.xml of each participant.\n  \
+                     The probe below uses this host's environment; if this host has no matching core-site.xml the probe fails.\n  \
+                     Re-run with --skip-ufs-probe to mount without probing."
+                );
+            }
+
+            let ufs = UfsFileSystem::new(
+                &ufs_path,
+                mnt_opts.add_properties.clone(),
+                mnt_opts.provider,
+            )
+            .map_err(|err| {
+                FsError::common(format!(
+                    "Unable to initialize UFS {}: {}. Verify the URI, mount configuration, and credentials.",
+                    ufs_path.full_path(),
+                    err
+                ))
+            })?;
+            ufs.list_status(&ufs_path).await.map_err(|err| {
+                FsError::common(format!(
+                    "Unable to access UFS {}: {}. Verify the endpoint, credentials, and network connectivity.",
+                    ufs_path.full_path(),
+                    err
+                ))
+            })?;
+        }
 
         handle_rpc_result(fs.mount(&ufs_path, &cv_path, mnt_opts)).await;
         println!("│ ✅️ mount success.");
-        if should_auto_resync {
-            println!("│ 🔄 first mount detected, start resync...");
-            self.run_resync(&fs, &cv_path, "auto").await?;
+        if first_fs_mode_mount {
+            println!("│ 🔄 first mount detected, submitting a resync...");
+            // The mount itself succeeded; a resync that cannot be submitted (or
+            // does not finish cleanly) is reported, not turned into a failed
+            // mount.
+            if let Err(err) = self.submit_resync(&fs, transfer_client, &cv_path).await {
+                eprintln!(
+                    "Warning: the mount succeeded but its resync did not: {err}\n  \
+                     Import the UFS metadata with: cv mount resync {}",
+                    cv_path.path()
+                );
+            }
         }
         Ok(())
     }
 
-    async fn execute_resync(&self, fs: UnifiedFileSystem) -> CommonResult<()> {
+    async fn execute_info(&self, fs: UnifiedFileSystem, path: &str) -> CommonResult<()> {
+        let path = path.trim();
+        if path.is_empty() {
+            return err_box!("--info requires a Curvine path, e.g. `cv mount --info /mount/point`");
+        }
+
+        let cv_path = Path::from_str(path)?;
+        let mount = match fs.fs_client().get_mount_info(&cv_path).await? {
+            Some(v) => v,
+            None => return err_box!("no mount point found for path: {}", path),
+        };
+
+        print!("{}", format_mount_detail(&mount));
+        Ok(())
+    }
+
+    async fn execute_resync(
+        &self,
+        fs: UnifiedFileSystem,
+        transfer_client: TransferClient,
+    ) -> CommonResult<()> {
         let cv_path = Path::from_str(&self.cv_path)?;
         if !cv_path.is_cv() {
             return err_box!("resync requires a curvine path, got: {}", self.cv_path);
         }
-        self.run_resync(&fs, &cv_path, "manual").await
+        self.submit_resync(&fs, transfer_client, &cv_path).await
     }
 
-    async fn run_resync(
+    async fn execute_bind(&self, fs: UnifiedFileSystem, source: &str) -> CommonResult<()> {
+        if self.update {
+            eprintln!("Error: --bind-source cannot be combined with --update");
+            std::process::exit(1);
+        }
+        // `cv mount --bind-source /data /view` puts the view in the first
+        // positional (ufs_path); accept it there when cv_path is empty.
+        let view_path = if self.cv_path.trim().is_empty() {
+            self.ufs_path.trim()
+        } else {
+            self.cv_path.trim()
+        };
+        if view_path.is_empty() {
+            eprintln!("Error: Curvine Path cannot be empty");
+            std::process::exit(1);
+        }
+        if !self.cv_path.trim().is_empty() && !self.ufs_path.trim().is_empty() {
+            eprintln!("Error: --bind-source cannot be combined with a UFS path");
+            std::process::exit(1);
+        }
+
+        let source_path = match normalize_mount_cv_path(source) {
+            Ok(path) => path,
+            Err(message) => {
+                eprintln!("Error: {message}");
+                std::process::exit(1);
+            }
+        };
+        let rep = handle_rpc_result(fs.fs_client().get_mount_table()).await;
+        let mounts: Vec<MountInfo> = rep
+            .mount_table
+            .iter()
+            .map(|proto| ProtoUtils::mount_info_from_pb(proto.clone()))
+            .collect();
+        let Some((source_info, source_sub_path)) = covering_mount_for_cv(&mounts, &source_path)
+        else {
+            eprintln!("Error: bind source {} is not a mount", source_path);
+            std::process::exit(1);
+        };
+        if source_info.bind_of.is_some() {
+            if source_sub_path.is_empty() {
+                eprintln!("Error: bind source {} is itself a bind view", source_path);
+            } else {
+                eprintln!(
+                    "Error: bind source {} is inside bind view {}",
+                    source_path, source_info.cv_path
+                );
+            }
+            std::process::exit(1);
+        }
+        let source_id = source_info.mount_id;
+        let source_sub_path = source_sub_path.to_string();
+
+        let opts = self.to_mnt_opts()?;
+        let view = Path::from_str(view_path)?;
+        handle_rpc_result(fs.bind_mount(&view, source_id, &source_sub_path, opts)).await;
+        if source_sub_path.is_empty() {
+            println!("Bound {} to {}", view_path, source_path);
+        } else {
+            println!(
+                "Bound {} to {} (subdirectory {})",
+                view_path, source_path, source_sub_path
+            );
+        }
+        Ok(())
+    }
+
+    /// Submits a resync of `cv_path` (a mount root or any path below it) as a
+    /// transfer job. The transfer service walks the UFS and the workers
+    /// rewrite the metadata; this only resolves the UFS side and follows the
+    /// job when `--watch` is set.
+    async fn submit_resync(
         &self,
         fs: &UnifiedFileSystem,
+        transfer_client: TransferClient,
         cv_path: &Path,
-        trigger: &str,
     ) -> CommonResult<()> {
-        let client = fs.fs_client();
-
-        let mount = match client.get_mount_info(cv_path).await? {
-            Some(v) => v,
-            None => return err_box!("mount info not found for {}", cv_path),
+        let mount = match fs.fs_client().get_mount_info(cv_path).await? {
+            Some(mount) => mount,
+            None => return err_box!("no mount point found for path: {}", cv_path.path()),
         };
-
+        if mount.bind_of.is_some() {
+            return err_box!(
+                "resync is not allowed on bind view \"{}\": it shares its source mount's UFS \
+                path and files, resync the source mount instead",
+                mount.cv_path
+            );
+        }
         if !mount.is_fs_mode() {
-            let write_type_str = match mount.write_type {
-                WriteType::CacheMode => "cache_mode",
-                WriteType::FsMode => "fs_mode",
-            };
             return err_box!(
                 "resync is only allowed for fs_mode mount; mount point \"{}\" (requested path \"{}\") has write_type \"{}\". \
                 Create the mount with --write-type fs_mode to use resync.",
                 mount.cv_path,
-                cv_path,
-                write_type_str
+                cv_path.path(),
+                write_type_to_str(mount.write_type as i32)
             );
         }
-
-        let ufs_root = Path::from_str(&mount.ufs_path)?;
-        let ufs = UfsFileSystem::new(&ufs_root, mount.properties.clone(), mount.provider)?;
-
-        let mut stats = ResyncStats::default();
-        let mut queue = VecDeque::from([ufs_root.clone()]);
-        let mut progress = ResyncProgress::new(trigger);
-        progress.tick(&stats, queue.len());
-
-        while let Some(ufs_dir) = queue.pop_front() {
-            let ufs_entries = match ufs.list_status(&ufs_dir).await {
-                Ok(v) => v,
-                Err(e) => {
-                    stats.failed += 1;
-                    eprintln!("[resync] failed to list ufs dir {}: {}", ufs_dir, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-            };
-
-            let cv_dir = mount.get_cv_path(&ufs_dir)?;
-            if let Err(e) = fs.cv().mkdir(&cv_dir, true).await {
-                stats.failed += 1;
-                eprintln!("[resync] failed to create cv dir {}: {}", cv_dir, e);
-                progress.tick(&stats, queue.len());
-                continue;
-            }
-
-            let cv_entries = match fs.cv().list_status(&cv_dir).await {
-                Ok(v) => v,
-                Err(e) if is_cv_dir_missing(&e) => vec![],
-                Err(e) => {
-                    stats.failed += 1;
-                    eprintln!("[resync] failed to list cv dir {}: {}", cv_dir, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-            };
-
-            let mut cv_map = HashMap::new();
-            for entry in cv_entries {
-                cv_map.insert(entry.path.to_string(), entry);
-            }
-
-            for ufs_entry in ufs_entries {
-                let ufs_path = Path::from_str(ufs_entry.path)?;
-                if ufs_entry.is_dir {
-                    queue.push_back(ufs_path);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                stats.scanned += 1;
-                let ufs_mtime = ufs_entry.mtime;
-                let ufs_len = ufs_entry.len;
-                let cv_path = mount.get_cv_path(&ufs_path)?;
-                let cv_key = cv_path.full_path().to_string();
-
-                if let Some(cv_status) = cv_map.get(&cv_key) {
-                    let cv_ufs_mtime = cv_status.storage_policy.ufs_mtime;
-
-                    if cv_ufs_mtime == 0 {
-                        stats.skip_ufs_time_zero += 1;
-                        if self.verbose {
-                            println!("[resync] skip (ufs_time=0): {}", cv_path);
-                        }
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if cv_ufs_mtime == ufs_mtime {
-                        stats.skip_same_mtime += 1;
-                        if self.verbose {
-                            println!("[resync] skip (same mtime): {}", cv_path);
-                        }
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if self.verbose || self.dry_run {
-                        println!(
-                            "[resync] recreate {} (cv_ufs_mtime={}, ufs_mtime={})",
-                            cv_path, cv_ufs_mtime, ufs_mtime
-                        );
-                    }
-
-                    if self.dry_run {
-                        stats.recreated += 1;
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if let Err(e) = client.delete(&cv_path, false).await {
-                        stats.failed += 1;
-                        eprintln!("[resync] failed to delete {}: {}", cv_path, e);
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-                } else if self.verbose || self.dry_run {
-                    println!(
-                        "[resync] create metadata {} (ufs_mtime={})",
-                        cv_path, ufs_mtime
-                    );
-                }
-
-                if self.dry_run {
-                    stats.recreated += 1;
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                let create_opts = mount.get_sync_opts(&fs.conf().client, ufs_mtime, ufs_len);
-                if let Err(e) = client.create_with_opts(&cv_path, create_opts, false).await {
-                    stats.failed += 1;
-                    eprintln!("[resync] failed to create {}: {}", cv_path, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                stats.recreated += 1;
-                progress.tick(&stats, queue.len());
-            }
+        let ufs_path = resync_ufs_start(&mount, cv_path)?;
+        let command = TransferCommand::resync(
+            ufs_path.clone_uri(),
+            cv_path.clone_uri(),
+            self.dry_run,
+            "curvine-cli",
+        )
+        .with_load(self.load);
+        let rep = transfer_client.submit(command).await?;
+        println!("Resync job: {}", rep.job_id);
+        println!("UFS path: {}", ufs_path.full_path());
+        println!("Curvine path: {}", cv_path.path());
+        if self.dry_run {
+            println!("Dry run: the job counts what would change and changes nothing.");
         }
-
-        progress.finish(&stats);
-        println!(
-            "resync summary: scanned={}, skip_same_mtime={}, skip_ufs_time_zero={}, recreated={}, failed={}",
-            stats.scanned,
-            stats.skip_same_mtime,
-            stats.skip_ufs_time_zero,
-            stats.recreated,
-            stats.failed
-        );
-
-        Ok(())
+        if self.load {
+            println!("Load: entries the resync creates also load their data.");
+        }
+        println!("State: {:?}", TransferState::from(rep.state));
+        if !self.watch {
+            println!("Follow it with: cv transfer status {}", rep.job_id);
+            return Ok(());
+        }
+        TransferStatusCommand::new(rep.job_id.clone(), false, "1s".to_string())
+            .execute_transfer_only(transfer_client.clone())
+            .await?;
+        // The watch stops at any terminal state; only a complete resync is a
+        // success (a refused entry ends it partial_success or failed).
+        let status = transfer_client.status_summary(&rep.job_id).await?;
+        match TransferState::from(status.state) {
+            TransferState::Completed => Ok(()),
+            state => err_box!(
+                "resync job {} ended {:?}: {}; list its tasks with: cv transfer tasks {}",
+                rep.job_id,
+                state,
+                status.progress.message,
+                rep.job_id
+            ),
+        }
     }
 
     pub fn get_config_map(&self) -> CommonResult<HashMap<String, String>> {
@@ -529,30 +564,68 @@ impl MountCommand {
     }
 
     pub fn to_mnt_opts(&self) -> CommonResult<MountOptions> {
-        let write_type = WriteType::try_from(self.write_type.as_str())?;
-        let ttl_ms = DurationUnit::from_str(self.ttl_ms.as_str())?.as_millis() as i64;
+        let write_type = self
+            .write_type
+            .as_deref()
+            .map(WriteType::try_from)
+            .transpose()?;
+        // `--ttl-ms` only shapes the lifetime that is actually sent; when it is
+        // omitted a new mount keeps the builder default (7d) and an update keeps
+        // the stored lifetime.
+        let ttl_ms = self
+            .ttl_ms
+            .as_deref()
+            .map(|ttl| DurationUnit::from_str(ttl).map(|v| v.as_millis() as i64))
+            .transpose()?;
         let conf_map = self.get_config_map()?;
 
-        let ttl_action = if matches!(write_type, WriteType::FsMode) {
-            TtlAction::Free
-        } else {
-            TtlAction::Delete
-        };
-
         let mut opts = MountOptions::builder();
-        if self.update {
-            // On update, only explicitly provided optional fields are sent so
-            // omitted toggles (auto_cache/access_mode/write_cache) keep their
-            // existing mount values instead of being reset to defaults.
+        if self.update || self.bind_source.is_some() {
+            // On update and for a bind view, only explicitly provided optional
+            // fields are sent so omitted fields keep their stored/source values
+            // instead of being reset to builder defaults.
             opts = opts.update_only_explicit();
         }
-        let mut opts = opts
-            .update(self.update)
-            .set_properties(conf_map)
-            .write_type(write_type)
-            .read_verify_ufs(self.read_verify_ufs)
-            .ttl_ms(ttl_ms)
-            .ttl_action(ttl_action);
+        let mut opts = opts.update(self.update).set_properties(conf_map);
+        match write_type {
+            Some(write_type) => opts = opts.write_type(write_type),
+            // A new regular mount keeps the historical fs_mode default; an
+            // update and a bind view inherit the stored/source write type.
+            None if !self.update && self.bind_source.is_none() => {
+                opts = opts.write_type(WriteType::FsMode)
+            }
+            None => {}
+        }
+        let effective_write_type = write_type.unwrap_or(WriteType::FsMode);
+
+        // A new mount always carries a concrete value: that keeps the request
+        // decodable by masters built before the field became optional. On
+        // `--update` an omitted flag sends nothing so the stored value survives
+        // `MountInfo::merge_with`.
+        match self.read_verify_ufs {
+            Some(read_verify_ufs) => opts = opts.read_verify_ufs(read_verify_ufs),
+            None if !self.update && self.bind_source.is_none() => {
+                opts = opts.read_verify_ufs(false)
+            }
+            None => {}
+        }
+
+        if !self.update && self.bind_source.is_none() {
+            // A new mount binds `ttl_action` to the requested write type. An
+            // update must not send a request-derived action: the master keeps
+            // the stored write type (`MountInfo::merge_with`), so the stored
+            // action is the only one consistent with it.
+            let ttl_action = if matches!(effective_write_type, WriteType::FsMode) {
+                TtlAction::Free
+            } else {
+                TtlAction::Delete
+            };
+            opts = opts.ttl_action(ttl_action);
+        }
+
+        if let Some(ttl_ms) = ttl_ms {
+            opts = opts.ttl_ms(ttl_ms);
+        }
 
         if let Some(replicas) = self.replicas {
             opts = opts.replicas(replicas);
@@ -594,14 +667,609 @@ fn display_config_value<'a>(key: &str, value: &'a str) -> &'a str {
     }
 }
 
-fn is_sensitive_config_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.contains("credential")
-        || key.contains("secret")
-        || key.contains("token")
-        || key.contains("password")
-        || key.contains("access_key")
-        || key.ends_with(".access")
-        || key.ends_with(".ak")
-        || key.ends_with(".sk")
+const CLUSTER_DEFAULT: &str = "(cluster default)";
+
+fn bool_str(v: bool) -> &'static str {
+    if v {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn duration_str(ttl_ms: i64) -> String {
+    if ttl_ms < 0 {
+        return ttl_ms.to_string();
+    }
+    if ttl_ms == 0 {
+        // `--ttl-ms 0` means cached data never expires, not "expires immediately".
+        return "0 (never expires)".to_string();
+    }
+    DurationUnit::new(ttl_ms as u64).to_string()
+}
+
+fn block_size_str(block_size: Option<i64>) -> String {
+    match block_size {
+        None => CLUSTER_DEFAULT.to_string(),
+        Some(v) if v < 0 => v.to_string(),
+        Some(v) => ByteUnit::new(v as u64).to_string(),
+    }
+}
+
+fn replicas_str(replicas: Option<i32>) -> String {
+    match replicas {
+        None => CLUSTER_DEFAULT.to_string(),
+        Some(v) => v.to_string(),
+    }
+}
+
+fn format_mount_detail(mount: &MountInfo) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Mount point: {}", mount.cv_path);
+    let mut field = |name: &str, value: String| {
+        let _ = writeln!(out, "  {:<16}{}", format!("{}:", name), value);
+    };
+
+    field("Mount ID", mount.mount_id.to_string());
+    field("UFS Path", mount.ufs_path.clone());
+    field(
+        "Provider",
+        match mount.provider {
+            None => CLUSTER_DEFAULT.to_string(),
+            Some(v) => provider_to_str(Some(v.into())).to_string(),
+        },
+    );
+    field(
+        "Write Type",
+        write_type_to_str(mount.write_type.into()).to_string(),
+    );
+    field(
+        "Access Mode",
+        access_mode_to_str(Some(mount.access_mode.into())).to_string(),
+    );
+    field("Auto Cache", bool_str(mount.auto_cache).to_string());
+    field("Write Cache", bool_str(mount.write_cache).to_string());
+    field(
+        "Read Verify UFS",
+        bool_str(mount.read_verify_ufs).to_string(),
+    );
+    field("TTL", duration_str(mount.ttl_ms));
+    field(
+        "TTL Action",
+        ttl_action_to_str(mount.ttl_action.into()).to_string(),
+    );
+    field(
+        "Storage Type",
+        match mount.storage_type {
+            None => CLUSTER_DEFAULT.to_string(),
+            Some(v) => storage_type_to_str(Some(v.into())).to_string(),
+        },
+    );
+    field("Block Size", block_size_str(mount.block_size));
+    field("Replicas", replicas_str(mount.replicas));
+
+    if mount.properties.is_empty() {
+        let _ = writeln!(out, "  Properties: (none)");
+    } else {
+        let _ = writeln!(out, "  Properties ({}):", mount.properties.len());
+        let mut keys: Vec<&String> = mount.properties.keys().collect();
+        keys.sort();
+        for key in keys {
+            let _ = writeln!(
+                out,
+                "    {} = {}",
+                key,
+                display_config_value(key, &mount.properties[key])
+            );
+        }
+    }
+
+    out
+}
+
+/// Keep an omitted `--read-verify-ufs` from clearing the stored setting on a
+/// master that predates the optional wire field.
+///
+/// The flag is optional so a master with this change keeps the stored value
+/// when the field is absent. A master built earlier still decodes
+/// `MountOptionsProto.read_verify_ufs` as a required `bool` (absence reads as
+/// `false`) and merges it unconditionally, which is the #2104 bug. Echoing the
+/// value read with `get_mount_info` keeps `cv mount --update` correct on both
+/// sides of a rolling upgrade.
+fn fill_stored_read_verify_ufs(opts: &mut MountOptions, stored: Option<&MountInfo>) {
+    if opts.read_verify_ufs.is_some() {
+        return;
+    }
+    if let Some(stored) = stored {
+        opts.read_verify_ufs = Some(stored.read_verify_ufs);
+    }
+}
+
+/// True when the mount resolves its credential from the runtime environment instead of carrying a
+/// secret in the mount configuration.
+fn s3_uses_environment_credential(properties: &HashMap<String, String>) -> bool {
+    curvine_ufs_api::S3Conf::credential_plan(properties)
+        .map(|plan| plan.is_environment_resolved())
+        .unwrap_or(false)
+}
+
+/// True when the COSN mount reads its configuration from the worker's core-site.xml instead of
+/// carrying it on the mount.
+fn cosn_uses_environment_credential(properties: &HashMap<String, String>) -> bool {
+    curvine_ufs_api::CosnConf::with_map(properties.clone())
+        .map(|conf| conf.uses_environment_credentials())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cosn_uses_environment_credential, display_config_value, fill_stored_read_verify_ufs,
+        format_mount_detail, s3_uses_environment_credential, MountCommand,
+    };
+    use clap::Parser;
+    use curvine_model::{AccessMode, MountInfo, Provider, TtlAction, WriteType};
+    use curvine_runtime::common::DurationUnit;
+    use std::collections::HashMap;
+
+    fn parse_mount_info(args: &[&str]) -> MountInfo {
+        let cmd = MountCommand::try_parse_from(
+            ["mount", "s3://bucket/data", "/data"]
+                .iter()
+                .chain(args.iter()),
+        )
+        .unwrap();
+        cmd.to_mnt_opts()
+            .unwrap()
+            .to_info(1, &cmd.cv_path, &cmd.ufs_path)
+    }
+
+    fn parse_mnt_opts(args: &[&str]) -> curvine_model::MountOptions {
+        let cmd = MountCommand::try_parse_from(
+            ["mount", "s3://bucket/data", "/data"]
+                .iter()
+                .chain(args.iter()),
+        )
+        .unwrap();
+        cmd.to_mnt_opts().unwrap()
+    }
+
+    #[test]
+    fn bind_source_inherits_source_policy_unless_explicit() {
+        let cmd = MountCommand::try_parse_from([
+            "mount",
+            "",
+            "/view",
+            "--bind-source",
+            "/data",
+            "--access-mode",
+            "read_only",
+        ])
+        .unwrap();
+        assert_eq!(cmd.bind_source.as_deref(), Some("/data"));
+        let opts = cmd.to_mnt_opts().unwrap();
+        assert!(
+            !opts.write_type_explicit,
+            "a bind inherits the source write type"
+        );
+        assert_eq!(opts.ttl_ms, None, "a bind inherits the source TTL");
+        assert_eq!(opts.access_mode, Some(curvine_model::AccessMode::ReadOnly));
+
+        let cmd =
+            MountCommand::try_parse_from(["mount", "", "/view", "--bind-source", "/data"]).unwrap();
+        let opts = cmd.to_mnt_opts().unwrap();
+        assert_eq!(opts.access_mode, None, "omitted access mode inherits");
+    }
+
+    #[test]
+    fn new_mount_keeps_default_ttl_when_omitted() {
+        // Non-update calls never run `update_only_explicit()`, so the builder
+        // default (`MountOptionsBuilder::DEFAULT_TTL_MS`) survives.
+        let opts = parse_mnt_opts(&[]);
+        assert_eq!(
+            opts.ttl_ms,
+            Some(curvine_model::MountOptionsBuilder::DEFAULT_TTL_MS)
+        );
+        // The default write type is fs_mode, so the derived action is Free.
+        assert_eq!(opts.ttl_action, Some(TtlAction::Free));
+    }
+
+    #[test]
+    fn update_without_ttl_ms_keeps_existing_lifetime() {
+        let opts = parse_mnt_opts(&["--update", "--auto-cache", "false"]);
+        assert_eq!(opts.ttl_ms, None, "omitted --ttl-ms must not be sent");
+        assert_eq!(opts.ttl_action, None);
+        assert_eq!(opts.auto_cache, Some(false));
+
+        // A mount without a TTL (0 = never expires) must stay that way.
+        let existing = MountInfo {
+            cv_path: "/data".to_string(),
+            ufs_path: "s3://bucket/data".to_string(),
+            ttl_ms: 0,
+            ttl_action: TtlAction::Delete,
+            ..Default::default()
+        };
+        let merged = existing.merge_with(opts);
+        assert_eq!(merged.ttl_ms, 0);
+        assert_eq!(merged.ttl_action, TtlAction::Delete);
+        assert!(!merged.auto_cache);
+    }
+
+    #[test]
+    fn update_with_explicit_ttl_ms_still_applies() {
+        let opts = parse_mnt_opts(&["--update", "--ttl-ms", "1h"]);
+        assert_eq!(opts.ttl_ms, Some(60 * 60 * 1000));
+        // The action is not request-derived: the master keeps the stored write
+        // type, so only the stored action stays consistent with it.
+        assert_eq!(opts.ttl_action, None);
+
+        // A cache_mode mount keeps `Delete` (file reclaimed) instead of being
+        // switched to the `Free` that the default `--write-type fs_mode` would
+        // derive for an update.
+        let existing = MountInfo {
+            cv_path: "/data".to_string(),
+            ufs_path: "s3://bucket/data".to_string(),
+            ttl_ms: 0,
+            ttl_action: TtlAction::Delete,
+            write_type: curvine_model::WriteType::CacheMode,
+            ..Default::default()
+        };
+        let merged = existing.merge_with(opts);
+        assert_eq!(merged.ttl_ms, 60 * 60 * 1000);
+        assert_eq!(merged.ttl_action, TtlAction::Delete);
+        assert_eq!(merged.write_type, curvine_model::WriteType::CacheMode);
+    }
+
+    #[test]
+    fn new_mount_derives_ttl_action_from_write_type() {
+        let defaults = parse_mnt_opts(&[]);
+        assert_eq!(defaults.ttl_action, Some(TtlAction::Free));
+
+        let cache_mode = parse_mnt_opts(&["--write-type", "cache_mode"]);
+        assert_eq!(cache_mode.ttl_action, Some(TtlAction::Delete));
+    }
+
+    #[test]
+    fn read_verify_ufs_parses_in_any_position() {
+        // The flag used to be a bare `bool`, so it must keep working wherever it
+        // is written relative to the two paths.
+        for args in [
+            vec!["--read-verify-ufs", "s3://bucket/data", "/data"],
+            vec!["s3://bucket/data", "--read-verify-ufs", "/data"],
+            vec!["s3://bucket/data", "/data", "--read-verify-ufs"],
+        ] {
+            let cmd = MountCommand::try_parse_from(["mount"].iter().chain(args.iter()).copied())
+                .unwrap_or_else(|err| panic!("{:?} must parse: {err}", args));
+            assert_eq!(cmd.ufs_path, "s3://bucket/data");
+            assert_eq!(cmd.cv_path, "/data");
+            assert_eq!(cmd.read_verify_ufs, Some(true));
+        }
+
+        // An explicit value is attached with `=` so a following path is never
+        // taken as the value.
+        let cmd = MountCommand::try_parse_from([
+            "mount",
+            "--read-verify-ufs=false",
+            "s3://bucket/data",
+            "/data",
+        ])
+        .unwrap();
+        assert_eq!(cmd.cv_path, "/data");
+        assert_eq!(cmd.read_verify_ufs, Some(false));
+    }
+
+    #[test]
+    fn update_echoes_stored_read_verify_ufs_for_older_masters() {
+        let stored = MountInfo {
+            read_verify_ufs: true,
+            ..Default::default()
+        };
+
+        // A flag-omitted update carries the stored value, so a master that still
+        // treats the field as required does not clear it either.
+        let mut opts = parse_mnt_opts(&["--update"]);
+        fill_stored_read_verify_ufs(&mut opts, Some(&stored));
+        assert_eq!(opts.read_verify_ufs, Some(true));
+
+        // An explicit flag still wins.
+        let mut opts = parse_mnt_opts(&["--update", "--read-verify-ufs=false"]);
+        fill_stored_read_verify_ufs(&mut opts, Some(&stored));
+        assert_eq!(opts.read_verify_ufs, Some(false));
+
+        // With no stored mount there is nothing to echo; the master rejects the
+        // update as an unknown mount point.
+        let mut opts = parse_mnt_opts(&["--update"]);
+        fill_stored_read_verify_ufs(&mut opts, None);
+        assert_eq!(opts.read_verify_ufs, None);
+    }
+
+    #[test]
+    fn new_mount_sends_read_verify_ufs() {
+        // A new mount resolves the flag to a concrete value; bare means true.
+        assert_eq!(parse_mnt_opts(&[]).read_verify_ufs, Some(false));
+        assert_eq!(
+            parse_mnt_opts(&["--read-verify-ufs"]).read_verify_ufs,
+            Some(true)
+        );
+        assert_eq!(
+            parse_mnt_opts(&["--read-verify-ufs=true"]).read_verify_ufs,
+            Some(true)
+        );
+        assert_eq!(
+            parse_mnt_opts(&["--read-verify-ufs=false"]).read_verify_ufs,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn update_without_read_verify_ufs_keeps_existing_setting() {
+        let opts = parse_mnt_opts(&["--update", "--auto-cache", "false"]);
+        assert_eq!(opts.read_verify_ufs, None, "omitted flag must not be sent");
+
+        // The mount was created with verification on; an unrelated update must
+        // not silently turn the UFS mtime/len check off.
+        let existing = MountInfo {
+            cv_path: "/data".to_string(),
+            ufs_path: "s3://bucket/data".to_string(),
+            read_verify_ufs: true,
+            ..Default::default()
+        };
+        let merged = existing.merge_with(opts);
+        assert!(merged.read_verify_ufs);
+
+        let merged = MountInfo::default().merge_with(parse_mnt_opts(&["--update"]));
+        assert!(!merged.read_verify_ufs);
+    }
+
+    #[test]
+    fn update_with_explicit_read_verify_ufs_still_applies() {
+        let existing = MountInfo {
+            cv_path: "/data".to_string(),
+            ufs_path: "s3://bucket/data".to_string(),
+            read_verify_ufs: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            parse_mnt_opts(&["--update", "--read-verify-ufs=false"]).read_verify_ufs,
+            Some(false)
+        );
+        let merged = existing
+            .clone()
+            .merge_with(parse_mnt_opts(&["--update", "--read-verify-ufs=false"]));
+        assert!(!merged.read_verify_ufs);
+
+        let merged =
+            MountInfo::default().merge_with(parse_mnt_opts(&["--update", "--read-verify-ufs"]));
+        assert!(merged.read_verify_ufs);
+    }
+
+    #[test]
+    fn ttl_ms_zero_does_not_disable_auto_cache() {
+        let info = parse_mount_info(&["--ttl-ms", "0"]);
+        assert_eq!(info.ttl_ms, 0);
+        assert!(info.auto_cache());
+
+        let info = parse_mount_info(&["--ttl-ms", "0", "--auto-cache", "true"]);
+        assert_eq!(info.ttl_ms, 0);
+        assert!(info.auto_cache());
+
+        let info = parse_mount_info(&["--ttl-ms", "0", "--auto-cache", "false"]);
+        assert_eq!(info.ttl_ms, 0);
+        assert!(!info.auto_cache());
+
+        let info = parse_mount_info(&["--ttl-ms", "7d", "--auto-cache", "false"]);
+        assert_eq!(info.ttl_ms, 7 * 24 * 60 * 60 * 1000);
+        assert!(!info.auto_cache());
+    }
+
+    #[test]
+    fn info_flag_rejects_mount_resync_and_update_combinations() {
+        // `resync` is the first positional; without exclusivity it would run before the info
+        // branch and delete/recreate metadata instead of displaying configuration.
+        assert!(
+            MountCommand::try_parse_from(["mount", "resync", "/data", "--info", "/data"]).is_err()
+        );
+
+        // Mount positionals combined with --info are rejected at parse time.
+        assert!(MountCommand::try_parse_from([
+            "mount",
+            "s3://bucket/data",
+            "/data",
+            "--info",
+            "/data"
+        ])
+        .is_err());
+
+        // --update mutates the mount; it is rejected together with --info.
+        assert!(MountCommand::try_parse_from(["mount", "--update", "--info", "/data"]).is_err());
+
+        // --info on its own still parses.
+        assert!(MountCommand::try_parse_from(["mount", "--info", "/data"]).is_ok());
+    }
+
+    #[test]
+    fn mount_detail_renders_ttl_zero_as_never_expires() {
+        // `--ttl-ms 0` is the "cached data never expires" sentinel; it must not read as an
+        // immediately-expiring duration.
+        let mount = MountInfo {
+            ttl_ms: 0,
+            ..Default::default()
+        };
+        let out = format_mount_detail(&mount);
+        assert!(out.contains("0 (never expires)"), "in:\n{}", out);
+        assert!(!out.contains("TTL:            0ms"), "in:\n{}", out);
+
+        // Any other duration still renders as a duration.
+        let mount = MountInfo {
+            ttl_ms: DurationUnit::DAY as i64,
+            ..Default::default()
+        };
+        let out = format_mount_detail(&mount);
+        assert!(out.contains("1d"), "in:\n{}", out);
+    }
+
+    #[test]
+    fn mount_detail_shows_all_fields_and_masks_secrets() {
+        let mount = MountInfo {
+            cv_path: "/hll_dwb.db/dwb_order_base_1d_tm".to_string(),
+            ufs_path: "cosn://bigdatahll2/warehouse/table".to_string(),
+            mount_id: 3,
+            properties: HashMap::from([
+                ("cosn.region".to_string(), "ap-guangzhou".to_string()),
+                (
+                    "fs.cosn.userinfo.appid".to_string(),
+                    "1252161381".to_string(),
+                ),
+                (
+                    "s3.credentials.secret".to_string(),
+                    "super-secret-value".to_string(),
+                ),
+                (
+                    "gcs.service_account".to_string(),
+                    "gcs-service-account-json".to_string(),
+                ),
+                (
+                    "azure.account_key".to_string(),
+                    "azure-account-key-value".to_string(),
+                ),
+            ]),
+            ttl_ms: DurationUnit::DAY as i64,
+            ttl_action: TtlAction::Delete,
+            read_verify_ufs: true,
+            storage_type: None,
+            block_size: None,
+            replicas: Some(3),
+            write_type: WriteType::CacheMode,
+            provider: Some(Provider::Auto),
+            auto_cache: true,
+            access_mode: AccessMode::ReadOnly,
+            write_cache: false,
+            bind_of: None,
+            bind_sub_path: None,
+        };
+
+        let out = format_mount_detail(&mount);
+
+        // Structural fields are all visible.
+        for expected in [
+            "Mount point: /hll_dwb.db/dwb_order_base_1d_tm",
+            "UFS Path:",
+            "cosn://bigdatahll2/warehouse/table",
+            "Write Type:",
+            "cache_mode",
+            "Access Mode:",
+            "read_only",
+            "Read Verify UFS:",
+            "TTL:",
+            "1d",
+            "TTL Action:",
+            "delete",
+            "Replicas:",
+            "3",
+            "(cluster default)",
+            "Properties (5):",
+        ] {
+            assert!(
+                out.contains(expected),
+                "missing `{}` in:\n{}",
+                expected,
+                out
+            );
+        }
+
+        // Non-secret properties are shown in full.
+        assert!(out.contains("cosn.region = ap-guangzhou"));
+        assert!(out.contains("fs.cosn.userinfo.appid = 1252161381"));
+
+        // Secret properties are masked, including the OpenDAL-consumed GCS and Azure
+        // credentials that the generic patterns miss.
+        assert!(out.contains("s3.credentials.secret = ******"));
+        assert!(out.contains("gcs.service_account = ******"));
+        assert!(out.contains("azure.account_key = ******"));
+        assert!(!out.contains("super-secret-value"));
+        assert!(!out.contains("gcs-service-account-json"));
+        assert!(!out.contains("azure-account-key-value"));
+    }
+
+    #[test]
+    fn new_credential_keys_are_masked() {
+        for key in [
+            "s3.credentials.access",
+            "s3.credentials.secret",
+            "s3.credentials.token",
+            "s3.credentials.external_id",
+            "s3.session_token",
+            "s3.security_token",
+            "gcs.service_account",
+            "azure.account_key",
+            "fs.adapter.api_key",
+        ] {
+            assert_eq!(display_config_value(key, "value"), "******");
+        }
+    }
+
+    #[test]
+    fn non_secret_credential_keys_are_not_masked() {
+        for key in [
+            "s3.credentials.type",
+            "s3.credentials.role_arn",
+            "s3.credentials.role_session_name",
+            "s3.credentials.disable_config_load",
+            "s3.credentials.disable_ec2_metadata",
+            "s3.endpoint_url",
+            "cosn.credentials.type",
+        ] {
+            assert_eq!(display_config_value(key, "value"), "value");
+        }
+    }
+
+    #[test]
+    fn unknown_credential_keys_stay_masked() {
+        // Fail safe: a key the list does not know about is treated as a secret.
+        for key in ["s3.credentials.foo", "s3.credentials.token_v2"] {
+            assert_eq!(display_config_value(key, "value"), "******");
+        }
+    }
+
+    #[test]
+    fn environment_resolved_mount_types_are_detected() {
+        let base = HashMap::from([
+            (
+                "s3.endpoint_url".to_string(),
+                "http://s3.example.com".to_string(),
+            ),
+            ("s3.region_name".to_string(), "cn-test-1".to_string()),
+        ]);
+
+        let mut role = base.clone();
+        role.insert("s3.credentials.type".to_string(), "role".to_string());
+        role.insert(
+            "s3.credentials.role_arn".to_string(),
+            "arn:aws:iam::1:role/ufs".to_string(),
+        );
+        assert!(s3_uses_environment_credential(&role));
+
+        let mut auto = base.clone();
+        auto.insert("s3.credentials.type".to_string(), "auto".to_string());
+        assert!(s3_uses_environment_credential(&auto));
+
+        let mut stat = base.clone();
+        stat.insert("s3.credentials.access".to_string(), "ak".to_string());
+        stat.insert("s3.credentials.secret".to_string(), "sk".to_string());
+        assert!(!s3_uses_environment_credential(&stat));
+    }
+
+    #[test]
+    fn cosn_environment_resolved_mount_types_are_detected() {
+        let auto = HashMap::from([("cosn.credentials.type".to_string(), "auto".to_string())]);
+        assert!(cosn_uses_environment_credential(&auto));
+
+        let stat = HashMap::from([
+            ("cosn.secretId".to_string(), "AKIDxxx".to_string()),
+            ("cosn.secretKey".to_string(), "secret".to_string()),
+            ("cosn.region".to_string(), "ap-guangzhou".to_string()),
+        ]);
+        assert!(!cosn_uses_environment_credential(&stat));
+    }
 }

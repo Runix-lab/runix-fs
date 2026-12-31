@@ -24,6 +24,9 @@ class MigrationChecks(unittest.TestCase):
         ):
             shutil.copyfile(source / name, self.root / name)
         shutil.copytree(source / "specs", self.root / "specs")
+        shutil.copytree(source / "deploy", self.root / "deploy")
+        (self.root / "etc").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / "etc/runix-enterprise.toml", self.root / "etc/runix-enterprise.toml")
         shutil.copytree(source / ".github/workflows", self.root / ".github/workflows")
         originals = {
             "LICENSE": (source / "LICENSE").read_bytes(),

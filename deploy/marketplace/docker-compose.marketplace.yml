@@ -1,0 +1,141 @@
+# Production deployment stack for Runix FS Cloud Service (AWS Marketplace SaaS).
+#
+# Cost & isolation optimization:
+# - Default profile runs ONLY the lightweight Marketplace control plane + proxy
+#   (`controlplane` + `proxy`), avoiding fixed storage-cluster spend before
+#   tenants are provisioned (or when tenants run BYOC in their own AWS accounts).
+# - Enable the local multi-tenant storage cluster on demand via:
+#     docker compose -f deploy/marketplace/docker-compose.marketplace.yml --profile dataplane up -d --build
+#
+# Network & secret isolation boundaries:
+# - Two separate Docker networks prevent lateral movement:
+#   * `runixfs_edge` (172.30.240.0/24): ONLY `proxy` (172.30.240.2) and
+#     `controlplane` (172.30.240.3). Pin `trusted_proxies` to
+#     `["127.0.0.1/32", "::1/128", "172.30.240.2/32"]`.
+#   * `runixfs_dataplane` (`internal: true`): `controlplane`, `runixfs-master`,
+#     and `runixfs-worker`. Public-facing `proxy` has NO route to Master Admin
+#     (:9001) or Raft (:8996), and `runixfs-worker` cannot reach `controlplane`
+#     via `runixfs_edge` or spoof `X-Forwarded-Proto`.
+# - Each service mounts ONLY its own secret directory (`/etc/runixfs/master`,
+#   `/etc/runixfs/worker`, `/etc/runixfs/controlplane`).
+# - All containers run as non-root with read-only rootfs, dropped capabilities,
+#   and `no-new-privileges`.
+
+services:
+  runixfs-master:
+    profiles: ["dataplane"]
+    image: ${RUNIXFS_IMAGE:-ghcr.io/runix-lab/runix-fs:latest}
+    command: ["curvine-server", "--service", "master", "--conf", "/etc/runixfs/master/master.toml"]
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ORPC_BIND_HOSTNAME: "0.0.0.0"
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    volumes:
+      - /etc/runixfs/master:/etc/runixfs/master:ro
+      - runixfs_meta:/var/lib/runixfs/meta
+      - runixfs_journal:/var/lib/runixfs/journal
+    networks:
+      - runixfs_dataplane
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/etc/runixfs/master/tls/ca.crt", "https://runixfs-master:9001/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  runixfs-worker:
+    profiles: ["dataplane"]
+    image: ${RUNIXFS_IMAGE:-ghcr.io/runix-lab/runix-fs:latest}
+    command: ["curvine-server", "--service", "worker", "--conf", "/etc/runixfs/worker/worker.toml"]
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ORPC_BIND_HOSTNAME: "0.0.0.0"
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    depends_on:
+      runixfs-master:
+        condition: service_healthy
+    volumes:
+      - /etc/runixfs/worker:/etc/runixfs/worker:ro
+      - runixfs_data:/var/lib/runixfs/data
+    networks:
+      - runixfs_dataplane
+
+  controlplane:
+    build:
+      context: ../..
+      dockerfile: deploy/marketplace/Dockerfile.controlplane
+    image: ${RUNIXFS_CONTROLPLANE_IMAGE:-runix-fs-controlplane:local}
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    environment:
+      AWS_REGION: "us-east-1"
+      RUNIXFS_CONTROLPLANE_CONFIG: "/etc/runixfs/controlplane/config.json"
+    env_file:
+      - path: /etc/runixfs/controlplane/controlplane.env
+        required: false
+    volumes:
+      - /etc/runixfs/controlplane:/etc/runixfs/controlplane:ro
+      - runixfs_cp_state:/var/lib/runixfs-cp
+    networks:
+      runixfs_edge:
+        ipv4_address: 172.30.240.3
+      runixfs_dataplane: {}
+
+  proxy:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+      - /var/cache/nginx:size=64m,noexec,nosuid,nodev
+    depends_on:
+      controlplane:
+        condition: service_healthy
+    ports:
+      - "443:8443"
+    volumes:
+      - ./nginx-fs-runixcloud.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/runixfs/proxy/tls:/etc/runixfs/proxy/tls:ro
+    networks:
+      runixfs_edge:
+        ipv4_address: 172.30.240.2
+
+volumes:
+  runixfs_meta:
+  runixfs_journal:
+  runixfs_data:
+  runixfs_cp_state:
+
+networks:
+  runixfs_edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.240.0/24
+  runixfs_dataplane:
+    driver: bridge
+    internal: true

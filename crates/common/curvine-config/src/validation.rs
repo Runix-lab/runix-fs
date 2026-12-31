@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab registered the [security] configuration
+// section in config auditing and validation, 2026-12-23.
 //! Unified configuration validation.
 //!
 //! Two complementary layers:
@@ -68,10 +70,22 @@ impl ConfValidate for ClusterConf {
             self.mds.validate()?;
         }
         self.journal.validate()?;
+        if self.master.follower_reads_enabled || self.master.follower_worker_state_enabled {
+            let contact_timeout = self.journal.follower_read_contact_timeout_ms()?;
+            let election_timeout = self.journal.minimum_election_timeout_ms()?;
+            if contact_timeout >= election_timeout {
+                return err_box!(
+                    "journal follower readiness contact timeout ({}ms) must be below minimum election timeout ({}ms)",
+                    contact_timeout,
+                    election_timeout
+                );
+            }
+        }
         self.client.validate()?;
         self.fuse.validate()?;
         self.job.validate()?;
         self.transfer.validate()?;
+        self.security.validate()?;
         Ok(())
     }
 }
@@ -91,6 +105,17 @@ impl ConfValidate for JournalConf {
     fn validate(&mut self) -> CommonResult<()> {
         if self.retain_checkpoint_num == 0 {
             return err_box!("journal.retain_checkpoint_num must be greater than zero");
+        }
+        // A typo here would make one replay cycle issue that many raft-log
+        // point reads and hold that many batches at once. Reject it at load
+        // instead of booting with it; `JournalConf::MAX_UFS_REPLAY_WINDOW`
+        // derives the ceiling from the transfer engine's capacity.
+        if self.ufs_replay_window > JournalConf::MAX_UFS_REPLAY_WINDOW {
+            return err_box!(
+                "journal.ufs_replay_window must be at most {} (got {})",
+                JournalConf::MAX_UFS_REPLAY_WINDOW,
+                self.ufs_replay_window
+            );
         }
         Ok(())
     }
@@ -342,6 +367,31 @@ mod tests {
         warn_unknown_keys("this is not = = valid toml");
     }
 
+    // `[s3_gateway.log]` reuses `LogConf`, so its leaves must audit clean, and a
+    // typo inside the new section must still be reported.
+    #[test]
+    fn s3_gateway_log_section_is_audited() {
+        let clean = r#"
+            [s3_gateway]
+            listen = "0.0.0.0:9900"
+
+            [s3_gateway.log]
+            level = "debug"
+            log_dir = "stdout"
+            time_rotation = "daily"
+        "#;
+        assert!(audit_unknown_keys(clean).unwrap().is_empty());
+
+        let typoed = r#"
+            [s3_gateway.log]
+            levell = "debug"
+        "#;
+        assert_eq!(
+            audit_unknown_keys(typoed).unwrap(),
+            vec!["s3_gateway.log.levell"]
+        );
+    }
+
     #[test]
     fn fuse_section_audit_matches_legacy_helper() {
         let raw = r#"
@@ -373,5 +423,103 @@ mod tests {
             unknown.is_empty(),
             "shipped etc/curvine-cluster.toml has unrecognized keys: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn follower_read_contact_deadline_is_two_heartbeats_and_below_election_timeout() {
+        let mut conf = ClusterConf::default();
+        conf.master.follower_reads_enabled = true;
+        assert_eq!(
+            conf.journal.follower_read_contact_timeout_ms().unwrap(),
+            1_800
+        );
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 3_000);
+        conf.validate().unwrap();
+    }
+
+    #[test]
+    fn enabled_follower_features_reject_contact_deadline_at_or_above_election_timeout() {
+        let mut conf = ClusterConf::default();
+        conf.master.follower_reads_enabled = true;
+        conf.journal.raft_heartbeat_tick = 5;
+        let error = conf.validate().unwrap_err().to_string();
+        assert!(error.contains("follower readiness contact timeout"));
+
+        let mut passive_state = ClusterConf::default();
+        passive_state.master.follower_worker_state_enabled = true;
+        passive_state.journal.raft_heartbeat_tick = 5;
+        let error = passive_state.validate().unwrap_err().to_string();
+        assert!(error.contains("follower readiness contact timeout"));
+    }
+
+    #[test]
+    fn enabled_follower_reads_reject_zero_or_overflowed_raft_timing() {
+        let mut zero_ticks = ClusterConf::default();
+        zero_ticks.master.follower_reads_enabled = true;
+        zero_ticks.journal.raft_heartbeat_tick = 0;
+        assert!(zero_ticks
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("heartbeat ticks must be greater than zero"));
+
+        let mut overflow = ClusterConf::default();
+        overflow.master.follower_reads_enabled = true;
+        overflow.journal.raft_tick_interval_ms = u64::MAX;
+        overflow.journal.raft_heartbeat_tick = 2;
+        assert!(overflow
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("contact timeout overflows"));
+    }
+
+    #[test]
+    fn transfer_mode_validation_is_wired_into_the_cluster_pipeline() {
+        let mut embedded = ClusterConf::default();
+        embedded.transfer.mode = Some(crate::TransferMode::Embedded);
+        embedded.transfer.endpoints = vec!["transfer-01:9010".to_string()];
+        assert!(embedded
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("transfer.mode=embedded cannot be combined with transfer.endpoints"));
+
+        let mut standalone = ClusterConf::default();
+        standalone.transfer.mode = Some(crate::TransferMode::Standalone);
+        assert!(standalone
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("transfer.mode=standalone requires at least one transfer.endpoints"));
+    }
+
+    #[test]
+    fn default_cluster_uses_embedded_transfer() {
+        let mut conf = ClusterConf::default();
+        conf.validate().unwrap();
+        assert!(conf.transfer.is_embedded());
+        assert!(conf.transfer.endpoints.is_empty());
+    }
+
+    #[test]
+    fn zero_minimum_election_ticks_use_the_raft_election_tick_fallback() {
+        let mut conf = ClusterConf::default();
+        conf.master.follower_reads_enabled = true;
+        conf.journal.raft_min_election_ticks = 0;
+        conf.journal.raft_election_tick = 7;
+
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 2_100);
+        conf.validate().unwrap();
+
+        let mut too_short_fallback = ClusterConf::default();
+        too_short_fallback.master.follower_reads_enabled = true;
+        too_short_fallback.journal.raft_min_election_ticks = 0;
+        too_short_fallback.journal.raft_election_tick = 6;
+        assert!(too_short_fallback
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("follower readiness contact timeout"));
     }
 }

@@ -14,7 +14,7 @@
 
 mod data_dir_tests {
     use super::super::*;
-    use curvine_config::{JournalConf, MasterConf};
+    use curvine_config::{JournalBackend, JournalConf, MasterConf};
     use curvine_raft::raft::RaftPeer;
     use curvine_runtime::common::Utils;
 
@@ -94,6 +94,60 @@ mod data_dir_tests {
     }
 
     #[test]
+    fn require_existing_master_data_allows_interrupted_meta_rebuild() -> FsResult<()> {
+        let name = format!("interrupted-meta-rebuild-{}", Utils::rand_str(6));
+        let mut conf = non_format_master_conf(&name, true);
+        conf.journal.enable = true;
+        let _ = fs::remove_dir_all(&conf.master.meta_dir);
+        let _ = fs::remove_dir_all(&conf.journal.journal_dir);
+
+        drop(RocksLogStorage::from_conf(&conf.journal, true));
+
+        // Simulate a crash between deleting the meta store and reopening it.
+        let marker = InodeStore::rebuild_marker_path(&conf.db_conf());
+        fs::create_dir_all(&conf.master.meta_dir)?;
+        fs::write(&marker, b"metadata rebuild in progress\n")?;
+
+        JournalSystem::require_existing_master_data(&conf)?;
+
+        // A partially rebuilt store (not a valid RocksDB) is still accepted
+        // while the marker is present; the loader resets it again.
+        fs::create_dir_all(conf.db_conf().data_dir)?;
+        fs::write(Path::new(&conf.db_conf().data_dir).join("partial"), b"x")?;
+        JournalSystem::require_existing_master_data(&conf)?;
+
+        // Without the marker the same layout must stay refused.
+        fs::remove_file(&marker)?;
+        assert!(JournalSystem::require_existing_master_data(&conf).is_err());
+
+        let _ = fs::remove_dir_all(&conf.master.meta_dir);
+        let _ = fs::remove_dir_all(&conf.journal.journal_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn inode_store_reset_clears_its_rebuild_marker() -> FsResult<()> {
+        use crate::master::meta::inode::ttl::TtlBucketList;
+        use crate::master::meta::store::{InodeStore, RocksInodeStore};
+
+        let dir = Utils::test_sub_dir(format!("meta-store-reset-{}", Utils::rand_str(6)));
+        let _ = fs::remove_dir_all(&dir);
+        let db_conf = curvine_rocksdb::DBConf::new(&dir);
+        let store = RocksInodeStore::new(db_conf.clone(), true)?;
+        let mut inode_store = InodeStore::new(store, Arc::new(TtlBucketList::new(1000)?))?;
+
+        let marker = InodeStore::rebuild_marker_path(&db_conf);
+        inode_store.reset()?;
+        assert!(
+            !marker.exists(),
+            "a completed reset must clear the durable rebuild marker"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn journal_recovery_marker_is_allowed_but_unknown_entries_are_rejected() -> FsResult<()> {
         let name = format!("marker-{}", Utils::rand_str(6));
         let mut conf = non_format_master_conf(&name, true);
@@ -136,6 +190,42 @@ mod data_dir_tests {
         let _ = fs::remove_dir_all(&conf.master.meta_dir);
         let _ = fs::remove_dir_all(&conf.journal.journal_dir);
         Ok(())
+    }
+
+    #[test]
+    fn openraft_backend_is_rejected_before_creating_directories() {
+        let root =
+            std::env::temp_dir().join(format!("curvine-journal-openraft-{}", Utils::rand_str(8)));
+        let conf = ClusterConf {
+            format_master: true,
+            testing: true,
+            master: MasterConf {
+                meta_dir: root.join("meta").to_str().unwrap().into(),
+                ..Default::default()
+            },
+            journal: JournalConf {
+                backend: JournalBackend::OpenRaft,
+                journal_dir: root.join("journal").to_str().unwrap().into(),
+                ..JournalConf::with_test()
+            },
+            ..Default::default()
+        };
+        let journal_dir = conf.journal.journal_dir.clone();
+        let openraft_dir = conf.journal.backend_dir();
+
+        let err = match JournalSystem::from_conf(&conf) {
+            Ok(_) => panic!("openraft backend must be rejected at journal startup"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("journal.backend"), "{err}");
+        assert!(err.contains("openraft"), "{err}");
+        assert!(
+            !root.exists(),
+            "rejected startup created {}",
+            root.display()
+        );
+        assert!(!Path::new(&journal_dir).exists());
+        assert!(!Path::new(&openraft_dir).exists());
     }
 }
 
@@ -228,7 +318,17 @@ mod recovery_metrics_tests {
             vote: 1,
             commit: 12,
         })?;
+        // Creating a snapshot publishes the journal range it carries for UFS
+        // replay. The gauges are process-wide and other tests create
+        // snapshots too, so only "published" is asserted here; the values are
+        // asserted on a private gauge next to `attach_owed_entries`.
+        let journal_ufs = &Master::get_metrics()?.journal_ufs;
+        let carried = |kind: &str| journal_ufs.with_label_values(&[kind]);
+        carried("snapshot_owed_entries").set(-1);
+        carried("snapshot_owed_bytes").set(-1);
         let mut snapshot = js.rt.block_on(loader.create_snapshot())?;
+        assert!(carried("snapshot_owed_entries").get() >= 0);
+        assert!(carried("snapshot_owed_bytes").get() >= 0);
         snapshot.snapshot_id = 10;
         snapshot.fsm_state.applied = AppliedIndex {
             index: 10,

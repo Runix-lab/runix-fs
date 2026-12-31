@@ -14,7 +14,7 @@
 
 use crate::VfsDir;
 use curvine_core_error::{err_box, CommonResult};
-use curvine_model::{ExtendedBlock, StorageType};
+use curvine_model::{BlockReportStatus, ExtendedBlock, StorageType};
 use curvine_runtime::common::FileUtils;
 use curvine_sys as sys;
 use std::fmt;
@@ -29,6 +29,24 @@ pub enum BlockState {
     Recovering = 2,
     Allocating = 3,
     Finalizing = 4,
+    /// Uncertain (timeout-class) write/flush outcome; extent stays reserved.
+    Quarantined = 5,
+}
+
+/// The one place a local block state becomes a report status; every
+/// full-report builder goes through it. Exhaustive, so a new state must
+/// choose its status here.
+impl From<BlockState> for BlockReportStatus {
+    fn from(state: BlockState) -> Self {
+        match state {
+            BlockState::Finalized => BlockReportStatus::Finalized,
+            BlockState::Quarantined => BlockReportStatus::Quarantined,
+            BlockState::Writing
+            | BlockState::Recovering
+            | BlockState::Allocating
+            | BlockState::Finalizing => BlockReportStatus::Writing,
+        }
+    }
 }
 
 impl BlockState {
@@ -43,6 +61,23 @@ impl BlockState {
         }
         id.parse::<i64>().ok()
     }
+}
+
+/// Refusal to remove a quarantined block; permanent until released.
+#[derive(Debug)]
+pub struct QuarantinedBlockError(pub i64);
+
+impl fmt::Display for QuarantinedBlockError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "block {} is quarantined; refusing to remove", self.0)
+    }
+}
+
+impl std::error::Error for QuarantinedBlockError {}
+
+/// True if `e` is a [`QuarantinedBlockError`]; callers can park the block instead of retrying.
+pub fn is_quarantined_error(e: &curvine_core_error::CommonError) -> bool {
+    e.downcast_ref::<QuarantinedBlockError>().is_some()
 }
 
 /// Metadata information of the worker block.
@@ -170,6 +205,24 @@ impl BlockMeta {
         matches!(self.state, BlockState::Allocating | BlockState::Finalizing)
     }
 
+    pub fn is_quarantined(&self) -> bool {
+        self.state == BlockState::Quarantined
+    }
+
+    /// Length the worker has committed for this block, or `None` while the
+    /// block is still open for writing. Until finalize publishes the block,
+    /// `len` is only the reserved block size, and the file holds just the
+    /// bytes written so far.
+    pub fn committed_len(&self) -> Option<i64> {
+        match self.state {
+            BlockState::Finalized | BlockState::Recovering => Some(self.len),
+            BlockState::Writing
+            | BlockState::Allocating
+            | BlockState::Finalizing
+            | BlockState::Quarantined => None,
+        }
+    }
+
     pub fn dir_id(&self) -> u32 {
         self.dir_id
     }
@@ -255,5 +308,27 @@ mod test {
         assert_eq!(final_meta.state, BlockState::Finalized);
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the report status of every state; a quarantined extent must not
+    /// look like an in-progress write to the master.
+    #[test]
+    fn block_state_maps_to_report_status() {
+        let cases = [
+            (BlockState::Finalized, BlockReportStatus::Finalized),
+            (BlockState::Quarantined, BlockReportStatus::Quarantined),
+            (BlockState::Writing, BlockReportStatus::Writing),
+            (BlockState::Recovering, BlockReportStatus::Writing),
+            (BlockState::Allocating, BlockReportStatus::Writing),
+            (BlockState::Finalizing, BlockReportStatus::Writing),
+        ];
+        for (state, status) in cases {
+            assert_eq!(BlockReportStatus::from(state), status, "{state:?}");
+        }
     }
 }

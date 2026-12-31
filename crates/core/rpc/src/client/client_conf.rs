@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added redacted `auth_token` and optional
+// `tls` client configuration to ClientConf, 2026-12-23.
+use crate::security::ClientTlsConf;
 use curvine_net::retry::{TimeBondedRetry, TimeBondedRetryBuilder};
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::Runtime;
+use std::fmt;
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConf {
     pub io_threads: usize,
     pub worker_threads: usize,
@@ -46,6 +50,37 @@ pub struct ClientConf {
     pub conn_size: usize,
 
     pub use_libc: bool,
+
+    pub auth_token: Option<String>,
+    pub tls: Option<ClientTlsConf>,
+}
+
+impl fmt::Debug for ClientConf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConf")
+            .field("io_threads", &self.io_threads)
+            .field("worker_threads", &self.worker_threads)
+            .field("buffer_size", &self.buffer_size)
+            .field("close_idle", &self.close_idle)
+            .field("message_size", &self.message_size)
+            .field(
+                "conn_retry_max_duration_ms",
+                &self.conn_retry_max_duration_ms,
+            )
+            .field("conn_retry_min_sleep_ms", &self.conn_retry_min_sleep_ms)
+            .field("conn_retry_max_sleep_ms", &self.conn_retry_max_sleep_ms)
+            .field("io_retry_max_duration_ms", &self.io_retry_max_duration_ms)
+            .field("io_retry_min_sleep_ms", &self.io_retry_min_sleep_ms)
+            .field("io_retry_max_sleep_ms", &self.io_retry_max_sleep_ms)
+            .field("conn_timeout_ms", &self.conn_timeout_ms)
+            .field("rpc_timeout_ms", &self.rpc_timeout_ms)
+            .field("data_timeout_ms", &self.data_timeout_ms)
+            .field("conn_size", &self.conn_size)
+            .field("use_libc", &self.use_libc)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "***"))
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl ClientConf {
@@ -95,15 +130,18 @@ impl Default for ClientConf {
 
             io_retry_max_duration_ms: 120 * 1000,
             io_retry_min_sleep_ms: 100,
-            io_retry_max_sleep_ms: 10 * 1000,
+            io_retry_max_sleep_ms: 3 * 1000,
 
             conn_timeout_ms: 30 * 1000,
             rpc_timeout_ms: 2 * 60 * 1000,
-            data_timeout_ms: 2 * 60 * 1000,
+            data_timeout_ms: 5 * 60 * 1000,
 
             conn_size: 1,
 
             use_libc: false,
+
+            auth_token: None,
+            tls: None,
         }
     }
 }

@@ -15,11 +15,12 @@
 use crate::fs::dcache::DirTree;
 use crate::fs::state::file_handle::FileHandle;
 use crate::fs::state::DirHandle;
+use crate::fs::state::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
 use crate::fs::{FuseReader, FuseWriter};
 use crate::fuse_metrics::{
     StateStageTimer, CACHE_RESULT_HIT, CACHE_RESULT_MISS, CACHE_RESULT_PUT, CACHE_STATUS,
-    STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES, STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES,
-    STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
+    INVAL_REASON_RMDIR, INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES,
+    STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
 };
 use crate::raw::fuse_abi::{fuse_attr, fuse_forget_one};
 use crate::{
@@ -30,22 +31,50 @@ use curvine_client::unified::UnifiedFileSystem;
 use curvine_config::ClusterConf;
 use curvine_config::{ClientConf, FuseConf};
 use curvine_core_error::err_box;
-use curvine_error::FsError;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, ListStream, Path};
 use curvine_fs_api::{StateReader, StateWriter};
 use curvine_model::{
     CreateFileOpts, DeleteResult, FileAllocOpts, FileStatus, ListOptions, MkdirOpts, OpenFlags,
     RenameFlags, SetAttrOpts,
 };
-use curvine_runtime::common::FastHashMap;
+use curvine_runtime::common::{FastHashMap, LocalTime};
 use curvine_runtime::sync::{AsyncMutex, AsyncSharedMap, AtomicCounter, RwLockHashMap};
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
 use std::borrow::Cow;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct ProbeSnapshot {
+    child: Option<u64>,
+    nlink: Option<u32>,
+}
+
+enum StatProbe {
+    Hit(FileStatus),
+    Miss { path: Path, snapshot: ProbeSnapshot },
+}
+
+struct DotTarget<'a> {
+    ino: u64,
+    name: Cow<'a, str>,
+    root_status: Option<FileStatus>,
+}
+
+/// Outcome of one `NodeState::clear` sweep over the dcache.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EvictStats {
+    /// Expired, handle-free inodes found by the read-lock scan.
+    pub candidates: usize,
+    /// Inodes actually removed; a candidate can become ineligible between scan and removal.
+    pub evicted: usize,
+    /// Inodes removed during each write-lock hold, in order. `sum() == evicted`.
+    pub batches: Vec<usize>,
+}
 
 pub struct NodeState {
-    dir_tree: RwLock<DirTree>,
+    dir_tree: DirTreeLock,
     writers: AsyncSharedMap<u64, FuseWriter>,
     handles: RwLockHashMap<u64, FastHashMap<u64, Arc<FileHandle>>>,
     dir_handles: RwLockHashMap<u64, FastHashMap<u64, Arc<DirHandle>>>,
@@ -60,11 +89,11 @@ pub struct NodeState {
 impl NodeState {
     pub fn new(fs: UnifiedFileSystem) -> FuseResult<Self> {
         let conf = fs.conf().fuse.clone();
-        let meta_cache_ttl = conf.meta_cache_ttl.as_millis() as u64;
-        let enable_meta_cache = conf.enable_meta_cache;
+        let meta_cache_ttl = conf.effective_meta_cache_ttl().as_millis() as u64;
+        let enable_meta_cache = conf.effective_meta_cache_enabled();
 
         let state = Self {
-            dir_tree: RwLock::new(DirTree::new(conf.clone())),
+            dir_tree: DirTreeLock::new(DirTree::new(conf.clone()), conf.metrics_enabled),
             writers: AsyncSharedMap::default(),
             handles: RwLockHashMap::default(),
             dir_handles: RwLockHashMap::default(),
@@ -84,12 +113,12 @@ impl NodeState {
         Ok(state)
     }
 
-    pub fn dir_write(&self) -> RwLockWriteGuard<'_, DirTree> {
-        self.dir_tree.write().unwrap()
+    pub fn dir_write(&self) -> DirTreeWriteGuard<'_> {
+        self.dir_tree.write()
     }
 
-    pub fn dir_read(&self) -> RwLockReadGuard<'_, DirTree> {
-        self.dir_tree.read().unwrap()
+    pub fn dir_read(&self) -> DirTreeReadGuard<'_> {
+        self.dir_tree.read()
     }
 
     pub fn client_conf(&self) -> &ClientConf {
@@ -117,6 +146,46 @@ impl NodeState {
             // one unless it is the FUSE root (matches the old `path.parent()` check).
             let has_parent = name.is_some() || ino != FUSE_ROOT_ID;
             FuseMetrics::with(|m| m.record_invalidation(reason, has_parent));
+        }
+    }
+
+    /// The dcache link count for a master-backed inode. `None` for entries
+    /// that only exist in a UFS listing: those statuses may legitimately carry
+    /// nlink 0, which `status_to_attr` must keep clamping to 1.
+    pub fn master_backed_nlink(&self, ino: u64) -> Option<u32> {
+        self.dir_read()
+            .get_inode(ino, None)
+            // A buffered UFS open rewrites `status.id` to the FUSE ino before
+            // `keep_cache`, which records that synthetic id as `master_id`.
+            // Only an actually unlinked inode may override the UFS nlink clamp.
+            .filter(|inode| inode.master_id.is_some() && inode.is_unlinked())
+            .map(|inode| inode.nlink)
+    }
+
+    /// POSIX requires a successful unlink to update the parent directory's
+    /// times. A deferred delete reaches the master only at last close, so bump
+    /// the cached parent now; `Inode::status_time_floor` keeps a later refresh
+    /// from moving the times back.
+    fn bump_parent_times(&self, parent: u64) {
+        let mut dir = self.dir_write();
+        if let Some(inode) = dir.get_inode_mut(parent, None) {
+            inode.bump_dir_times(LocalTime::mills() as i64);
+        }
+    }
+
+    /// Apply the deferred-namespace time floor to a status about to be returned
+    /// from a cache-miss path.
+    fn apply_time_floor(&self, ino: u64, name: Option<&str>, status: &mut FileStatus) {
+        let dir = self.dir_read();
+        if let Some(inode) = dir.get_inode(ino, name) {
+            inode.apply_time_floor(status);
+        }
+    }
+
+    /// Drop the deferred time floor when the caller explicitly sets mtime.
+    pub fn clear_time_floor(&self, ino: u64) {
+        if let Some(inode) = self.dir_write().get_inode_mut(ino, None) {
+            inode.clear_time_floor();
         }
     }
 
@@ -209,15 +278,18 @@ impl NodeState {
     ) -> FuseResult<fuse_attr> {
         let record = is_real_lookup && metrics_enabled;
 
+        let caller_status = status.clone();
         let mut dir = self.dir_write();
         let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
         let before = dir.inode_lens();
-        let attr = {
-            let inode = dir.lookup(parent, name, status.clone(), true)?;
-            inode.to_attr(&self.conf)?
-        };
+        let status = dir
+            .lookup(parent, name, caller_status, true)?
+            .status
+            .clone();
         let after = dir.inode_lens();
         drop(dir);
+
+        let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
 
         for _ in 0..after.saturating_sub(before) {
             FuseMetrics::with(|m| {
@@ -236,10 +308,43 @@ impl NodeState {
         Ok(attr)
     }
 
-    pub fn clear(&self) -> FuseResult<()> {
-        let mut dir = self.dir_write();
-        dir.clear(|ino| self.has_open_handles(ino));
-        Ok(())
+    /// Max inodes removed per dcache write-lock hold during `clear`.
+    const EVICT_BATCH_SIZE: usize = 1024;
+
+    /// Evicts expired inodes. The scan holds only the read lock, and removals
+    /// take the write lock per batch so foreground metadata ops are not starved
+    /// for the whole sweep.
+    pub fn clear(&self) -> FuseResult<EvictStats> {
+        let start = LocalTime::mills();
+        let candidates = self
+            .dir_read()
+            .evict_candidates(|ino| self.has_open_handles(ino));
+
+        // One write-lock hold per batch; the per-batch counts are returned so a test
+        // can pin that bound instead of only checking that everything was removed.
+        let batches: Vec<usize> = candidates
+            .chunks(Self::EVICT_BATCH_SIZE)
+            .map(|batch| {
+                self.dir_write()
+                    .evict(batch, |ino| self.has_open_handles(ino))
+            })
+            .collect();
+
+        let stats = EvictStats {
+            candidates: candidates.len(),
+            evicted: batches.iter().sum(),
+            batches,
+        };
+        info!(
+            "node_state::clear: evicted {} of {} expired inodes in {} batches, remaining {}, \
+             cost {} ms",
+            stats.evicted,
+            stats.candidates,
+            stats.batches.len(),
+            self.dir_read().inode_lens(),
+            LocalTime::mills() - start
+        );
+        Ok(stats)
     }
 
     pub async fn lookup_common(&self, parent: u64, name: &str) -> FuseResult<fuse_attr> {
@@ -473,8 +578,16 @@ impl NodeState {
                 );
                 None
             } else {
-                let reader = self.new_reader(path).await?;
-                Some(Arc::new(reader))
+                match self.new_reader(path).await {
+                    Ok(reader) => Some(Arc::new(reader)),
+                    Err(e) => {
+                        // No handle is created, so no RELEASE will drop the writer
+                        // reference taken above; release it here or the writer is
+                        // never completed and stays in the map.
+                        self.release_writer_ref(ino, &writer).await;
+                        return Err(e);
+                    }
+                }
             }
         } else {
             None
@@ -490,7 +603,34 @@ impl NodeState {
         Ok(handle)
     }
 
-    async fn insert_handle_with_writer(
+    /// Drop one writer reference taken by an open that failed before a handle
+    /// existed, with the same flush/complete cleanup RELEASE would run.
+    async fn release_writer_ref(&self, ino: u64, writer: &Arc<FuseWriter>) {
+        let writer = writer.clone();
+        let (_, res) = self
+            .writers
+            .release_with_cleanup(ino, move |last| async move {
+                if last {
+                    writer.complete(None).await
+                } else {
+                    writer.flush(None).await
+                }
+            })
+            .await;
+        if let Err(e) = res {
+            warn!("cleanup writer for ino {} after failed open: {}", ino, e);
+        }
+    }
+
+    /// Test-only: register a shared writer without going through `new_handle`
+    /// (used by release-cleanup tests that inject a failing writer).
+    #[cfg(test)]
+    pub(crate) async fn insert_shared_writer_for_test(&self, ino: u64, writer: Arc<FuseWriter>) {
+        self.writers.insert::<FuseError>(ino, writer).await.unwrap();
+    }
+
+    /// Test-visible handle insertion; production callers go through `new_handle`.
+    pub(crate) async fn insert_handle_with_writer(
         &self,
         ino: u64,
         reader: Option<Arc<FuseReader>>,
@@ -618,29 +758,44 @@ impl NodeState {
         // Find the handle without removing it yet.
         let handle = self.find_handle(ino, fh)?;
 
-        let close_result: FuseResult<()> = match handle.as_ref() {
-            FileHandle::Backend(_) if handle.has_writer() => {
-                let cleanup_handle = handle.clone();
-                let (_, cleanup_result) = self
-                    .writers
-                    .release_with_cleanup(handle.ino(), move |last| async move {
-                        if last {
-                            cleanup_handle.complete(None).await
-                        } else {
-                            cleanup_handle.flush(None).await
-                        }
-                    })
-                    .await;
-                cleanup_result
-            }
+        let FileHandle::Backend(backend) = handle.as_ref();
+        let reader_result = backend.complete_reader().await;
+        // A failed reader close must not strand a shared writer reference.
+        let writer_result = if handle.has_writer() {
+            let cleanup_handle = handle.clone();
+            let (_, cleanup_result) = self
+                .writers
+                .release_with_cleanup(handle.ino(), move |last| async move {
+                    if last {
+                        cleanup_handle.complete(None).await
+                    } else {
+                        cleanup_handle.flush(None).await
+                    }
+                })
+                .await;
+            cleanup_result
+        } else {
+            Ok(())
+        };
 
-            _ => Ok(()),
+        // RELEASE is not retried and a read-only handle has no pending data:
+        // a failed reader completion (dead session, cancelled worker) is a
+        // teardown detail, not a close error the caller can act on.
+        let release_result = match reader_result {
+            Err(e) if !handle.has_writer() => {
+                warn!(
+                    "release ino={} fh={}: reader completion failed: {}",
+                    ino, fh, e
+                );
+                Ok(())
+            }
+            reader_result => reader_result.and(writer_result),
         };
 
         // RELEASE is not retried; remove the handle regardless of close result.
         let _ = self.remove_handle(ino, fh);
 
-        Ok((handle, close_result))
+        Ok((handle, release_result))
     }
 
     pub fn has_open_handles(&self, ino: u64) -> bool {
@@ -659,6 +814,34 @@ impl NodeState {
 
     pub fn clear_mark_delete(&self, ino: u64) -> FuseResult<()> {
         self.dir_write().clear_mark_delete(ino)
+    }
+
+    /// Record the unlink-time Curvine path and master file id for a pending
+    /// deferred delete. See `DirTree::set_deferred_delete_path`.
+    pub fn set_deferred_delete_path(&self, ino: u64, path: &Path) {
+        self.dir_write()
+            .set_deferred_delete_path(ino, path.full_path().to_owned());
+    }
+
+    /// The recorded unlink-time path of a pending deferred delete, if any.
+    pub fn deferred_delete_path(&self, ino: u64) -> Option<String> {
+        self.dir_read().deferred_delete_path(ino)
+    }
+
+    /// The recorded master file id of a pending deferred delete, if any.
+    pub fn deferred_delete_master_id(&self, ino: u64) -> Option<i64> {
+        self.dir_read().deferred_delete_master_id(ino)
+    }
+
+    /// The master-side file id captured when `ino` was materialized (#1395).
+    pub fn master_id(&self, ino: u64) -> Option<i64> {
+        self.dir_read().master_id(ino)
+    }
+
+    /// Record the authoritative master file id for `ino`; see
+    /// `DirTree::set_master_id` (#2692).
+    pub fn set_master_id(&self, ino: u64, master_id: i64) {
+        self.dir_write().set_master_id(ino, master_id)
     }
 
     /// Clear inode `mark_delete` and the `deleted_children` entry for a specific
@@ -687,6 +870,19 @@ impl NodeState {
         }
     }
 
+    /// Deletes `path` on the master, honouring `fuse.async_delete`.
+    ///
+    /// Both lanes have the same namespace effect, so callers keep treating `Ok`
+    /// as "the name is gone". The async lane only moves the physical
+    /// reclamation into the master's background purger and reports no counts.
+    pub async fn delete_path(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
+        if self.fs.conf().fuse.async_delete {
+            self.fs.delete_async(path, recursive).await
+        } else {
+            self.fs.delete(path, recursive).await
+        }
+    }
+
     pub async fn fs_unlink(&self, parent: u64, name: &str) -> FuseResult<()> {
         let path = {
             let dir = self.dir_read();
@@ -704,7 +900,7 @@ impl NodeState {
         // already-gone as success so recursive cleanup (LTP tst_rmdir) is
         // not failed by ENOENT on a stale name.
         let Some(ino) = ino else {
-            return match self.fs.delete(&path, false).await {
+            return match self.delete_path(&path, false).await {
                 Ok(_) | Err(FsError::FileNotFound(_)) => Ok(()),
                 Err(e) => Err(e.into()),
             };
@@ -727,19 +923,24 @@ impl NodeState {
                 self.repoint_canonical_from_master(ino, parent, name)
                     .await?;
             }
-            match self.fs.delete(&path, false).await {
+            match self.delete_path(&path, false).await {
                 Ok(_) | Err(FsError::FileNotFound(_)) => (),
                 Err(e) => {
                     self.restore_unlink_state(rollback)?;
                     return Err(e.into());
                 }
             }
+            // The survivor's ctime changed on the master; drop the cached copy
+            // (after the delete succeeded, so a failed unlink cannot invent one).
+            self.invalid_cache(ino, None, INVAL_REASON_UNLINK);
             self.clear_unlink_state(ino, parent, name)?;
             return Ok(());
         }
 
         if has_handles {
             debug!("unlink ino={}, path={}: open handles, deferring", ino, path);
+            self.bump_parent_times(parent);
+            self.set_deferred_delete_path(ino, &path);
             return Ok(());
         }
 
@@ -749,10 +950,12 @@ impl NodeState {
                 "unlink ino={}, path={}: handle appeared, deferring",
                 ino, path
             );
+            self.bump_parent_times(parent);
+            self.set_deferred_delete_path(ino, &path);
             return Ok(());
         }
 
-        match self.fs.delete(&path, false).await {
+        match self.delete_path(&path, false).await {
             Ok(_) => (),
             Err(FsError::FileNotFound(_)) => (),
             Err(e) => {
@@ -765,6 +968,57 @@ impl NodeState {
         // server-side delete has completed (use unlink parent/name, not the
         // inode primary path — hardlinks share one inode across names).
         self.clear_unlink_state(ino, parent, name)?;
+
+        Ok(())
+    }
+
+    pub async fn fs_rmdir(&self, parent: u64, name: &str) -> FuseResult<()> {
+        let path = {
+            let dir = self.dir_read();
+            dir.get_path_name(parent, name)?
+        };
+        let _guard = self.lock_path(&path).await;
+
+        let ino = {
+            let dir = self.dir_read();
+            dir.get_inode(parent, Some(name)).map(|inode| inode.ino)
+        };
+
+        let Some(ino) = ino else {
+            return match self.delete_path(&path, false).await {
+                Ok(_) | Err(FsError::FileNotFound(_)) => {
+                    self.invalid_cache(parent, None, INVAL_REASON_RMDIR);
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            };
+        };
+
+        let rollback = {
+            let mut dir = self.dir_write();
+            let (_last_link, rollback) = dir.unlink(parent, name, true)?;
+            rollback
+        };
+
+        match self.delete_path(&path, false).await {
+            Ok(_) | Err(FsError::FileNotFound(_)) => (),
+            Err(e) => {
+                if let Err(err) = self.restore_unlink_state(rollback) {
+                    warn!("fs_rmdir ino={} rollback failed: {}", ino, err);
+                }
+                return Err(e.into());
+            }
+        }
+
+        self.clear_unlink_state(ino, parent, name)?;
+        let removed = {
+            let mut dir = self.dir_write();
+            !self.has_open_handles(ino) && dir.reclaim_unreferenced(ino, parent, name)
+        };
+        if removed {
+            FuseMetrics::with(|m| Self::dec_gauges_lockstep(&m.inode_num, &m.inode_count));
+        }
+        self.invalid_cache(parent, None, INVAL_REASON_RMDIR);
 
         Ok(())
     }
@@ -814,6 +1068,12 @@ impl NodeState {
         Self::insert_dir_handle_locked(&mut lock, ino, handle.fh, handle.clone());
 
         Ok(handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_dir_handle(&self, handle: Arc<DirHandle>) {
+        let mut lock = self.dir_handles.write();
+        Self::insert_dir_handle_locked(&mut lock, handle.ino, handle.fh, handle);
     }
 
     pub fn all_handles(&self) -> Vec<Arc<FileHandle>> {
@@ -896,18 +1156,20 @@ impl NodeState {
             return Ok(None);
         }
 
-        let status = if add_lookup {
-            let mut dir = self.dir_write();
-            dir.check_deleted_child(ino, name)?;
-
-            dir.lookup_valid_inode_mut(ino, name, self.meta_cache_ttl)
-                .map(|inode| inode.status.clone())
-        } else {
+        let status = {
             let dir = self.dir_read();
             dir.check_deleted_child(ino, name)?;
 
-            dir.get_valid_inode(ino, name, self.meta_cache_ttl)
-                .map(|inode| inode.status.clone())
+            let inode = if add_lookup {
+                if self.conf.entry_ttl.is_zero() {
+                    None
+                } else {
+                    dir.lookup_valid_inode(ino, name, self.meta_cache_ttl)
+                }
+            } else {
+                dir.get_valid_inode(ino, name, self.meta_cache_ttl)
+            };
+            inode.map(|inode| inode.status.clone())
         };
 
         // Hit/miss recorded the moment the cache read resolves (before any backend
@@ -921,38 +1183,53 @@ impl NodeState {
         Ok(status)
     }
 
-    pub async fn fs_lookup(&self, ino: u64, name: &str) -> FuseResult<fuse_attr> {
-        if name == FUSE_CURRENT_DIR || name == FUSE_PARENT_DIR {
-            let dir = self.dir_read();
-            let inode = dir.get_inode_check(ino, None)?;
-            let to_root = inode.is_root()
-                || (name == FUSE_PARENT_DIR && dir.get_inode_check(inode.parent, None)?.is_root());
-            if to_root {
-                let root = dir.get_inode_check(FUSE_ROOT_ID, None)?;
-                if self.conf.metrics_enabled {
-                    FuseMetrics::with(|m| m.record_node_cache_lookup(CACHE_RESULT_HIT));
-                }
-                let mut attr = root.to_attr(&self.conf)?;
-                attr.ino = FUSE_ROOT_ID;
-                return Ok(attr);
-            }
-        }
-
-        let (ino, cow_name) = if name == FUSE_CURRENT_DIR {
-            let dir = self.dir_read();
-            let inode = dir.get_inode_check(ino, None)?;
-            (inode.parent, Cow::Owned(inode.name.to_owned()))
-        } else if name == FUSE_PARENT_DIR {
-            let dir = self.dir_read();
-            let inode = dir.get_inode_check(ino, None)?;
-            let parent_inode = dir.get_inode_check(inode.parent, None)?;
-            (
-                parent_inode.parent,
-                Cow::Owned(parent_inode.name.to_owned()),
-            )
+    fn resolve_dot<'a>(&self, ino: u64, name: &'a str) -> FuseResult<DotTarget<'a>> {
+        let dir = self.dir_read();
+        let inode = dir.get_inode_check(ino, None)?;
+        let parent_inode = if name == FUSE_PARENT_DIR && !inode.is_root() {
+            Some(dir.get_inode_check(inode.parent, None)?)
         } else {
-            (ino, Cow::Borrowed(name))
+            None
         };
+        let to_root = inode.is_root() || parent_inode.is_some_and(|p| p.is_root());
+
+        if to_root {
+            Ok(DotTarget {
+                ino: FUSE_ROOT_ID,
+                name: Cow::Borrowed(name),
+                root_status: Some(dir.get_inode_check(FUSE_ROOT_ID, None)?.status.clone()),
+            })
+        } else if let Some(parent_inode) = parent_inode {
+            Ok(DotTarget {
+                ino: parent_inode.parent,
+                name: Cow::Owned(parent_inode.name.to_owned()),
+                root_status: None,
+            })
+        } else {
+            Ok(DotTarget {
+                ino: inode.parent,
+                name: Cow::Owned(inode.name.to_owned()),
+                root_status: None,
+            })
+        }
+    }
+
+    pub async fn fs_lookup(&self, ino: u64, name: &str) -> FuseResult<fuse_attr> {
+        let (ino, cow_name, root_status) = if name == FUSE_CURRENT_DIR || name == FUSE_PARENT_DIR {
+            let dot = self.resolve_dot(ino, name)?;
+            (dot.ino, dot.name, dot.root_status)
+        } else {
+            (ino, Cow::Borrowed(name), None)
+        };
+
+        if let Some(status) = root_status {
+            if self.conf.metrics_enabled {
+                FuseMetrics::with(|m| m.record_node_cache_lookup(CACHE_RESULT_HIT));
+            }
+            let mut attr = FuseUtils::status_to_attr(&self.conf, &status)?;
+            attr.ino = FUSE_ROOT_ID;
+            return Ok(attr);
+        }
 
         let name = cow_name.as_ref();
 
@@ -984,19 +1261,19 @@ impl NodeState {
     }
 
     pub async fn update_writer_len(&self, attr: &mut fuse_attr) {
-        if let Some(len) = self.get_writer_len(attr.ino).await {
-            attr.size = attr.size.max(len)
-        }
+        let Some(writer) = self.find_writer(attr.ino).await else {
+            return;
+        };
 
-        if let Some(mtime) = self.get_writer_mtime(attr.ino).await {
-            (attr.mtime, attr.mtimensec) = FuseUtils::millis_to_fuse_timestamp(mtime);
-            if FuseUtils::fuse_timestamp_is_later(
-                (attr.mtime, attr.mtimensec),
-                (attr.ctime, attr.ctimensec),
-            ) {
-                attr.ctime = attr.mtime;
-                attr.ctimensec = attr.mtimensec;
-            }
+        attr.size = attr.size.max(writer.len() as u64);
+
+        (attr.mtime, attr.mtimensec) = FuseUtils::millis_to_fuse_timestamp(writer.mtime());
+        if FuseUtils::fuse_timestamp_is_later(
+            (attr.mtime, attr.mtimensec),
+            (attr.ctime, attr.ctimensec),
+        ) {
+            attr.ctime = attr.mtime;
+            attr.ctimensec = attr.mtimensec;
         }
     }
 
@@ -1023,56 +1300,127 @@ impl NodeState {
             .map(|inode| inode.clone_status())
     }
 
-    pub async fn fs_stat(&self, ino: u64, name: Option<&str>) -> FuseResult<FileStatus> {
-        // An unlinked inode can remain addressable by nodeid until the kernel
-        // releases its lookup/open references. Its former path no longer exists.
-        if name.is_none() {
-            if let Some(status) = self.unlinked_status(ino) {
-                return Ok(status);
+    /// Resolve unlinked status, cached status, or the backend path under one read guard.
+    fn probe_status(&self, ino: u64, name: Option<&str>) -> FuseResult<StatProbe> {
+        let (cached, snapshot) = {
+            let dir = self.dir_read();
+            // An unlinked inode can remain addressable by nodeid until the kernel
+            // releases its lookup/open references. Its former path no longer exists.
+            if name.is_none() {
+                if let Some(inode) = dir.get_inode(ino, None).filter(|i| i.is_unlinked()) {
+                    return Ok(StatProbe::Hit(inode.clone_status()));
+                }
             }
+
+            dir.check_deleted_child(ino, name)?;
+            let cached = if self.enable_meta_cache {
+                dir.get_valid_inode(ino, name, self.meta_cache_ttl)
+                    .map(|inode| inode.status.clone())
+            } else {
+                None
+            };
+            let child = dir.get_ino(ino, name);
+            let nlink = dir.get_inode(ino, name).map(|inode| inode.nlink);
+            (
+                cached.ok_or_else(|| dir.get_path_common(ino, name)),
+                ProbeSnapshot { child, nlink },
+            )
+        };
+
+        if self.enable_meta_cache {
+            self.record_status_cache(if cached.is_ok() {
+                CACHE_RESULT_HIT
+            } else {
+                CACHE_RESULT_MISS
+            });
         }
-
-        if let Some(status) = self.get_cached_status(ino, name, false)? {
-            return Ok(status);
+        match cached {
+            Ok(status) => Ok(StatProbe::Hit(status)),
+            Err(path) => Ok(StatProbe::Miss {
+                path: path?,
+                snapshot,
+            }),
         }
+    }
 
-        let path = self.get_path_common(ino, name)?;
-        let status = self.fs.get_status(&path).await?;
+    pub async fn fs_stat(&self, ino: u64, name: Option<&str>) -> FuseResult<FileStatus> {
+        let (path, snapshot) = match self.probe_status(ino, name)? {
+            StatProbe::Hit(status) => return Ok(status),
+            StatProbe::Miss { path, snapshot } => (path, snapshot),
+        };
+        let mut status = self.fs.get_status(&path).await?;
+        self.apply_time_floor(ino, name, &mut status);
 
-        self.cache_resolved_status(ino, name, &status);
+        self.cache_resolved_status(ino, name, &status, snapshot);
 
         Ok(status)
+    }
+
+    /// Backend `get_status` for an explicit path, without touching the dcache.
+    /// Used by the release-time deferred-delete identity check, which must not
+    /// repopulate cache state for a path that may have been reused (#1395).
+    pub async fn fs_stat_by_path(&self, path: &Path) -> FuseResult<FileStatus> {
+        Ok(self.fs.get_status(path).await?)
     }
 
     pub async fn fs_stat_guarded(&self, ino: u64) -> FuseResult<FileStatus> {
+        let (path, snapshot) = match self.probe_status(ino, None)? {
+            StatProbe::Hit(status) => return Ok(status),
+            StatProbe::Miss { path, snapshot } => (path, snapshot),
+        };
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
         }
-        if let Some(status) = self.get_cached_status(ino, None, false)? {
-            return Ok(status);
-        }
-
-        let path = self.get_path(ino)?;
-        let _guard = self.lock_path(&path).await;
+        let mut status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => {
+                if let Some(status) = self.unlinked_status(ino) {
+                    return Ok(status);
+                }
+                return Err(e.into());
+            }
+        };
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
         }
-
-        let status = self.fs.get_status(&path).await?;
-        self.cache_resolved_status(ino, None, &status);
+        self.apply_time_floor(ino, None, &mut status);
+        // No-op for non-root inodes; the root refresh is required because
+        // fs_lookup serves `.`/`..` to the root inode without a cache gate.
+        self.cache_resolved_status(ino, None, &status, snapshot);
         Ok(status)
     }
 
-    fn cache_resolved_status(&self, ino: u64, name: Option<&str>, status: &FileStatus) {
+    fn cache_resolved_status(
+        &self,
+        ino: u64,
+        name: Option<&str>,
+        status: &FileStatus,
+        snapshot: ProbeSnapshot,
+    ) {
         // The root inode starts as synthetic metadata with mode 0. Cache its first
         // real backend status even when the general metadata cache is disabled so
         // every path traversal does not issue another root get_status RPC.
         let cache_root = ino == FUSE_ROOT_ID && name.is_none();
-        if self.enable_meta_cache || cache_root {
-            let _ = self.update_status(ino, name, status);
-            if self.enable_meta_cache {
-                self.record_status_cache(CACHE_RESULT_PUT);
+        if !(self.enable_meta_cache || cache_root) {
+            return;
+        }
+
+        {
+            let mut dir = self.dir_write();
+            if dir.get_ino(ino, name) != snapshot.child {
+                return;
             }
+            let Some(inode) = dir.get_inode_mut(ino, name) else {
+                return;
+            };
+            if inode.is_unlinked() || snapshot.nlink.is_some_and(|nlink| nlink != inode.nlink) {
+                return;
+            }
+            inode.update_status(status.clone());
+        }
+
+        if self.enable_meta_cache {
+            self.record_status_cache(CACHE_RESULT_PUT);
         }
     }
 
@@ -1098,20 +1446,33 @@ impl NodeState {
         let _guard = self.lock_path(&path).await;
 
         let handle = if flags.read_only() {
+            // The file is completed right away, so a pre-allocated first
+            // block would only be journaled, reserved and released again.
             let writer = self
-                .new_writer(&path, flags.set_write_only(), opts.clone())
+                .fs
+                .open_without_first_block(&path, opts.clone(), flags.set_write_only())
                 .await?;
+            let writer = FuseWriter::new(&self.conf, self.fs.clone_runtime(), writer);
             let mut status = writer.status().clone();
             writer.complete(None).await?;
 
             let child_ino = self.next_ino(&status)?;
             status.id = child_ino as i64;
             let _ = self.lookup_status(ino, name, &status)?;
+            // The lookup status was re-stamped with the FUSE ino, so an inode
+            // first materialized there would record the ino as its master id;
+            // the writer still carries the true backend id (#2692).
+            self.set_master_id(child_ino, writer.status().id);
             return self.new_handle(Some(child_ino), &path, flags, opts).await;
         } else {
             self.new_handle(None, &path, flags, opts).await?
         };
         self.lookup_status(ino, name, &handle.status())?;
+        // Same recording as the read_only branch: `handle.status()` is
+        // re-stamped with the FUSE ino, the handle's writer is not (#2692).
+        if let Some(backend_status) = handle.writer_status() {
+            self.set_master_id(handle.ino(), backend_status.id);
+        }
         Ok(handle)
     }
 
@@ -1139,6 +1500,7 @@ impl NodeState {
 
     pub async fn fs_set_attr(&self, ino: u64, opts: SetAttrOpts) -> FuseResult<FileStatus> {
         let mtime = opts.mtime;
+        let explicit_mtime = mtime.is_some();
         let path = self.get_path_common(ino, None)?;
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
@@ -1175,6 +1537,11 @@ impl NodeState {
                 None => self.fs.get_status(&path).await?,
             }
         };
+        if explicit_mtime {
+            // A caller-set mtime (including a deliberately past one) wins over
+            // the deferred-namespace floor.
+            self.clear_time_floor(ino);
+        }
         let _ = self.update_status(ino, None, &status);
 
         Ok(status)
@@ -1324,6 +1691,64 @@ impl NodeState {
         self.get_path(handle.ino)
     }
 
+    /// Resolve the reopen path for a restored file handle from the restored
+    /// dcache (#2692).
+    ///
+    /// The persisted open-time path is stale after a rename: the dcache tracks
+    /// renames (inode parent/name), the handle snapshot does not. The restored
+    /// dcache is authoritative, same as for dir handles. When the inode is not
+    /// cached (defensive; open handles pin their inodes), fall back to the
+    /// persisted snapshot path so restore behaves as before.
+    pub fn restored_file_handle_path(&self, ino: u64, status: &FileStatus) -> FuseResult<Path> {
+        match self.get_path(ino) {
+            Ok(path) => Ok(path),
+            Err(e) => {
+                warn!(
+                    "no dcache path for ino={} ({}), falling back to the persisted path {}",
+                    ino, e, status.path
+                );
+                Ok(Path::from_str(&status.path)?)
+            }
+        }
+    }
+
+    /// Verify a restored file handle reopened the file it was opened on (#2692).
+    ///
+    /// Compares the reopened backend status against the master file id recorded
+    /// for the inode at materialization (#1395). Skipped when no id was
+    /// recorded (state file from a pre-#1395 binary, UFS-backed entry) or when
+    /// the reopened backend reports no curvine id (UFS-side reader/writer):
+    /// there is no comparable identity in those cases. A mismatch means the
+    /// reopen path resolved to a different file (rename-over, a namespace
+    /// change made by another client); fail the restore instead of silently
+    /// rebinding the handle (fail-fast is the settled behavior, #1084).
+    pub fn verify_restore_file_identity(
+        &self,
+        ino: u64,
+        resolved_path: &Path,
+        snapshot: &FileStatus,
+        reopened: &FileStatus,
+    ) -> FuseResult<()> {
+        let Some(expected) = self.master_id(ino) else {
+            return Ok(());
+        };
+        if reopened.id <= 0 {
+            return Ok(());
+        }
+        if reopened.id != expected {
+            return err_box!(
+                "file handle ino={} was opened on master file {} (path {}) but {} resolved to \
+                 master file {}: refusing to rebind the handle to another file",
+                ino,
+                expected,
+                snapshot.path,
+                resolved_path.full_path(),
+                reopened.id
+            );
+        }
+        Ok(())
+    }
+
     pub async fn restore(&self, reader: &mut StateReader) -> FuseResult<()> {
         let metrics_enabled = self.conf.metrics_enabled;
 
@@ -1439,6 +1864,7 @@ impl NodeState {
 #[cfg(test)]
 mod test {
     use crate::fs::state::file_handle::FileHandle;
+    use crate::fs::state::node_state::ProbeSnapshot;
     use crate::fs::state::{DirHandle, NodeState};
     #[cfg(target_os = "linux")]
     use crate::fs::FuseWriter;
@@ -1460,7 +1886,8 @@ mod test {
     use curvine_fs_api::{ListStream, Path};
     use curvine_fs_api::{StateReader, StateWriter};
     use curvine_model::FileStatus;
-    use curvine_runtime::common::{FastHashMap, Utils};
+    use curvine_net::net::InetAddr;
+    use curvine_runtime::common::{DurationUnit, FastHashMap, Utils};
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use std::sync::Arc;
 
@@ -1591,9 +2018,56 @@ mod test {
     }
 
     #[test]
-    fn resolved_root_status_is_cached_when_metadata_cache_is_disabled() {
+    fn clear_evicts_across_multiple_batches() {
+        crate::FuseMetrics::ensure_init().unwrap();
         let rt = Arc::new(AsyncRuntime::single());
         let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+        let total = 2 * NodeState::EVICT_BATCH_SIZE + 3;
+        {
+            let mut tree = state.dir_write();
+            for i in 0..total {
+                let name = format!("f{i}");
+                let status = FileStatus::with_name(0, name.clone(), false);
+                let ino = tree.lookup(FUSE_ROOT_ID, &name, status, true).unwrap().ino;
+                tree.forget(ino, 1).unwrap();
+                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            }
+        }
+        let before = state.dir_read().inode_lens();
+
+        let stats = state.clear().unwrap();
+
+        // The bound this refactor promises is 1024 removals per write-lock hold. Keep it literal
+        // instead of deriving it from `EVICT_BATCH_SIZE`: weakening the constant (e.g. to
+        // `usize::MAX`, or collapsing the loop into one `dir_write().evict(&candidates, ..)`)
+        // would otherwise relax the expectation along with the implementation.
+        const MAX_REMOVALS_PER_HOLD: usize = 1024;
+        assert_eq!(stats.candidates, total);
+        assert_eq!(stats.evicted, total);
+        assert_eq!(
+            stats.batches.len(),
+            total.div_ceil(MAX_REMOVALS_PER_HOLD),
+            "one write-lock hold per batch: {:?}",
+            stats.batches
+        );
+        assert!(
+            stats.batches.iter().all(|&n| n <= MAX_REMOVALS_PER_HOLD),
+            "a write-lock hold may not cover more than {MAX_REMOVALS_PER_HOLD} removals: {:?}",
+            stats.batches
+        );
+
+        let dir = state.dir_read();
+        assert_eq!(dir.inode_lens(), before - total);
+        assert!(dir.get_dir_check(FUSE_ROOT_ID).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn resolved_root_status_is_cached_when_metadata_cache_is_disabled() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(false);
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
         let state = NodeState::new(fs).unwrap();
         assert!(!state.enable_meta_cache);
         assert_eq!(
@@ -1613,6 +2087,10 @@ mod test {
                 mode: 0o755,
                 ..Default::default()
             },
+            ProbeSnapshot {
+                child: Some(FUSE_ROOT_ID),
+                nlink: None,
+            },
         );
 
         let dir = state.dir_read();
@@ -1622,10 +2100,82 @@ mod test {
     }
 
     #[test]
+    fn lookup_hit_follows_entry_timeout() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.attr_timeout = DurationUnit::new(5 * DurationUnit::SECONDS);
+        conf.fuse.entry_timeout = DurationUnit::new(0);
+        conf.fuse.init().unwrap();
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let status = FileStatus::with_name(11, "name_ttl".to_string(), false);
+        {
+            let mut tree = state.dir_write();
+            tree.lookup(FUSE_ROOT_ID, "name_ttl", status, true).unwrap();
+        }
+
+        assert!(
+            state
+                .get_cached_status(FUSE_ROOT_ID, Some("name_ttl"), true)
+                .unwrap()
+                .is_none(),
+            "entry_timeout = 0 must not serve names from the userspace cache"
+        );
+        assert!(
+            state
+                .get_cached_status(FUSE_ROOT_ID, Some("name_ttl"), false)
+                .unwrap()
+                .is_some(),
+            "the attr copy stays cached for getattr"
+        );
+    }
+
+    #[test]
+    fn cached_lookup_counts_concurrent_hits_under_read_lock() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let ino = state
+            .dir_write()
+            .lookup(
+                FUSE_ROOT_ID,
+                "f",
+                FileStatus::with_name(9, "f".to_string(), false),
+                true,
+            )
+            .unwrap()
+            .ino;
+
+        let (threads, per_thread) = (8, 100);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    for _ in 0..per_thread {
+                        let hit = state.get_cached_status(FUSE_ROOT_ID, Some("f"), true);
+                        assert!(hit.unwrap().is_some());
+                    }
+                });
+            }
+        });
+
+        let n_lookup = state
+            .dir_read()
+            .get_inode_check(ino, None)
+            .unwrap()
+            .n_lookup();
+        assert_eq!(n_lookup, 1 + threads * per_thread);
+    }
+
+    #[test]
     fn invalidating_parent_status_drops_stale_nlink() {
         let rt = Arc::new(AsyncRuntime::single());
         let mut conf = ClusterConf::default();
-        conf.fuse.enable_meta_cache = true;
+        conf.fuse.enable_meta_cache = Some(true);
         conf.fuse.metrics_enabled = false;
         let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
         let state = NodeState::new(fs).unwrap();
@@ -1638,6 +2188,10 @@ mod test {
                 nlink: 3,
                 mode: 0o755,
                 ..Default::default()
+            },
+            ProbeSnapshot {
+                child: Some(FUSE_ROOT_ID),
+                nlink: None,
             },
         );
         assert_eq!(
@@ -1656,13 +2210,23 @@ mod test {
             .is_none());
     }
 
+    /// An unlink that commits while the backend read is in flight must resolve
+    /// to the dcache tombstone, never to a backend error: the unlinked inode is
+    /// answered from the dcache alone.
     #[test]
     fn guarded_fs_stat_observes_concurrent_directory_unlink() {
         let rt = Arc::new(AsyncRuntime::single());
         rt.block_on(async {
             let mut conf = ClusterConf::default();
-            conf.fuse.enable_meta_cache = true;
+            conf.fuse.enable_meta_cache = Some(true);
             conf.fuse.metrics_enabled = false;
+            // Hermetic backend: an unlinked inode must never need it, so any
+            // get_status here fails fast against a closed port.
+            conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+            conf.client.conn_timeout_ms = 100;
+            conf.client.rpc_timeout_ms = 100;
+            conf.client.conn_retry_max_duration_ms = 100;
+            conf.client.rpc_retry_max_duration_ms = 100;
             let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
             let state = Arc::new(NodeState::new(fs).unwrap());
 
@@ -1676,8 +2240,6 @@ mod test {
                 ino
             };
 
-            let path = state.get_path(ino).unwrap();
-            let guard = state.lock_path(&path).await;
             let task_state = state.clone();
             let stat_task = tokio::spawn(async move { task_state.fs_stat_guarded(ino).await });
             tokio::task::yield_now().await;
@@ -1686,9 +2248,12 @@ mod test {
                 .dir_write()
                 .unlink(FUSE_ROOT_ID, "gone", false)
                 .unwrap();
-            drop(guard);
 
-            let status = stat_task.await.unwrap().unwrap();
+            let status = tokio::time::timeout(std::time::Duration::from_secs(2), stat_task)
+                .await
+                .expect("an unlinked inode must be answered without waiting on the backend")
+                .expect("fs_stat_guarded panicked")
+                .expect("an unlinked inode must fall back to the dcache status");
             assert!(status.is_dir);
             assert_eq!(status.mode, 0o755);
             assert_eq!(status.nlink, 1);
@@ -1697,8 +2262,281 @@ mod test {
                     .dir_read()
                     .get_inode_check(ino, None)
                     .unwrap()
-                    .n_lookup,
+                    .n_lookup(),
                 1
+            );
+        });
+    }
+
+    /// A backend status read before an unlink committed must not overwrite the
+    /// dcache's deletion bookkeeping when the resolution is cached afterwards.
+    #[test]
+    fn resolved_status_is_not_cached_for_unlinked_inode() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let ino = {
+            let mut dir = state.dir_write();
+            let mut status = FileStatus::with_name(44, "gone".to_string(), true);
+            status.mode = 0o755;
+            status.nlink = 2;
+            dir.lookup(FUSE_ROOT_ID, "gone", status, true).unwrap().ino
+        };
+        state
+            .dir_write()
+            .unlink(FUSE_ROOT_ID, "gone", false)
+            .unwrap();
+        state.invalid_cache(ino, None, crate::fuse_metrics::INVAL_REASON_RMDIR);
+
+        state.cache_resolved_status(
+            ino,
+            None,
+            &FileStatus {
+                is_dir: true,
+                nlink: 2,
+                mode: 0o755,
+                ..Default::default()
+            },
+            ProbeSnapshot {
+                child: Some(ino),
+                nlink: Some(2),
+            },
+        );
+
+        let dir = state.dir_read();
+        let inode = dir.get_inode_check(ino, None).unwrap();
+        assert_eq!(inode.nlink, 1, "pre-unlink nlink must not be restored");
+        assert_eq!(
+            inode.lifecycle,
+            crate::fs::dcache::Lifecycle::Invalid,
+            "a backend write-back must not revert the invalidation"
+        );
+    }
+
+    /// A link count that moved while the backend read was in flight is the same
+    /// deletion bookkeeping as an unlink, even when the dcache entry is still
+    /// referenced and therefore not flagged as unlinked yet.
+    #[test]
+    fn changed_nlink_rejects_stale_write_back() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let ino = {
+            let mut dir = state.dir_write();
+            let mut status = FileStatus::with_name(46, "shared".to_string(), false);
+            status.mode = 0o644;
+            status.nlink = 2;
+            let ino = dir
+                .lookup(FUSE_ROOT_ID, "shared", status, true)
+                .unwrap()
+                .ino;
+            // One link was dropped while the kernel still holds a reference, so
+            // neither `mark_delete` nor `is_unlinked` is set.
+            dir.get_inode_mut_check(ino, None).unwrap().sub_link(1);
+            ino
+        };
+
+        // A status that agrees with the current bookkeeping but was read before
+        // an unlink still loses to the probe snapshot.
+        state.cache_resolved_status(
+            ino,
+            None,
+            &FileStatus {
+                nlink: 1,
+                mode: 0o600,
+                ..Default::default()
+            },
+            ProbeSnapshot {
+                child: Some(ino),
+                nlink: Some(2),
+            },
+        );
+        let dir = state.dir_read();
+        let inode = dir.get_inode_check(ino, None).unwrap();
+        assert_eq!(
+            inode.nlink, 1,
+            "a link count that moved after the probe is stale"
+        );
+        assert_eq!(inode.mode, 0o644, "the whole status must be rejected");
+        drop(dir);
+
+        state.cache_resolved_status(
+            ino,
+            None,
+            &FileStatus {
+                nlink: 2,
+                mode: 0o600,
+                ..Default::default()
+            },
+            ProbeSnapshot {
+                child: Some(ino),
+                nlink: Some(1),
+            },
+        );
+        let dir = state.dir_read();
+        let inode = dir.get_inode_check(ino, None).unwrap();
+        assert_eq!(inode.nlink, 2, "the backend count is authoritative");
+        assert_eq!(inode.mode, 0o600, "the refreshed status must be cached");
+    }
+
+    #[test]
+    fn stale_write_back_skips_recreated_name() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let probed = {
+            let mut dir = state.dir_write();
+            let mut status = FileStatus::with_name(52, "swap".to_string(), false);
+            status.mode = 0o644;
+            status.nlink = 1;
+            dir.lookup(FUSE_ROOT_ID, "swap", status, true).unwrap().ino
+        };
+        let snapshot = ProbeSnapshot {
+            child: Some(probed),
+            nlink: Some(1),
+        };
+
+        let replacement = {
+            let mut dir = state.dir_write();
+            dir.unlink(FUSE_ROOT_ID, "swap", true).unwrap();
+            let mut status = FileStatus::with_name(53, "swap".to_string(), true);
+            status.mode = 0o755;
+            status.nlink = 1;
+            dir.lookup(FUSE_ROOT_ID, "swap", status, true).unwrap().ino
+        };
+        assert_ne!(probed, replacement);
+
+        state.cache_resolved_status(
+            FUSE_ROOT_ID,
+            Some("swap"),
+            &FileStatus {
+                nlink: 1,
+                mode: 0o600,
+                ..Default::default()
+            },
+            snapshot,
+        );
+
+        let dir = state.dir_read();
+        let inode = dir.get_inode_check(replacement, None).unwrap();
+        assert_eq!(inode.mode, 0o755, "the replacement keeps its own mode");
+        assert!(
+            inode.is_dir,
+            "a file status must not convert the replacement"
+        );
+        assert!(
+            inode.dir.is_some(),
+            "the replacement directory must keep its children map"
+        );
+    }
+
+    /// `rm_dir` drops the dcache entry before the master delete, so a failed
+    /// delete must put the dentry back instead of leaving a phantom removal.
+    #[test]
+    fn failed_rmdir_restores_dcache_entry() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+            conf.client.conn_timeout_ms = 100;
+            conf.client.rpc_timeout_ms = 100;
+            conf.client.conn_retry_max_duration_ms = 100;
+            conf.client.rpc_retry_max_duration_ms = 100;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dir = state.dir_write();
+                let mut status = FileStatus::with_name(48, "victim".to_string(), true);
+                status.mode = 0o755;
+                status.nlink = 1;
+                dir.lookup(FUSE_ROOT_ID, "victim", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            assert!(
+                state.fs_rmdir(FUSE_ROOT_ID, "victim").await.is_err(),
+                "a dead backend must fail the rmdir"
+            );
+
+            let dir = state.dir_read();
+            let inode = dir.get_inode_check(ino, None).unwrap();
+            assert!(!inode.mark_delete, "the delete mark must be rolled back");
+            assert_eq!(inode.nlink, 1, "the link count must be rolled back");
+            assert_eq!(
+                dir.get_inode(FUSE_ROOT_ID, Some("victim")).map(|i| i.ino),
+                Some(ino),
+                "the dentry must be restored"
+            );
+            assert!(
+                dir.check_deleted_child(FUSE_ROOT_ID, Some("victim"))
+                    .is_ok(),
+                "the deleted-child marker must be cleared"
+            );
+        });
+    }
+
+    #[test]
+    fn stat_without_meta_cache_does_not_wait_on_path_lock() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.enable_meta_cache = Some(false);
+            conf.fuse.metrics_enabled = false;
+            // Hermetic backend: point at a closed port and keep every retry
+            // budget short, so the RPC fails deterministically well inside
+            // the timeout below. The defaults retry a refused connect for
+            // ~60s, which would trip the timeout even when the lock is
+            // correctly skipped.
+            conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+            conf.client.conn_timeout_ms = 100;
+            conf.client.rpc_timeout_ms = 100;
+            conf.client.conn_retry_max_duration_ms = 100;
+            conf.client.rpc_retry_max_duration_ms = 100;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = Arc::new(NodeState::new(fs).unwrap());
+
+            let ino = {
+                let mut dir = state.dir_write();
+                let mut status = FileStatus::with_name(43, "stat-no-cache".to_string(), false);
+                status.mode = 0o644;
+                dir.lookup(FUSE_ROOT_ID, "stat-no-cache", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            // Hold the path lock across the would-be RPC. With the metadata
+            // cache disabled stat must not queue behind it: the kernel
+            // revalidates the mount root on every traversal, so holding this
+            // lock across the RPC serializes every stat in the mount.
+            let path = state.get_path(ino).unwrap();
+            let guard = state.lock_path(&path).await;
+
+            let task_state = state.clone();
+            let stat_task = tokio::spawn(async move { task_state.fs_stat_guarded(ino).await });
+            let finished = tokio::time::timeout(std::time::Duration::from_secs(2), stat_task).await;
+            drop(guard);
+
+            let joined = finished
+                .expect("fs_stat_guarded must not wait on the path lock when the meta cache is disabled")
+                .expect("fs_stat_guarded panicked");
+            assert!(
+                joined.is_err(),
+                "expected the closed-port backend error from the unlocked RPC"
             );
         });
     }
@@ -1880,6 +2718,232 @@ mod test {
         });
     }
 
+    #[test]
+    fn restored_file_handle_resolves_path_after_rename() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // Materialize /old/a.log (master file id 42 -> ino 42), then rename
+            // the parent directory the way fs_rename updates the dcache.
+            let file_ino = {
+                let mut tree = state.dir_write();
+                let parent_ino = tree
+                    .lookup(
+                        FUSE_ROOT_ID,
+                        "old",
+                        FileStatus::with_name(10, "old".to_string(), true),
+                        false,
+                    )
+                    .unwrap()
+                    .ino;
+                tree.lookup(
+                    parent_ino,
+                    "a.log",
+                    FileStatus::with_name(42, "a.log".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            state
+                .rename(FUSE_ROOT_ID, "old", FUSE_ROOT_ID, "new")
+                .unwrap();
+
+            // The persisted handle snapshot still carries the open-time path.
+            let mut snapshot = FileStatus::with_name(42, "a.log".to_string(), false);
+            snapshot.path = "/old/a.log".to_string();
+
+            let resolved = state
+                .restored_file_handle_path(file_ino, &snapshot)
+                .unwrap();
+            assert_eq!(
+                resolved.full_path(),
+                "/new/a.log",
+                "the restored dcache path must follow the rename"
+            );
+
+            // An ino absent from the dcache falls back to the snapshot path.
+            let mut missing = FileStatus::with_name(77, "gone.log".to_string(), false);
+            missing.path = "/old/gone.log".to_string();
+            let fallback = state.restored_file_handle_path(999999, &missing).unwrap();
+            assert_eq!(
+                fallback.full_path(),
+                "/old/gone.log",
+                "a missing dcache inode must fall back to the persisted path"
+            );
+        });
+    }
+
+    #[test]
+    fn verify_restore_file_identity_requires_same_master_file() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // ino 42 was materialized from a curvine status: master id recorded.
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(42, "a.log".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(ino, 42);
+            assert_eq!(state.master_id(ino), Some(42));
+
+            let mut snapshot = FileStatus::with_name(42, "a.log".to_string(), false);
+            snapshot.path = "/d/a.log".to_string();
+            let resolved = Path::from_str("/d/a.log").unwrap();
+
+            let mut same_file = FileStatus::with_name(42, "a.log".to_string(), false);
+            same_file.path = "/d/a.log.1".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(ino, &resolved, &snapshot, &same_file)
+                    .is_ok(),
+                "the same master file under its renamed path must verify"
+            );
+
+            // The resolved name now belongs to another file (rename-over or a
+            // namespace change by another client): the restore must fail.
+            let mut other_file = FileStatus::with_name(43, "a.log".to_string(), false);
+            other_file.path = "/d/a.log".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(ino, &resolved, &snapshot, &other_file)
+                    .is_err(),
+                "a different master file id must fail the restore"
+            );
+
+            // A UFS-side reopen reports no curvine file id: skip, not fail.
+            let mut ufs_side = FileStatus::with_name(0, "a.log".to_string(), false);
+            ufs_side.path = "file:///ufs/a.log".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(ino, &resolved, &snapshot, &ufs_side)
+                    .is_ok(),
+                "an id-less (UFS-side) reopen cannot be verified and must be skipped"
+            );
+
+            // No master id recorded (pre-#1395 state file, UFS-backed entry).
+            let ufs_ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "b.log",
+                    FileStatus::with_name(0, "b.log".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(state.master_id(ufs_ino), None);
+            assert!(
+                state
+                    .verify_restore_file_identity(ufs_ino, &resolved, &snapshot, &other_file)
+                    .is_ok(),
+                "without a recorded master id there is nothing to compare"
+            );
+
+            // A stale state file may reference an ino the dcache never saw.
+            assert!(
+                state
+                    .verify_restore_file_identity(999999, &resolved, &snapshot, &other_file)
+                    .is_ok(),
+                "an unknown ino cannot be verified and must be skipped"
+            );
+        });
+    }
+
+    #[test]
+    fn create_on_uncached_name_records_true_master_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // The file exists as /l1 (master file id 42, ino 42).
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "l1",
+                    FileStatus::with_name(42, "l1".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(ino, 42);
+
+            // fs_create through a second, uncached name: `next_ino` finds the
+            // backend id taken (the inode exists via /l1) and falls through to
+            // the synthetic id space, and the lookup is fed the handle snapshot
+            // re-stamped with that synthetic ino.
+            let synthetic = (i64::MAX / 2) as u64;
+            let child_ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "l2",
+                    FileStatus::with_name(synthetic as i64, "l2".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(child_ino, synthetic);
+
+            // The re-stamped snapshot records the ino, so the restore verify
+            // would mismatch the reopened backend and drop the mount.
+            let mut snapshot = FileStatus::with_name(42, "l2".to_string(), false);
+            snapshot.path = "/l2".to_string();
+            let resolved = Path::from_str("/l2").unwrap();
+            let mut reopened = FileStatus::with_name(42, "l2".to_string(), false);
+            reopened.path = "/l2".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(child_ino, &resolved, &snapshot, &reopened)
+                    .is_err(),
+                "a synthetic ino recorded as master id must fail the verify"
+            );
+
+            // fs_create records the true backend id from the status it just
+            // opened (DirTree::set_master_id), which the verify accepts.
+            state.set_master_id(child_ino, 42);
+            assert_eq!(state.master_id(child_ino), Some(42));
+            assert!(
+                state
+                    .verify_restore_file_identity(child_ino, &resolved, &snapshot, &reopened)
+                    .is_ok(),
+                "the true master id recorded by create must verify"
+            );
+
+            // Recording is a no-op for an unknown ino and ignores id-less
+            // backend statuses.
+            state.set_master_id(999999, 42);
+            assert_eq!(state.master_id(999999), None);
+            state.set_master_id(child_ino, 0);
+            assert_eq!(state.master_id(child_ino), Some(42));
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn persist_returns_error_when_file_handle_persist_fails() {
@@ -1997,6 +3061,59 @@ mod test {
         });
     }
 
+    #[test]
+    fn fs_lookup_non_root_dot_and_grandchild_dotdot_resolve_to_expected_inodes() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.enable_meta_cache = Some(true);
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let (a_ino, b_ino) = {
+                let mut dir = state.dir_write();
+                let a_ino = dir
+                    .lookup(
+                        FUSE_ROOT_ID,
+                        "a",
+                        FileStatus::with_name(41, "a".to_string(), true),
+                        true,
+                    )
+                    .unwrap()
+                    .ino;
+                let b_ino = dir
+                    .lookup(
+                        a_ino,
+                        "b",
+                        FileStatus::with_name(42, "b".to_string(), true),
+                        true,
+                    )
+                    .unwrap()
+                    .ino;
+                (a_ino, b_ino)
+            };
+
+            let dot = state
+                .fs_lookup(b_ino, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap();
+            assert_eq!(
+                dot.ino, b_ino,
+                "'.' on a non-root inode must resolve to that inode"
+            );
+
+            let dotdot = state
+                .fs_lookup(b_ino, crate::FUSE_PARENT_DIR)
+                .await
+                .unwrap();
+            assert_eq!(
+                dotdot.ino, a_ino,
+                "'..' on a grandchild must resolve to its parent"
+            );
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn release_handle_failure_releases_handle_and_writer_reference() {
@@ -2034,6 +3151,99 @@ mod test {
             assert!(state.find_handle(1, handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
             assert!(state.find_writer(1).await.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reader_completion_failure_still_releases_shared_writer_reference() {
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_fs_api::local::LocalReader;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        // Closing this reader's runtime cancels its worker, so Complete cannot
+        // be delivered. The writable handle sharing the inode must survive.
+        let reader = {
+            let rt = Arc::new(AsyncRuntime::single());
+            let local = LocalReader::new(&Path::from_str("/dev/null").unwrap(), 1).unwrap();
+            Arc::new(FuseReader::new(&conf.fuse, rt, UnifiedReader::Local(local)))
+        };
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-shared-release-{}", Utils::rand_id()));
+            let local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let status = local.status().clone();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                rt.clone(),
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            let rdwr = state
+                .insert_handle_with_writer(1, Some(reader), Some(writer.clone()), status.clone())
+                .await;
+            let shared = state
+                .writers
+                .get_or_create(1, async { Ok::<_, FuseError>(writer.clone()) })
+                .await
+                .unwrap();
+            let other = state
+                .insert_handle_with_writer(1, None, Some(shared), status)
+                .await;
+            assert!(state.release_handle(1, rdwr.fh()).await.unwrap().1.is_err());
+            assert!(state.find_handle(1, rdwr.fh()).is_err());
+            assert!(state.find_writer(1).await.is_some());
+            writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+            state
+                .release_handle(1, other.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            assert!(state.find_writer(1).await.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_only_release_tolerates_reader_completion_failure() {
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_fs_api::local::LocalReader;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        // Closing this reader's runtime cancels its worker, so Complete cannot
+        // be delivered. A read-only handle has nothing to flush, so RELEASE
+        // must still report success and drop the handle.
+        let reader = {
+            let rt = Arc::new(AsyncRuntime::single());
+            let local = LocalReader::new(&Path::from_str("/dev/null").unwrap(), 1).unwrap();
+            Arc::new(FuseReader::new(&conf.fuse, rt, UnifiedReader::Local(local)))
+        };
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let handle = state
+                .insert_handle_with_writer(1, Some(reader), None, FileStatus::default())
+                .await;
+            let (released, result) = state.release_handle(1, handle.fh()).await.unwrap();
+            assert!(result.is_ok());
+            assert!(!released.has_writer());
+            assert!(state.find_handle(1, handle.fh()).is_err());
+            assert!(!state.has_open_handles(1));
         });
     }
 
@@ -2091,6 +3301,147 @@ mod test {
             assert!(state.find_handle(1, second_handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
             assert!(state.find_writer(1).await.is_none());
+        });
+    }
+
+    /// Builds the issue-#1395 scenario: a root-level entry whose dcache inode
+    /// was removed entirely, so `get_path(ino)` fails with ENOENT.
+    /// Returns the file ino and a status snapshot with a resolvable path.
+    fn cached_then_forgotten_file(state: &NodeState, name: &str, id: i64) -> (u64, FileStatus) {
+        let mut status = FileStatus::with_name(id, name.to_string(), false);
+        status.path = format!("/{}", name);
+        let ino = {
+            let mut tree = state.dir_write();
+            let ino = tree
+                .lookup(FUSE_ROOT_ID, name, status.clone(), true)
+                .unwrap()
+                .ino;
+            // Simulate kernel FORGET; `clear()` then evicts the expired inode.
+            tree.forget(ino, 1).unwrap();
+            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            ino
+        };
+        state.clear().unwrap();
+        assert!(state.get_path(ino).is_err(), "ancestor must be evicted");
+        (ino, status)
+    }
+
+    #[test]
+    fn release_without_dcache_path_still_releases_handle() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let (ino, status) = cached_then_forgotten_file(&state, "stale", 300);
+
+            let handle = state
+                .insert_handle_with_writer(ino, None, None, status)
+                .await;
+            assert!(state.has_open_handles(ino));
+
+            let path = state.get_path(ino);
+            assert!(path.is_err(), "precondition: dcache path unavailable");
+
+            let (handle, result) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok());
+            assert!(!state.has_open_handles(ino));
+            assert!(state.find_handle(ino, handle.fh()).is_err());
+        });
+    }
+
+    #[test]
+    fn release_without_dcache_path_completes_writer() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let (ino, status) = cached_then_forgotten_file(&state, "stalew", 301);
+
+            let full_path = Path::from_str("/dev/null").unwrap();
+            let local_writer = LocalWriter::new(&full_path, 1).unwrap();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer.clone()), status)
+                .await;
+            fuse_writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+
+            assert!(handle.has_writer());
+            let (handle, result) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            assert!(!state.has_open_handles(ino));
+            assert!(state.find_writer(ino).await.is_none());
+            assert!(state.find_handle(ino, handle.fh()).is_err());
+        });
+    }
+
+    /// An O_RDWR open whose reader fails after the writer reference was taken
+    /// must give that reference back; otherwise the writer never completes.
+    #[test]
+    fn rdwr_open_releases_writer_ref_when_reader_open_fails() {
+        use curvine_client::unified::UnifiedWriter;
+        use curvine_fs_api::local::LocalWriter;
+        use curvine_model::{CreateFileOptsBuilder, OpenFlags};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            // No master is running: keep the reader's RPC retries short.
+            let mut conf = ClusterConf::default();
+            conf.client.conn_retry_max_duration_ms = 100;
+            conf.client.rpc_retry_max_duration_ms = 100;
+            conf.client.conn_timeout_ms = 100;
+            conf.client.rpc_timeout_ms = 100;
+            let fs = UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let local_path = Utils::temp_file();
+            let path = Path::from_str(&local_path).unwrap();
+            let local_writer = LocalWriter::new(&path, 1).unwrap();
+            let fuse_writer = Arc::new(crate::fs::FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            assert!(!fuse_writer.is_ufs(), "reader open must be attempted");
+
+            let ino = 42;
+            state.insert_shared_writer_for_test(ino, fuse_writer).await;
+
+            let opts = CreateFileOptsBuilder::with_conf(state.client_conf()).build();
+            let res = state
+                .new_handle(Some(ino), &path, OpenFlags::new(libc::O_RDWR as u32), opts)
+                .await;
+            assert!(res.is_err(), "reader open must fail without a master");
+            assert!(!state.has_open_handles(ino));
+
+            // Only the pre-registered reference may remain: releasing it once
+            // must be the last release.
+            let (last, cleanup) = state
+                .writers
+                .release_with_cleanup(ino, |_| async { Ok::<(), FsError>(()) })
+                .await;
+            assert!(last, "failed open leaked a writer reference");
+            assert!(cleanup.is_ok());
+            assert!(state.find_writer(ino).await.is_none());
+
+            let _ = std::fs::remove_file(&local_path);
         });
     }
 }

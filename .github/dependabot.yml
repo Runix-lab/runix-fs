@@ -1,0 +1,86 @@
+# Dependabot configuration.
+# Version updates run weekly and are grouped per ecosystem to keep PR volume low.
+# Security updates are not limited by these groups.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "build"
+    open-pull-requests-limit: 5
+    groups:
+      # lancedb pins an exact lance release, and lance requires one major version
+      # of arrow and object_store. Bumping any of these crates alone links two
+      # copies whose types do not unify and breaks curvine-lancedb, which the PR
+      # build does not compile. Keep this group first: a dependency joins the
+      # first group it matches.
+      lancedb:
+        patterns: ["lancedb", "lance", "lance-*", "arrow-*", "object_store"]
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "gomod"
+    directory: "/curvine-csi"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "build"
+    groups:
+      gomod-minor-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "maven"
+    directory: "/curvine-libsdk/java"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "build"
+    groups:
+      maven-minor-patch:
+        update-types: ["minor", "patch"]
+    # Hadoop 3.5.0 ships Java 17 bytecode while the Java SDK still compiles for
+    # Java 8 (the java-sdk unit test job runs on JDK 8), so only patch updates
+    # of the Hadoop artifacts are tracked until the baseline moves.
+    ignore:
+      - dependency-name: "org.apache.hadoop:*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: "npm"
+    directory: "/curvine-web/webui"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "build"
+    groups:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
+    # eslint-plugin-react-hooks 5.x peers on eslint through major 9, so a
+    # newer eslint major cannot install until the hooks plugin is upgraded.
+    # tailwind-merge 3.x targets Tailwind CSS v4; the web UI still uses
+    # Tailwind v3.4 (tailwindcss in package.json), where v3 would drop
+    # utility overrides. @types/node must track the Node 22 runtime used by
+    # webui-build.yml and the compile images.
+    ignore:
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "tailwind-merge"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]

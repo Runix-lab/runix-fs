@@ -1,8 +1,9 @@
 # AWS commercial service design
 
-Status: design contract; no Marketplace product, commercial API, paid cluster
-or billing integration is deployed by this migration. Official sources below
-were retrieved on 2026-10-21 (America/Los_Angeles).
+Status: design plus offline-tested AWS adapters and metering outbox. A non-public Staging
+product was created on 2026-10-23; see marketplace-listing.md. No commercial HTTP
+API, paid cluster or billing integration is deployed. Baseline official sources
+were retrieved on 2026-10-21; listing notes record the 2026-10-23 refresh.
 
 ## Product and charging models
 
@@ -15,11 +16,15 @@ Separate the deployment decision from the AWS Marketplace pricing decision:
 | Supported dedicated deployment | Customer AWS account or isolated seller environment | Fixed-term service/support contract; select the appropriate listing model after validating delivery eligibility |
 | Managed Runix FS SaaS | Runix-operated private data plane | SaaS Contract for committed capacity, SaaS Subscription for usage, or Contract with pay-as-you-go |
 
-Initial recommendation: dedicated managed clusters with fixed contracted
-capacity and explicit hard limits, then optional metered overage. This reduces
-the initial shared-cluster isolation surface and makes cost exposure easier to
-control. It is a design recommendation, not a selected AWS listing or approved
-price. A BYOC deployment does not automatically qualify as SaaS: review the
+Owner decision on 2026-10-26: launch **SaaS Subscription** first, aligned with
+JuiceFS's usage-based purchase experience. The earlier Contract-first
+recommendation is superseded; do not treat the existing offline ContractGateway
+as a PAYG license check. See marketplace-reference-draft.md for implementation
+scope and tests. Private dedicated boundaries remain an isolation design, not
+a requirement for fixed-term pricing. The owner subsequently delegated
+reference-based price-setting; marketplace-launch-commercial-draft.md records
+the exact proposed introductory rate. It is not a live or validated paid offer.
+A BYOC deployment does not automatically qualify as SaaS: review the
 actual service ownership and Marketplace product requirements before listing.
 
 AWS uses **SaaS Subscriptions** to mean pay-as-you-go metering. Fixed recurring
@@ -94,6 +99,12 @@ The current subscription guide allows one hour for remaining metering after an
 agreement ends, before license deprovisioning. Store the event and deadline and
 prioritize the final durable usage flush.
 
+The 2026-10-23 EventBridge guide instead describes license deprovisioning as the
+start of the one-hour window. This conflicts with the subscription guide above.
+Do not implement PAYG cancellation against either assumption until the applicable
+AWS integration lifecycle is confirmed. Stop accumulating new charges at known
+cancellation; never use the ambiguity to extend billable access.
+
 ## Usage, limits and billing
 
 Select a small number of explicit dimensions after cost measurements, such as
@@ -163,6 +174,32 @@ All new backend endpoints require unit tests. Money/entitlement/quota code
 requires an independent adversarial review and seller test-account integration
 before any paid activation. Publication and real charges require owner approval.
 
+## Local metering implementation, 2026-10-27
+
+`scripts/runix/marketplace_metering.py` persists sealed integer usage and
+immutable license/hour payloads, binds buyer/agreement identity across hours,
+leases batches atomically, preserves attempt/response audit, and dispatches only
+Concurrent Agreements fields through a caller-supplied SDK client. It checks
+seller STS identity and handles partial results, retryable errors, permanent
+rejections and expiration. DuplicateRecord is quarantined because AWS documents
+it as conflicting quantities. See marketplace-metering.md for the full input
+contract and 26 local tests.
+
+The interval ledger in `scripts/runix/marketplace_storage_usage.py` now converts
+trusted completed byte-time intervals to integer GiB-hours and persists exact
+fractional remainders. Nineteen local tests verify rounding, cancellation's
+final partial accounting interval, concurrency, replay and crash recovery; the
+combined suite has 80 passing tests. This is a calculation/persistence primitive,
+not an authoritative live storage collector or real lifecycle cancellation.
+
+These modules do not implement trusted logical byte-time collection, PAYG
+license verification, organization authentication, lifecycle events or
+provisioning. A trusted future worker must supply validated observed usage and
+shorten final deadlines on cancellation. No HTTP endpoint, automatic worker,
+live metering invocation or AWS deployment is introduced. Missing upstream
+controls and independent review remain release gates. An accepted API record
+is not a final invoice.
+
 ## Official references
 
 - Pricing models: https://docs.aws.amazon.com/marketplace/latest/userguide/saas-pricing-models.html
@@ -175,3 +212,83 @@ before any paid activation. Publication and real charges require owner approval.
 AWS documentation contains legacy fields alongside new-integration notes. The
 new-integration rules above take precedence for this planned product; confirm
 the live SDK model and listing's integration generation during implementation.
+
+## Implemented adapter boundary, 2026-10-23
+
+`scripts/runix/marketplace_adapter.py` provides `ContractGateway.from_session`
+using one caller-provided boto3 Session with its normal credential chain, in
+us-east-1. It verifies the caller's seller account with STS before Marketplace
+calls. It redeems registration tokens, requires account, product, license and
+Metadata.AgreementId, and verifies a positive integer Contract entitlement by
+product/account/license/dimension with bounded pagination and explicit expiry.
+AWS errors, missing metadata, unknown identities and ambiguous grants deny access.
+
+This adapter has no HTTP listener, login, organization binding, storage, events,
+provisioning or metering. It does not authorize a browser user merely because a
+registration token resolves. Returned quantities are current verification
+results, never additive capacity grants. Replays of reads do not allocate
+anything. A future service must provide a durable unique license binding,
+freshness policy, authenticated organization ownership and atomic reservations.
+No claim of completed organization authentication or replay-safe provisioning
+is made by these SDK tests.
+
+Install `scripts/runix/requirements-marketplace.txt` into an isolated environment
+and run `python -m unittest discover -s scripts/runix -p test_marketplace_adapter.py -v`.
+Tests use actual botocore 1.43.118 models and Stubber, not real purchases. The
+SDK model includes LicenseArn, Metadata.AgreementId and the LICENSE_ARN filter.
+No CustomerIdentifier dependency or BatchMeterUsage invocation is introduced.
+
+## Pending purchase binding, 2026-10-27
+
+Token resolution now lives in `RegistrationGateway`, independent of Contract
+entitlements; `ContractGateway` reuses it without changing its public interface.
+`marketplace_registration.py` persists hashed short-lived claims, operator-managed
+organization memberships, immutable license/organization bindings and unique
+pending-license-verification intents. Seventeen tests cover the SDK boundary,
+authorization, replay, races, rollback and process exit. See
+marketplace-registration.md for precise contracts.
+
+This is not deployed organization authentication. `Principal` must be supplied
+by a future verified authentication middleware; constructing it is not login.
+There is still no HTTP registration handler, CSRF/redirect/session implementation,
+verified current PAYG activation or provisioner. The unique intent is a durable
+pending work item, never a successful cluster or activation response.
+
+## Negative lifecycle guard, 2026-10-28
+
+`marketplace_lifecycle.py` now persists terminal agreement/license events as
+durable stop records. Existing registration, usage ledger and outbox paths
+check them, quarantine pending/sending usage and retain accepted/in-flight
+audit evidence. Twenty-one new tests pass; combined suite: 118. This is an
+internal reducer requiring an authenticated event transport, not a public
+webhook or deployed revocation system. Final usage is held for reconciliation
+until the actual seller integration's deadline is verified. It does not
+automatically delete data, refund bills, verify positive activation, consume
+provisioning intents or enforce private-cluster access. See
+marketplace-lifecycle.md for the precise boundary and remaining gates.
+
+## Local HTTP and signature boundary, 2026-10-28
+
+control_plane_auth.py validates pinned-key RS256 access tokens before constructing
+Principal, and control_plane_http.py now connects real HTTP registration/binding
+and organization/purchase reads to the existing SDK/database components. Tests
+include a real loopback request cycle, real ephemeral RSA signatures, botocore
+Stubber, role revocation, cross-org denial, concurrency and rollback. The combined
+suite has 153 passing tests. See control-plane-auth.md/control-plane-http.md.
+
+These do not constitute deployed SSO or a working managed filesystem service.
+Registration stays pending, binding stays pending license verification, and
+delivery readiness returns 503. There is no public endpoint, real IdP/client
+configuration, positive PAYG activation, cluster provisioning or buyer test.
+
+
+## Internal provisioning work journal, 2026-10-30
+
+marketplace-provisioning.md specifies the newly implemented durable local work
+reservation and epoch/lease fence. It uses current bound intents, trusted update
+records and fresh agreement checks, then rechecks stops/identity/time under its
+write transaction. Audit rollback and concurrent/crash recovery tests pass.
+This is not a provider driver: pending registration, no active resources, no
+capacity/usage grant and delivery readiness503 remain. Its allocation-slot limit
+is separate from a real storage quota and an AWS production budget. Neither
+cancellation nor failure deletes data or frees possibly occupied resource slots.

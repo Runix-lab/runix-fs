@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::worker::block::{BlockActor, BlockStore};
-use crate::worker::handler::{ConnectionPeer, WorkerHandler, WorkerRouterHandler};
+// Modification notice: Runix Lab wired async Worker->Master dynamic token
+// verification, Master-backed per-block tenant authorization, TLS sendfile
+// normalization, and mTLS/SNI Master HTTP clients, 2026-12-23.
+use crate::worker::block::{BlockActor, BlockActorConfig, BlockStore};
+use crate::worker::handler::{BlockAuthorizer, ConnectionPeer, WorkerHandler, WorkerRouterHandler};
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::replication::worker_replication_manager::WorkerReplicationManager;
 use crate::worker::task::TaskManager;
@@ -22,21 +25,126 @@ use curvine_config::ClusterConf;
 use curvine_core_error::StringError;
 use curvine_core_error::{CommonError, CommonResult};
 use curvine_fault::FaultHttpControl;
-use curvine_model::{CompatibilityPolicy, HeartbeatStatus, WorkerAddress};
+use curvine_model::{BlockReportInfo, CompatibilityPolicy, HeartbeatStatus, WorkerAddress};
 use curvine_net::net::ConnState;
 use curvine_rpc::handler::HandlerService;
 use curvine_rpc::server::{RpcServer, ServerStateListener};
 use curvine_runtime::common::Utils;
 use curvine_runtime::common::{LocalTime, Logger};
-use curvine_runtime::runtime::{RpcRuntime, Runtime};
+use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime, Runtime};
 use curvine_runtime::sync::FastMutex;
 #[cfg(feature = "spdk")]
 use curvine_storage_spdk::SpdkEnv;
 use curvine_web::server::{WebHandlerService, WebServer};
-use log::info;
+use dashmap::DashMap;
+use log::{info, warn};
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
+
+struct MasterAuthTarget {
+    base_url: String,
+    connect_host: String,
+    port: u16,
+    sni_override: Option<String>,
+    ca_cert: Option<reqwest::Certificate>,
+    mtls_identity_pem: Option<Vec<u8>>,
+    cached: parking_lot::RwLock<(Option<std::net::SocketAddr>, reqwest::Client)>,
+}
+
+impl MasterAuthTarget {
+    fn build_client(
+        ca_cert: Option<&reqwest::Certificate>,
+        mtls_identity_pem: Option<&[u8]>,
+        sni_resolve: Option<(&str, std::net::SocketAddr)>,
+    ) -> CommonResult<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(3));
+        if let Some(cert) = ca_cert {
+            builder = builder.add_root_certificate(cert.clone());
+        }
+        if let Some(pem) = mtls_identity_pem {
+            let id = reqwest::Identity::from_pem(pem)
+                .map_err(|e| CommonError::from(format!("invalid client mTLS identity: {e}")))?;
+            builder = builder.identity(id);
+        }
+        if let Some((sni, addr)) = sni_resolve {
+            builder = builder.resolve(sni, addr);
+        }
+        builder
+            .build()
+            .map_err(|e| CommonError::from(format!("failed to build master auth client: {e}")))
+    }
+
+    fn current_client(&self) -> reqwest::Client {
+        self.cached.read().1.clone()
+    }
+
+    /// Re-resolve `connect_host` when TLS SNI overrides a dynamic DNS name
+    /// (e.g. Docker/K8s Master pod restart with a new IP). Returns a refreshed
+    /// client if the resolved IP changed or was not yet pinned.
+    async fn refresh_sni_dns_if_changed(&self) -> Option<reqwest::Client> {
+        let sni = self.sni_override.as_deref()?;
+        if sni == self.connect_host || self.connect_host.parse::<std::net::IpAddr>().is_ok() {
+            return None;
+        }
+        let fresh_addr = tokio::net::lookup_host((self.connect_host.as_str(), self.port))
+            .await
+            .ok()?
+            .next()?;
+        {
+            let guard = self.cached.read();
+            if guard.0 == Some(fresh_addr) {
+                return None;
+            }
+        }
+        let new_client = Self::build_client(
+            self.ca_cert.as_ref(),
+            self.mtls_identity_pem.as_deref(),
+            Some((sni, fresh_addr)),
+        )
+        .ok()?;
+        let mut guard = self.cached.write();
+        *guard = (Some(fresh_addr), new_client.clone());
+        Some(new_client)
+    }
+
+    async fn post_json(
+        &self,
+        path: &str,
+        worker_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let url = format!("{}{}", self.base_url, path);
+        let client = self.current_client();
+        match client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", worker_token))
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                if let Some(refreshed) = self.refresh_sni_dns_if_changed().await {
+                    refreshed
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {}", worker_token))
+                        .json(body)
+                        .send()
+                        .await
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+type MasterAuthTargets = (Arc<Vec<MasterAuthTarget>>, Arc<String>);
 
 static CLUSTER_CONF: OnceCell<ClusterConf> = OnceCell::new();
 
@@ -49,15 +157,40 @@ pub struct WorkerService {
     task_manager: Arc<TaskManager>,
     rt: Arc<Runtime>,
     replication_manager: Arc<WorkerReplicationManager>,
+    report_blocks: Arc<DashMap<i64, BlockReportInfo>>,
     fault_http: FaultHttpControl,
     /// Compatibility policy applied to client peers on data-plane connections.
     /// Built once from `worker.compatibility` config (diagnose by default) and
     /// shared by every per-connection `WorkerHandler` through an `Arc`, so
     /// handlers share the policy without deep-copying it per connection.
     compatibility_policy: Arc<CompatibilityPolicy>,
+    block_authorizer: Option<BlockAuthorizer>,
 }
 
 impl WorkerService {
+    /// Runtime used by the data plane (load / export / replication tasks).
+    ///
+    /// `worker.transfer_io_threads = 0` keeps the legacy behaviour of running
+    /// transfer tasks on the RPC runtime; any other value gives them a private
+    /// runtime so blocking block I/O cannot stall request handling.
+    fn transfer_runtime(conf: &ClusterConf, rpc_rt: &Arc<Runtime>) -> Arc<Runtime> {
+        let io_threads = conf.worker.transfer_io_threads;
+        if io_threads == 0 {
+            info!("transfer tasks share the worker rpc runtime (transfer_io_threads = 0)");
+            return rpc_rt.clone();
+        }
+
+        info!(
+            "worker transfer runtime: {} async threads, {} blocking threads",
+            io_threads, conf.worker.transfer_blocking_threads
+        );
+        Arc::new(AsyncRuntime::new(
+            format!("{}-transfer", conf.cluster_id),
+            io_threads,
+            conf.worker.transfer_blocking_threads,
+        ))
+    }
+
     pub fn with_conf(
         conf: &ClusterConf,
         rt: Arc<Runtime>,
@@ -66,16 +199,25 @@ impl WorkerService {
         let fault_http = FaultHttpControl::from_env(&conf.fault_injection)
             .map_err(|error| CommonError::from(error.to_string()))?;
         let store: BlockStore = BlockStore::new(&conf.cluster_id, conf)?;
+        let report_blocks = Arc::new(DashMap::new());
 
-        let task_manager = TaskManager::with_rt(rt.clone(), conf, worker_session_id.clone())?;
+        // Data-plane runtime. Load / export tasks do blocking block I/O
+        // (std::fs open / write / flush); when they share the RPC runtime they
+        // occupy its async threads and the worker stops reading new requests,
+        // so a submit only fails once the master's rpc timeout expires.
+        let transfer_rt = Self::transfer_runtime(conf, &rt);
+
+        let task_manager =
+            TaskManager::with_rt(transfer_rt.clone(), conf, worker_session_id.clone())?;
 
         let replication_manager = WorkerReplicationManager::new(
             &store,
-            &rt,
+            &transfer_rt,
             conf,
             &task_manager.get_fs_context(),
             worker_session_id,
-        );
+            report_blocks.clone(),
+        )?;
 
         let ws = Self {
             store,
@@ -83,10 +225,17 @@ impl WorkerService {
             task_manager: Arc::new(task_manager),
             rt,
             replication_manager,
+            report_blocks,
             fault_http,
             compatibility_policy: Arc::new(conf.worker.compatibility.to_policy()),
+            block_authorizer: None,
         };
         Ok(ws)
+    }
+
+    pub fn with_block_authorizer(mut self, authorizer: Option<BlockAuthorizer>) -> Self {
+        self.block_authorizer = authorizer;
+        self
     }
 
     pub fn clone_rt(&self) -> Arc<Runtime> {
@@ -106,6 +255,9 @@ impl HandlerService for WorkerService {
     }
 
     fn get_message_handler(&self, conn_info: Option<ConnState>) -> Self::Item {
+        let auth_identity = conn_info
+            .as_ref()
+            .and_then(|state| state.auth_identity().cloned());
         let client_addr = conn_info
             .map(|state| state.remote_addr.to_string())
             .unwrap_or_default();
@@ -118,6 +270,8 @@ impl HandlerService for WorkerService {
             replication_handler: WorkerReplicationHandler::new(&self.replication_manager),
             compatibility_policy: self.compatibility_policy.clone(),
             client_addr,
+            auth_identity,
+            block_authorizer: self.block_authorizer.clone(),
         }
     }
 }
@@ -145,6 +299,8 @@ pub struct Worker {
 impl Worker {
     #[cfg_attr(not(feature = "spdk"), allow(unused_mut))]
     pub fn with_conf(mut conf: ClusterConf) -> CommonResult<Self> {
+        conf.worker.validate_follower_reports()?;
+
         Logger::init(conf.worker.log.clone());
 
         // Init SPDK before WorkerService - enables BlockMeta to open SPDK bdevs
@@ -159,7 +315,7 @@ impl Worker {
                 Ok(env) => {
                     info!(
                         "SPDK environment ready: {} bdev(s), total capacity {}",
-                        env.bdevs().len(),
+                        env.active_bdev_count(),
                         env.total_capacity()
                     );
                     // Validate: each data_dir needs one bdev (dir_id % num_bdevs)
@@ -173,7 +329,7 @@ impl Worker {
                                 .unwrap_or(false)
                         })
                         .count();
-                    let num_bdevs = env.bdevs().len();
+                    let num_bdevs = env.active_bdev_count();
                     if num_spdk_dirs > num_bdevs {
                         return curvine_core_error::err_box!(
                             "Configuration has {} SPDK data_dir entries but only {} bdev(s) \
@@ -210,20 +366,42 @@ impl Worker {
             info!("SPDK disabled (not compiled)");
         }
 
+        // Raw kernel sendfile / splice cannot bypass user-space TLS framing
+        // (Linux ReadHandler would emit IOSlice frames that RpcFrame rejects).
+        if conf.security.tls_enabled {
+            conf.worker.enable_send_file = false;
+            conf.worker.enable_splice = false;
+        }
+
         let rt = Arc::new(conf.worker_server_conf().create_runtime());
         let worker_session_id = Utils::uuid();
+        let block_authorizer = if conf.security.rpc_auth_enabled() {
+            Self::build_master_block_authorizer(&conf, rt.clone())?
+        } else {
+            None
+        };
         let service: WorkerService =
-            WorkerService::with_conf(&conf, rt.clone(), worker_session_id.clone())?;
+            WorkerService::with_conf(&conf, rt.clone(), worker_session_id.clone())?
+                .with_block_authorizer(block_authorizer);
         let worker_id = service.store.worker_id()?;
 
         CLUSTER_CONF.get_or_init(|| conf.clone());
         WORKER_METRICS.get_or_try_init(|| WorkerMetrics::new(service.store.clone()))?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
-        info!("git version: {}", curvine_sys::version::GIT_VERSION);
+        info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
+        for warning in conf.security.startup_warnings("worker", None) {
+            warn!("{warning}");
+        }
 
         let block_store = service.store.clone();
-        let rpc_server = RpcServer::with_rt(rt.clone(), conf.worker_server_conf(), service.clone());
+        let mut worker_rpc_conf = conf.worker_server_conf();
+        if conf.security.rpc_auth_enabled() {
+            if let Some(verifier) = Self::build_master_token_verifier(&conf)? {
+                worker_rpc_conf.auth = worker_rpc_conf.auth.with_remote_verifier(verifier);
+            }
+        }
+        let rpc_server = RpcServer::with_rt(rt.clone(), worker_rpc_conf, service.clone());
 
         let web_server = WebServer::with_rt(rt.clone(), conf.worker_web_conf(), service.clone());
 
@@ -239,11 +417,15 @@ impl Worker {
         let block_actor = BlockActor::new(
             rt.clone(),
             &conf,
-            addr.clone(),
-            worker_session_id,
             block_store.clone(),
-            rpc_server.new_state_ctl(),
-            start_ms,
+            BlockActorConfig {
+                worker_addr: addr.clone(),
+                worker_session_id: worker_session_id.clone(),
+                worker_ctl: rpc_server.new_state_ctl(),
+                startup_time_ms: start_ms,
+                transfer_task_types: service.task_manager.supported_task_kinds(),
+                report_blocks: service.report_blocks.clone(),
+            },
         )?;
 
         let master_client = block_actor.client.clone();
@@ -276,11 +458,11 @@ impl Worker {
     }
 
     pub async fn start(&mut self) -> CommonResult<ServerStateListener> {
-        // step 3: Start rpc server
         let rpc_server = self
             .rpc_server
             .take()
             .expect("worker rpc server must be initialized before startup");
+        // step 3: Start rpc server
         let mut rpc_status = rpc_server.start();
         rpc_status.wait_running().await?;
 
@@ -296,8 +478,14 @@ impl Worker {
 
         // step 5: Start block heartbeat check service
         let block_actor = self.block_actor.clone();
-        thread::spawn(move || block_actor.start())
-            .join()
+        let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
+        thread::spawn(move || {
+            let _ = startup_tx.send(block_actor.start());
+        });
+        // The actor's synchronous client needs this same I/O runtime. Joining
+        // its thread here blocks startup forever with a single I/O worker.
+        startup_rx
+            .await
             .map_err(|_| {
                 CommonError::from(StringError::from(
                     "worker block actor startup thread panicked",
@@ -344,5 +532,319 @@ impl Worker {
             .as_ref()
             .expect("worker rpc server must be initialized")
             .service()
+    }
+
+    /// Build per-master HTTPS/HTTP clients with CA trust, optional mTLS client
+    /// identity, optional `client_tls_server_name` SNI/SAN override, and
+    /// redirects disabled.
+    fn build_master_auth_targets(conf: &ClusterConf) -> CommonResult<Option<MasterAuthTargets>> {
+        let auth_token = conf
+            .security
+            .worker_token
+            .as_deref()
+            .or(conf.security.admin_token.as_deref())
+            .or(conf.security.client_auth_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(worker_token) = auth_token else {
+            return Ok(None);
+        };
+
+        let scheme = if conf.security.web_tls_enabled {
+            "https"
+        } else {
+            "http"
+        };
+        let web_port = conf.master.web_port;
+        let mut hosts = Vec::new();
+        for addr in &conf.client.master_addrs {
+            if !hosts.contains(&addr.hostname) {
+                hosts.push(addr.hostname.clone());
+            }
+        }
+        if !hosts.contains(&conf.master.hostname) {
+            hosts.push(conf.master.hostname.clone());
+        }
+
+        let ca_cert = if let Some(ca_path) = conf
+            .security
+            .client_tls_ca_path
+            .as_deref()
+            .or(conf.security.tls_ca_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pem = std::fs::read(ca_path)?;
+            Some(
+                reqwest::Certificate::from_pem(&pem)
+                    .map_err(|e| CommonError::from(format!("invalid CA cert '{ca_path}': {e}")))?,
+            )
+        } else {
+            None
+        };
+
+        let mtls_identity_pem = if let (Some(cert_path), Some(key_path)) = (
+            conf.security
+                .client_tls_cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            conf.security
+                .client_tls_key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let mut combined = std::fs::read(cert_path)?;
+            combined.push(b'\n');
+            combined.extend_from_slice(&std::fs::read(key_path)?);
+            Some(combined)
+        } else {
+            None
+        };
+
+        let sni_override = if conf.security.web_tls_enabled {
+            conf.security
+                .client_tls_server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+
+        let mut targets = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let (url_host, pinned_addr) = if let Some(sni) = &sni_override {
+                if sni != &host {
+                    let initial_addr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                        Some(std::net::SocketAddr::new(ip, web_port))
+                    } else {
+                        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), web_port))
+                            .ok()
+                            .and_then(|mut it| it.next())
+                    };
+                    (sni.clone(), initial_addr)
+                } else {
+                    (host.clone(), None)
+                }
+            } else {
+                (host.clone(), None)
+            };
+            let sni_resolve = match (&sni_override, pinned_addr) {
+                (Some(sni), Some(addr)) if sni != &host => Some((sni.as_str(), addr)),
+                _ => None,
+            };
+            let client = MasterAuthTarget::build_client(
+                ca_cert.as_ref(),
+                mtls_identity_pem.as_deref(),
+                sni_resolve,
+            )?;
+            let base_url = format!("{scheme}://{url_host}:{web_port}");
+            targets.push(MasterAuthTarget {
+                base_url,
+                connect_host: host,
+                port: web_port,
+                sni_override: sni_override.clone(),
+                ca_cert: ca_cert.clone(),
+                mtls_identity_pem: mtls_identity_pem.clone(),
+                cached: parking_lot::RwLock::new((pinned_addr, client)),
+            });
+        }
+
+        Ok(Some((Arc::new(targets), Arc::new(worker_token))))
+    }
+
+    fn build_master_token_verifier(
+        conf: &ClusterConf,
+    ) -> CommonResult<Option<curvine_rpc::security::RemoteTokenVerifier>> {
+        let Some((targets, worker_token)) = Self::build_master_auth_targets(conf)? else {
+            return Ok(None);
+        };
+
+        #[derive(serde::Deserialize)]
+        struct VerifyResp {
+            valid: bool,
+            #[serde(default)]
+            identity: Option<curvine_net::net::AuthIdentity>,
+        }
+
+        let verifier: curvine_rpc::security::RemoteTokenVerifier =
+            Arc::new(move |candidate: String| {
+                let targets = targets.clone();
+                let worker_token = worker_token.clone();
+                Box::pin(async move {
+                    let body = serde_json::json!({ "token": candidate });
+                    for target in targets.iter() {
+                        let resp = match target
+                            .post_json("/api/internal/auth/verify", &worker_token, &body)
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(_) => continue,
+                        };
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        if let Ok(parsed) = resp.json::<VerifyResp>().await {
+                            return if parsed.valid { parsed.identity } else { None };
+                        }
+                    }
+                    None
+                })
+            });
+
+        Ok(Some(verifier))
+    }
+
+    fn build_master_block_authorizer(
+        conf: &ClusterConf,
+        rt: Arc<Runtime>,
+    ) -> CommonResult<Option<BlockAuthorizer>> {
+        let Some((targets, worker_token)) = Self::build_master_auth_targets(conf)? else {
+            return Ok(None);
+        };
+
+        #[derive(serde::Deserialize)]
+        struct AuthorizeResp {
+            allowed: bool,
+            #[serde(default)]
+            max_bytes: u64,
+            #[serde(default)]
+            reason: Option<String>,
+        }
+
+        let authorizer: BlockAuthorizer = Arc::new(move |tenant_id, block_id, is_write| {
+            let targets = targets.clone();
+            let worker_token = worker_token.clone();
+            let fut = async move {
+                let body = serde_json::json!({
+                    "tenant_id": tenant_id,
+                    "block_id": block_id,
+                    "is_write": is_write,
+                });
+                let mut last_err =
+                    "no master endpoint reachable for block authorization".to_string();
+                for target in targets.iter() {
+                    let resp = match target
+                        .post_json("/api/internal/auth/authorize_block", &worker_token, &body)
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            last_err = format!("master authorize_block request failed: {e}");
+                            continue;
+                        }
+                    };
+                    if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        || resp.status().is_server_error()
+                    {
+                        last_err = format!(
+                            "master authorize_block unavailable: status {}",
+                            resp.status()
+                        );
+                        continue;
+                    }
+                    match resp.json::<AuthorizeResp>().await {
+                        Ok(parsed) if parsed.allowed => return Ok(parsed.max_bytes),
+                        Ok(parsed) => {
+                            return Err(parsed.reason.unwrap_or_else(|| {
+                                format!("block {} denied for tenant '{}'", block_id, tenant_id)
+                            }));
+                        }
+                        Err(e) => {
+                            last_err = format!("invalid authorize_block response: {e}");
+                            continue;
+                        }
+                    }
+                }
+                Err(last_err)
+            };
+
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            rx.recv().unwrap_or_else(|_| {
+                Err("worker block authorization task was cancelled".to_string())
+            })
+        });
+
+        Ok(Some(authorizer))
+    }
+}
+
+#[cfg(test)]
+mod transfer_runtime_tests {
+    use super::*;
+
+    fn rpc_runtime(conf: &ClusterConf) -> Arc<Runtime> {
+        Arc::new(conf.worker_server_conf().create_runtime())
+    }
+
+    #[test]
+    fn zero_keeps_sharing_the_rpc_runtime() {
+        let mut conf = ClusterConf::default();
+        conf.worker.transfer_io_threads = 0;
+        let rpc = rpc_runtime(&conf);
+
+        let rt = WorkerService::transfer_runtime(&conf, &rpc);
+
+        assert!(Arc::ptr_eq(&rt, &rpc));
+    }
+
+    #[test]
+    fn configured_threads_build_a_private_runtime() {
+        let mut conf = ClusterConf::default();
+        conf.worker.transfer_io_threads = 4;
+        conf.worker.transfer_blocking_threads = 16;
+        let rpc = rpc_runtime(&conf);
+
+        let rt = WorkerService::transfer_runtime(&conf, &rpc);
+
+        assert!(!Arc::ptr_eq(&rt, &rpc));
+        assert_eq!(rt.io_threads(), 4);
+        assert_eq!(rt.worker_threads(), 16);
+    }
+
+    /// `io_threads()` / `worker_threads()` echo the stored config, so also pin
+    /// the pool that was actually built: the blocking cap is the property the
+    /// isolation depends on.
+    #[test]
+    fn blocking_pool_cap_matches_the_config() {
+        let mut conf = ClusterConf::default();
+        conf.worker.transfer_io_threads = 2;
+        conf.worker.transfer_blocking_threads = 2;
+        let rpc = rpc_runtime(&conf);
+
+        let rt = WorkerService::transfer_runtime(&conf, &rpc);
+
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let live = live.clone();
+            let peak = peak.clone();
+            handles.push(rt.spawn_blocking(move || {
+                use std::sync::atomic::Ordering;
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                live.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        rt.block_on(async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        });
+
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "blocking pool must honour transfer_blocking_threads"
+        );
     }
 }

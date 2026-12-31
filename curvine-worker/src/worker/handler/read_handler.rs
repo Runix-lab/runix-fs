@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab disabled send_file when RPC TLS is enabled
+// and added tenant short-circuit blocking & byte-length enforcement in
+// ReadHandler, 2026-12-23.
 use crate::worker::block::BlockStore;
 use crate::worker::handler::ReadContext;
 use crate::worker::storage::BlockReadContext;
@@ -36,6 +39,8 @@ pub struct ReadHandler {
     pub(crate) io_slow_us: u64,
     pub(crate) enable_send_file: bool,
     pub(crate) metrics: &'static WorkerMetrics,
+    pub(crate) tenant_restricted: bool,
+    pub(crate) tenant_byte_cap: Option<u64>,
 }
 
 impl ReadHandler {
@@ -43,6 +48,15 @@ impl ReadHandler {
 
     fn can_short_circuit(logical_len: i64, physical_len: i64) -> bool {
         physical_len >= logical_len
+    }
+
+    fn record_read_error(metrics: &WorkerMetrics, dir_id: u32, e: &impl std::fmt::Display) {
+        let dir_id = dir_id.to_string();
+        warn!("Read from storage dir {} failed: {}", dir_id, e);
+        metrics
+            .read_error_count
+            .with_label_values(&[dir_id.as_str()])
+            .inc();
     }
 
     pub fn new(store: BlockStore) -> CommonResult<Self> {
@@ -55,16 +69,26 @@ impl ReadHandler {
             file: None,
             last_task: None,
             io_slow_us: conf.worker.io_slow_us(),
-            enable_send_file: conf.worker.enable_send_file,
+            enable_send_file: conf.worker.enable_send_file && !conf.security.tls_enabled,
             metrics,
+            tenant_restricted: false,
+            tenant_byte_cap: None,
         })
     }
 
+    pub fn set_tenant_policy(&mut self, byte_cap: u64) {
+        self.tenant_restricted = true;
+        self.tenant_byte_cap = Some(byte_cap);
+    }
+
     pub fn open(&mut self, msg: &Message) -> FsResult<Message> {
-        let context = ReadContext::from_req(msg)?;
+        let mut context = ReadContext::from_req(msg)?;
+        if self.tenant_restricted {
+            context.short_circuit = false;
+        }
         let conf = Worker::get_conf()?;
         let max_block_size = conf.master.max_block_size;
-        self.store.get_block(context.block_id).map_err(|e| {
+        let stored = self.store.get_block(context.block_id).map_err(|e| {
             FsError::block_not_found(context.block_id)
                 .ctx(format!("worker block store lookup failed: {}", e))
         })?;
@@ -72,11 +96,15 @@ impl ReadHandler {
         // The Master/client length is the logical boundary. Worker metadata
         // may briefly describe an older physical generation.
         let logical_len = context.len;
-        if logical_len < 0 || logical_len > max_block_size {
+        let effective_max_block_size = self
+            .tenant_byte_cap
+            .map(|cap| max_block_size.min(cap.min(i64::MAX as u64) as i64))
+            .unwrap_or(max_block_size);
+        if logical_len < 0 || logical_len > effective_max_block_size {
             return err_box!(
                 "Advertised block length {} is outside 0..={}",
                 logical_len,
-                max_block_size
+                effective_max_block_size
             );
         }
         if context.off < 0 {
@@ -127,13 +155,17 @@ impl ReadHandler {
         let (meta, is_short_circuit, path, file) = if let Some((meta, path, _)) = sc_path {
             (meta, true, path, None)
         } else {
-            let (meta, file) =
-                self.store
-                    .open_reader_by_id(context.block_id, context.off, logical_len)?;
+            // Opening validates the block file (e.g. truncation); record the
+            // failure on the worker before returning it to the client.
+            let (meta, file) = self
+                .store
+                .open_reader_by_id(context.block_id, context.off, logical_len)
+                .inspect_err(|e| Self::record_read_error(self.metrics, stored.dir_id(), e))?;
             let path = file.path().to_string();
             (meta, false, path, Some(file))
         };
         let label = if is_short_circuit { "local" } else { "remote" };
+        context.dir_id = meta.dir_id();
 
         self.os_cache = CacheManager::new(
             context.enable_read_ahead,
@@ -195,7 +227,16 @@ impl ReadHandler {
         }
 
         let enable_send_file = self.enable_send_file && file.supports_send_file();
-        let region = file.read_region(enable_send_file, context.chunk_size)?;
+        let region = match file.read_region(enable_send_file, context.chunk_size) {
+            Ok(region) => region,
+            Err(e) => {
+                Self::record_read_error(self.metrics, context.dir_id, &e);
+                if file.checksum_mismatch() {
+                    self.store.report_corrupt(context.block_id, file.path());
+                }
+                return Err(e.into());
+            }
+        };
 
         let used = spend.used_us();
         if used >= self.io_slow_us {

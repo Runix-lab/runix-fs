@@ -15,6 +15,7 @@
 use crate::proto::raft::SnapshotData;
 use crate::raft::storage::LogStorage;
 use crate::raft::{LibRaftResult, RaftResult};
+use curvine_core_error::err_box;
 use prost::Message;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::storage::MemStorage;
@@ -26,6 +27,7 @@ use std::sync::{Arc, Mutex};
 pub struct MemLogStorage {
     core: MemStorage,
     snapshot: Arc<Mutex<Snapshot>>,
+    recovery_state: Arc<Mutex<Option<u64>>>,
 }
 
 impl Default for MemLogStorage {
@@ -39,6 +41,7 @@ impl MemLogStorage {
         Self {
             core: MemStorage::default(),
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
+            recovery_state: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -52,6 +55,12 @@ impl LogStorage for MemLogStorage {
 
     fn scan_entries(&self, _low: u64, _high: u64) -> RaftResult<Vec<Entry>> {
         panic!()
+    }
+
+    fn put_covered_entries(&self, _entries: &[Entry]) -> RaftResult<()> {
+        // Test-only in-memory storage keeps no file snapshot envelope; installs
+        // that carry owed entries are exercised against `RocksLogStorage`.
+        err_box!("in-memory log storage cannot persist snapshot-covered entries")
     }
 
     fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {
@@ -82,6 +91,43 @@ impl LogStorage for MemLogStorage {
         Ok(())
     }
 
+    fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let registered_index = snapshot.get_metadata().index;
+        if data.fsm_state.applied.index < registered_index {
+            return Ok(None);
+        }
+
+        if data.fsm_state.applied.index > registered_index {
+            // Match the Rocks backend: never register a payload the log has
+            // not committed.
+            let new_index = data.fsm_state.applied.index;
+            let commit = {
+                let store = self.core.wl();
+                store.hard_state().commit
+            };
+            if new_index > commit {
+                return err_box!(
+                    "snapshot temporarily unavailable: request_index {}, commit {}",
+                    new_index,
+                    commit
+                );
+            }
+
+            // Re-anchor the metadata: compaction follows the registered index,
+            // so keeping the first registration's index would strand it.
+            let previous = SnapshotData::decode(snapshot.data.as_ref()).ok();
+            let mut created = self.core.snapshot(data.fsm_state.applied.index, 0)?;
+            created.set_data(data.encode_to_vec());
+            *snapshot = created;
+            return Ok(Some(previous.unwrap_or_default()));
+        }
+
+        let previous = SnapshotData::decode(snapshot.data.as_ref()).ok();
+        snapshot.data = data.encode_to_vec();
+        Ok(Some(previous.unwrap_or_default()))
+    }
+
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()> {
         let mut store = self.core.wl();
         store.apply_snapshot(snapshot)?;
@@ -91,6 +137,15 @@ impl LogStorage for MemLogStorage {
     fn compact(&self, index: u64) -> RaftResult<()> {
         let mut store = self.core.wl();
         store.compact(index)?;
+        Ok(())
+    }
+
+    fn recovery_state(&self) -> RaftResult<Option<u64>> {
+        Ok(*self.recovery_state.lock().unwrap())
+    }
+
+    fn set_recovery_state(&self, state: Option<u64>) -> RaftResult<()> {
+        *self.recovery_state.lock().unwrap() = state;
         Ok(())
     }
 

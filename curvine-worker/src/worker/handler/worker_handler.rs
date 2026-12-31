@@ -12,15 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab enforced tenant role authorization,
+// Master-backed per-block ownership verification, and hard byte caps on
+// WorkerHandler data and control RPCs, 2026-12-23.
 use crate::worker::block::BlockStore;
 use crate::worker::handler::BlockHandler;
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::task::TaskManager;
 use curvine_core_error::err_box;
-use curvine_error::FsError;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
-use curvine_model::{CompatibilityPolicy, CompatibilityVerdict, LoadTaskInfo};
+use curvine_model::{
+    CompatibilityPolicy, CompatibilityVerdict, TransferKind, TransferTaskInfo, TransferTaskResult,
+};
+use curvine_net::net::{AuthIdentity, AuthRole};
 use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
@@ -29,6 +34,11 @@ use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
 use std::sync::Arc;
+
+/// Callback invoked by WorkerHandler to verify with Master that `tenant_id` is
+/// active (not suspended) and owns `block_id`, returning the maximum allowed
+/// byte length for this block operation.
+pub type BlockAuthorizer = Arc<dyn Fn(String, i64, bool) -> Result<u64, String> + Send + Sync>;
 
 /// Connection-level peer metadata for a data connection, resolved exactly once
 /// from the first data-plane open frame.
@@ -56,7 +66,7 @@ impl ConnectionPeer {
 
 pub struct WorkerHandler {
     pub store: BlockStore,
-    pub handler: FastMutex<Option<BlockHandler>>,
+    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -75,6 +85,8 @@ pub struct WorkerHandler {
     /// without explicit configuration.
     pub compatibility_policy: Arc<CompatibilityPolicy>,
     pub client_addr: String,
+    pub auth_identity: Option<AuthIdentity>,
+    pub block_authorizer: Option<BlockAuthorizer>,
 }
 
 impl MessageHandler for WorkerHandler {
@@ -100,24 +112,55 @@ impl MessageHandler for WorkerHandler {
         // rejected here, on the first data-plane open frame.
         self.record_peer_component_info(msg)?;
 
+        let caller_tenant = self.caller_tenant_id().map(ToString::to_string);
+
         match code {
-            RpcCode::SubmitTask => self.task_submit(msg),
-
-            RpcCode::QueryTransferTask => self.query_transfer_task(msg),
-
-            RpcCode::CancelJob => self.cancel_job(msg),
-
-            RpcCode::SubmitBlockReplicationJob
+            RpcCode::SubmitTask
+            | RpcCode::QueryTransferTask
+            | RpcCode::CancelJob
+            | RpcCode::SubmitBlockReplicationJob
             | RpcCode::SubmitFencedReplication
             | RpcCode::PrepareReplication
             | RpcCode::ReconcileReplication
-            | RpcCode::WriteReplicationBlock => self.replication_handler.handle(msg),
+            | RpcCode::WriteReplicationBlock => {
+                if let Some(tid) = caller_tenant {
+                    return Err(FsError::io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("worker RPC {:?} is forbidden for tenant '{}'", code, tid),
+                    )));
+                }
+                match code {
+                    RpcCode::SubmitTask => self.task_submit(msg),
+                    RpcCode::QueryTransferTask => self.query_transfer_task(msg),
+                    RpcCode::CancelJob => self.cancel_job(msg),
+                    _ => self.replication_handler.handle(msg),
+                }
+            }
 
             _ => {
                 let mut handler = self.handler.lock();
+                if let Some(tid) = caller_tenant.as_deref() {
+                    let h = self.authorize_and_get_tenant_handler(tid, code, msg, &mut handler)?;
+                    let res = h.handle(msg);
+                    if res
+                        .as_ref()
+                        .is_ok_and(|msg| msg.response_status() == ResponseStatus::Success)
+                        && matches!(
+                            msg.request_status(),
+                            RequestStatus::Cancel | RequestStatus::Complete
+                        )
+                    {
+                        let _ = handler.take();
+                    }
+                    return res;
+                }
                 let h = self.get_handler(msg, &mut handler)?;
                 let res = h.handle(msg);
 
+                // Retire the handler only on a successful Cancel/Complete. An
+                // error reply keeps it so a retried Complete reaches the same
+                // WriteHandler and its `aborted` latch (see the retention
+                // tests below).
                 if res
                     .as_ref()
                     .is_ok_and(|msg| msg.response_status() == ResponseStatus::Success)
@@ -136,6 +179,118 @@ impl MessageHandler for WorkerHandler {
 }
 
 impl WorkerHandler {
+    fn caller_tenant_id(&self) -> Option<&str> {
+        let identity = self.auth_identity.as_ref()?;
+        if identity.role == AuthRole::Tenant {
+            Some(identity.tenant_id.as_deref().unwrap_or(""))
+        } else {
+            None
+        }
+    }
+
+    fn authorize_tenant_block(
+        &self,
+        tenant_id: &str,
+        block_id: i64,
+        is_write: bool,
+    ) -> FsResult<u64> {
+        let authorizer = self.block_authorizer.as_ref().ok_or_else(|| {
+            FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "worker block authorizer is not configured",
+            ))
+        })?;
+        (authorizer)(tenant_id.to_string(), block_id, is_write).map_err(|reason| {
+            FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ))
+        })
+    }
+
+    /// Enforce tenant block ownership, suspension status, and hard byte caps
+    /// before dispatching any data-plane frame on WorkerHandler.
+    ///
+    /// - Non-`Open` frames (`Running`/`Complete`/`Cancel`) MUST match an
+    ///   already-authorized active session on this connection (blocking
+    ///   unsolicited `Complete`/`Cancel` probes against arbitrary block IDs).
+    /// - `Open` frames verify every requested `block_id` against Master and
+    ///   attach hard byte caps + disable local short-circuit paths.
+    fn authorize_and_get_tenant_handler<'a>(
+        &self,
+        tenant_id: &str,
+        code: RpcCode,
+        msg: &Message,
+        handler: &'a mut Option<(i64, BlockHandler)>,
+    ) -> FsResult<&'a mut BlockHandler> {
+        if !Self::is_data_plane_code(code) {
+            return Err(FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "worker RPC {:?} is forbidden for tenant '{}'",
+                    code, tenant_id
+                ),
+            )));
+        }
+
+        if msg.request_status() != RequestStatus::Open {
+            let valid_session = handler.as_ref().is_some_and(|(req_id, h)| {
+                *req_id == msg.req_id() && Self::handler_matches_code(h, code)
+            });
+            if !valid_session {
+                return Err(FsError::io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "tenant '{}' data-plane {:?} requires an authorized Open session",
+                        tenant_id,
+                        msg.request_status()
+                    ),
+                )));
+            }
+            return self.get_handler(msg, handler);
+        }
+
+        // Authorize on Master BEFORE mutating/opening the block handler.
+        match code {
+            RpcCode::WriteBlock => {
+                let req: BlockWriteRequest = msg.parse_header()?;
+                let cap = self.authorize_tenant_block(tenant_id, req.block.id, true)?;
+                let h = self.get_handler(msg, handler)?;
+                if let BlockHandler::Writer(w) = h {
+                    w.set_tenant_policy(cap);
+                }
+                Ok(h)
+            }
+            RpcCode::ReadBlock => {
+                let req: BlockReadRequest = msg.parse_header()?;
+                let cap = self.authorize_tenant_block(tenant_id, req.id, false)?;
+                let h = self.get_handler(msg, handler)?;
+                if let BlockHandler::Reader(r) = h {
+                    r.set_tenant_policy(cap);
+                }
+                Ok(h)
+            }
+            RpcCode::WriteBlocksBatch => {
+                let req: BlocksBatchWriteRequest = msg.parse_header()?;
+                let mut caps = Vec::with_capacity(req.blocks.len());
+                for blk in &req.blocks {
+                    caps.push(self.authorize_tenant_block(tenant_id, blk.id, true)?);
+                }
+                let h = self.get_handler(msg, handler)?;
+                if let BlockHandler::BatchWriter(b) = h {
+                    b.set_tenant_caps(caps);
+                }
+                Ok(h)
+            }
+            _ => Err(FsError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "worker RPC {:?} is forbidden for tenant '{}'",
+                    code, tenant_id
+                ),
+            ))),
+        }
+    }
     /// Whether the RPC code belongs to the block data plane (the only codes
     /// whose open frames carry peer metadata). Transfer/task control RPCs are
     /// excluded so they never resolve the connection peer.
@@ -332,53 +487,72 @@ impl WorkerHandler {
     fn get_handler<'a>(
         &self,
         msg: &Message,
-        handler: &'a mut Option<BlockHandler>,
+        handler: &'a mut Option<(i64, BlockHandler)>,
     ) -> FsResult<&'a mut BlockHandler> {
         let code = RpcCode::from(msg.code());
 
+        if msg.request_status() != RequestStatus::Open {
+            if let Some((session_req_id, _)) = handler.as_ref() {
+                if *session_req_id != msg.req_id() {
+                    let expected = *session_req_id;
+                    let _ = handler.take();
+                    return err_box!(
+                        "Session req_id mismatch, expected {}, actual {}",
+                        expected,
+                        msg.req_id()
+                    );
+                }
+            }
+        }
+
         let need_new_handler = match msg.request_status() {
             RequestStatus::Open => true,
-            _ => handler.is_none() || !Self::handler_matches_code(handler, code),
+            _ => handler
+                .as_ref()
+                .is_none_or(|(_, h)| !Self::handler_matches_code(h, code)),
         };
 
         if need_new_handler {
-            let _ = handler.replace(BlockHandler::new(
-                code,
-                self.store.clone(),
-                self.client_addr.clone(),
-            )?);
+            let _ = handler.replace((
+                msg.req_id(),
+                BlockHandler::new(code, self.store.clone(), self.client_addr.clone())?,
+            ));
         }
 
         match handler.as_mut() {
             None => err_box!("The request is not initialized"),
-            Some(v) => Ok(v),
+            Some((_, v)) => Ok(v),
         }
     }
 
     // Check if the current handler type matches the request code
-    fn handler_matches_code(handler: &Option<BlockHandler>, code: RpcCode) -> bool {
+    fn handler_matches_code(handler: &BlockHandler, code: RpcCode) -> bool {
         matches!(
             (handler, code),
-            (Some(BlockHandler::Writer(_)), RpcCode::WriteBlock)
-                | (Some(BlockHandler::Reader(_)), RpcCode::ReadBlock)
-                | (
-                    Some(BlockHandler::BatchWriter(_)),
-                    RpcCode::WriteBlocksBatch
-                )
-                | (Some(BlockHandler::BatchWriter(_)), RpcCode::WriteBlock)
+            (BlockHandler::Writer(_), RpcCode::WriteBlock)
+                | (BlockHandler::Reader(_), RpcCode::ReadBlock)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlocksBatch)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlock)
         )
     }
 
     pub fn task_submit(&self, msg: &Message) -> FsResult<Message> {
         let req: SubmitTaskRequest = msg.parse_header()?;
-        let task: LoadTaskInfo = SerdeUtils::deserialize(&req.task_command)?;
+        let task_kind =
+            match submit_task_kind(req.task_type, &self.task_manager.supported_task_kinds()) {
+                Ok(task_kind) => task_kind,
+                Err(response) => return Ok(Builder::success(msg).proto_header(response).build()),
+            };
+        let task: TransferTaskInfo = SerdeUtils::deserialize(&req.task_command)?;
         let task_id = task.task_id.clone();
 
-        let submit = self.task_manager.submit_task(task)?;
+        let submit = self.task_manager.submit_task_with_kind(task_kind, task)?;
         let response = SubmitTaskResponse {
             task_id,
             accepted: Some(submit.accepted),
             reject_reason: Some(submit.reject_reason),
+            retryable: Some(submit.retryable),
+            unsupported_kind: None,
         };
 
         Ok(Builder::success(msg).proto_header(response).build())
@@ -392,25 +566,34 @@ impl WorkerHandler {
 
     pub fn query_transfer_task(&self, msg: &Message) -> FsResult<Message> {
         let req: QueryTransferTaskRequest = msg.parse_header()?;
-        let progress = self.task_manager.query_transfer_task(
+        let snapshot = self.task_manager.query_transfer_task(
             &req.job_id,
             &req.task_id,
             req.run_id,
             req.attempt_id,
             &req.worker_session_id,
-        )?;
+        );
 
-        let response = match progress {
-            Some(progress) => QueryTransferTaskResponse {
-                found: true,
-                state: transfer_task_state_code(progress.state),
-                progress: TransferProgressProto {
-                    loaded_size: progress.loaded_size,
-                    total_size: progress.total_size,
-                    update_time: progress.update_time,
-                    message: progress.message,
-                },
-            },
+        let response = match snapshot {
+            Some((progress, result)) => {
+                let (result_inline, result_ref, result_size) =
+                    TransferTaskResult::into_wire_fields(result);
+                QueryTransferTaskResponse {
+                    found: true,
+                    state: transfer_task_state_code(progress.state),
+                    progress: TransferProgressProto {
+                        loaded_size: progress.loaded_size,
+                        total_size: progress.total_size,
+                        update_time: progress.update_time,
+                        message: progress.message,
+                        ..Default::default()
+                    },
+                    result_inline,
+                    result_ref,
+                    result_size,
+                }
+            }
+
             None => QueryTransferTaskResponse {
                 found: false,
                 state: TransferTaskStateProto::TransferTaskFailed.into(),
@@ -419,27 +602,53 @@ impl WorkerHandler {
                     total_size: 0,
                     update_time: 0,
                     message: String::new(),
+                    ..Default::default()
                 },
+                result_inline: None,
+                result_ref: None,
+                result_size: None,
             },
         };
         Ok(Builder::success(msg).proto_header(response).build())
     }
 }
 
-fn transfer_task_state_code(state: curvine_model::JobTaskState) -> i32 {
+fn submit_task_kind(
+    value: i32,
+    supported: &[TransferKind],
+) -> Result<TransferKind, SubmitTaskResponse> {
+    let kind = match TransferKindProto::from_i32(value) {
+        Some(TransferKindProto::TransferLoad) => Some(TransferKind::Load),
+        Some(TransferKindProto::TransferExport) => Some(TransferKind::Export),
+        Some(TransferKindProto::TransferResync) => Some(TransferKind::Resync),
+        _ => None,
+    };
+    kind.filter(|kind| supported.contains(kind))
+        .ok_or_else(|| SubmitTaskResponse {
+            task_id: String::new(), // The task payload was not decoded.
+            accepted: Some(false),
+            reject_reason: Some(format!("Unsupported task type: {value}")),
+            retryable: Some(true),
+            unsupported_kind: Some(true),
+        })
+}
+
+fn transfer_task_state_code(state: curvine_model::WorkerTaskState) -> i32 {
     match state {
-        curvine_model::JobTaskState::Pending | curvine_model::JobTaskState::UNKNOWN => {
+        curvine_model::WorkerTaskState::Pending | curvine_model::WorkerTaskState::UNKNOWN => {
             TransferTaskStateProto::TransferTaskPending.into()
         }
-        curvine_model::JobTaskState::Loading => TransferTaskStateProto::TransferTaskRunning.into(),
-        curvine_model::JobTaskState::Completed => {
+        curvine_model::WorkerTaskState::Loading => {
+            TransferTaskStateProto::TransferTaskRunning.into()
+        }
+        curvine_model::WorkerTaskState::Completed => {
             TransferTaskStateProto::TransferTaskCompleted.into()
         }
         // Job-level PartialSuccess has no task-level counterpart; report as failed.
-        curvine_model::JobTaskState::Failed | curvine_model::JobTaskState::PartialSuccess => {
+        curvine_model::WorkerTaskState::Failed | curvine_model::WorkerTaskState::PartialSuccess => {
             TransferTaskStateProto::TransferTaskFailed.into()
         }
-        curvine_model::JobTaskState::Canceled => {
+        curvine_model::WorkerTaskState::Canceled => {
             TransferTaskStateProto::TransferTaskCanceled.into()
         }
     }
@@ -447,14 +656,31 @@ fn transfer_task_state_code(state: curvine_model::JobTaskState) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockWriteRequest, ConnectionPeer, WorkerHandler};
+    use super::{submit_task_kind, BlockWriteRequest, ConnectionPeer, WorkerHandler};
     use curvine_fs_api::RpcCode;
+    use curvine_model::TransferKind;
     use curvine_proto::{
         BlockReadRequest, BlocksBatchCommitRequest, BlocksBatchWriteRequest, ComponentInfoProto,
         DataHeaderProto, ExtendedBlockProto, FileTypeProto, FileWriteData, FilesBatchWriteRequest,
         QueryTransferTaskRequest, StorageTypeProto,
     };
     use curvine_rpc::message::{Builder, RequestStatus};
+
+    #[test]
+    fn unsupported_submit_task_kinds_are_rejected_for_redispatch() {
+        let supported = [TransferKind::Load];
+        assert_eq!(submit_task_kind(1, &supported).unwrap(), TransferKind::Load);
+        assert_eq!(
+            submit_task_kind(2, &[TransferKind::Export]).unwrap(),
+            TransferKind::Export
+        );
+        for value in [0, 2, 99] {
+            let rejection = submit_task_kind(value, &supported).unwrap_err();
+            assert_eq!(rejection.accepted, Some(false));
+            assert_eq!(rejection.retryable, Some(true));
+            assert_eq!(rejection.unsupported_kind, Some(true));
+        }
+    }
 
     fn sample_component_info() -> ComponentInfoProto {
         ComponentInfoProto {
@@ -913,5 +1139,301 @@ mod tests {
         assert!(!peer.declares_capability("short-circuit"));
         assert!(!ConnectionPeer::Legacy.declares_capability("batch-write"));
         assert!(!ConnectionPeer::Unknown.declares_capability("batch-write"));
+    }
+
+    // `WriteHandler::aborted` only refuses a retried Complete if `handle()` keeps the
+    // handler after an error reply; these tests pin that retention rule on the wire path.
+
+    use crate::worker::{Worker, WorkerService};
+    use curvine_config::{ClusterConf, WorkerConf};
+    use curvine_error::{FsError, FsResult};
+    use curvine_io::DataSlice;
+    use curvine_model::{ExtendedBlock, FileType, ProtoUtils, StorageType};
+    use curvine_rpc::handler::{HandlerService, MessageHandler};
+    use curvine_rpc::message::Message;
+    use curvine_runtime::runtime::AsyncRuntime;
+    use std::sync::Arc;
+
+    fn worker_handler(name: &str) -> FsResult<WorkerHandler> {
+        let conf = ClusterConf {
+            format_worker: true,
+            worker: WorkerConf {
+                dir_reserved: "0".to_string(),
+                data_dir: vec![format!("[MEM:1KB]../testing/worker-handler-{name}")],
+                ..WorkerConf::default()
+            },
+            ..ClusterConf::default()
+        };
+        // Initialize metrics/config explicitly; must not depend on test order.
+        let _worker = Worker::with_conf(conf.clone())?;
+        let rt = Arc::new(AsyncRuntime::new("worker-handler-test", 1, 1));
+        let service = WorkerService::with_conf(&conf, rt, "test-session".to_string())
+            .map_err(FsError::from)?;
+        Ok(service.get_message_handler(None))
+    }
+
+    fn write_frame_with_req(
+        block: &ExtendedBlock,
+        status: RequestStatus,
+        req_id: i64,
+        seq_id: i32,
+    ) -> Message {
+        Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(status)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(block.clone()),
+                off: 0,
+                block_size: 1024,
+                short_circuit: false,
+                client_name: "test".to_string(),
+                chunk_size: 1024,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .data(DataSlice::Empty)
+            .build()
+    }
+
+    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+        write_frame_with_req(block, status, 1, seq_id)
+    }
+
+    fn has_handler(worker: &WorkerHandler) -> bool {
+        worker.handler.lock().is_some()
+    }
+
+    /// Send one frame and decode the reply the way the client does: a
+    /// `BlockHandler` error is carried as an `Error`-status reply, not an `Err`.
+    fn send(worker: &WorkerHandler, frame: &Message) -> FsResult<()> {
+        worker.handle(frame)?.check_error_ext::<FsError>()
+    }
+
+    /// Complete -> Err -> Complete on one connection: the retry must land on
+    /// the handler that latched `aborted`, and be refused for that reason.
+    #[test]
+    fn retried_complete_after_error_reaches_the_same_handler_and_is_refused() -> FsResult<()> {
+        let worker = worker_handler("complete-retry-same-handler")?;
+        // len 1024 with nothing written: finalize sees a length mismatch on a
+        // fresh block, aborts (removes) it and latches `aborted` on the handler.
+        let block = ExtendedBlock::new(71, 1024, StorageType::Disk, FileType::File);
+
+        send(&worker, &write_frame(&block, RequestStatus::Open, 1))?;
+        assert!(has_handler(&worker));
+
+        let first = send(&worker, &write_frame(&block, RequestStatus::Complete, 2)).unwrap_err();
+        assert!(
+            first.to_string().contains("length mismatch"),
+            "the first Complete must fail on the mismatch itself, got: {first}"
+        );
+        assert!(
+            has_handler(&worker),
+            "an error reply must keep the handler so the retry reaches the aborted latch"
+        );
+
+        // Same handler: refused by intent. A fresh handler would fail on the missing open.
+        let retry = send(&worker, &write_frame(&block, RequestStatus::Complete, 3)).unwrap_err();
+        assert!(
+            retry
+                .to_string()
+                .contains("aborted and cannot be committed"),
+            "the retried Complete must hit the aborted handler, got: {retry}"
+        );
+        assert!(has_handler(&worker));
+
+        // Cancel on the closed handler is Ok and retires it.
+        send(&worker, &write_frame(&block, RequestStatus::Cancel, 4))?;
+        assert!(
+            !has_handler(&worker),
+            "a successful Cancel must retire the handler"
+        );
+        Ok(())
+    }
+
+    /// The other half of the rule: a successful Complete retires the handler,
+    /// so the next frame on the connection starts from a fresh one.
+    #[test]
+    fn successful_complete_retires_the_handler() -> FsResult<()> {
+        let worker = worker_handler("complete-success-retires")?;
+        // len 0 with nothing written: finalize length check passes.
+        let block = ExtendedBlock::new(72, 0, StorageType::Disk, FileType::File);
+
+        send(&worker, &write_frame(&block, RequestStatus::Open, 1))?;
+        assert!(has_handler(&worker));
+
+        send(&worker, &write_frame(&block, RequestStatus::Complete, 2))?;
+        assert!(
+            !has_handler(&worker),
+            "a successful Complete must retire the handler"
+        );
+        Ok(())
+    }
+
+    /// A non-Open frame with a different req_id must drop the active handler
+    /// (releasing its lease) and return an error, rather than letting another
+    /// session touch or leave behind the previous session's handler.
+    #[test]
+    fn non_open_frame_with_mismatched_req_id_drops_handler_and_errors() -> FsResult<()> {
+        let worker = worker_handler("mismatched-req-id-drops-handler")?;
+        let block = ExtendedBlock::new(73, 1024, StorageType::Disk, FileType::File);
+
+        send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Open, 10, 1),
+        )?;
+        assert!(has_handler(&worker));
+
+        let err = send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Running, 99, 2),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Session req_id mismatch"),
+            "expected session req_id mismatch error, got: {err}"
+        );
+        assert!(
+            !has_handler(&worker),
+            "mismatched non-Open frame must drop the active handler"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_worker_authz_blocks_control_rpcs_cross_tenant_blocks_and_enforces_byte_cap(
+    ) -> FsResult<()> {
+        use curvine_net::net::{AuthIdentity, AuthRole};
+        use curvine_proto::BlockWriteResponse;
+        use curvine_rpc::message::ResponseStatus;
+
+        let mut worker = worker_handler("tenant-authz-byte-cap")?;
+        worker.auth_identity = Some(AuthIdentity {
+            principal: "tenant:alpha".to_string(),
+            role: AuthRole::Tenant,
+            tenant_id: Some("alpha".to_string()),
+        });
+        let allowed_block_id = 701i64;
+        let foreign_block_id = 702i64;
+        worker.block_authorizer = Some(Arc::new(move |tid, bid, _is_write| {
+            if tid == "alpha" && bid == allowed_block_id {
+                Ok(16)
+            } else {
+                Err(format!("block {bid} denied for tenant '{tid}'"))
+            }
+        }));
+
+        // 1. Privileged control & replication RPCs are denied for tenants.
+        for code in [
+            RpcCode::SubmitTask,
+            RpcCode::QueryTransferTask,
+            RpcCode::CancelJob,
+            RpcCode::SubmitBlockReplicationJob,
+        ] {
+            let msg = Builder::new_rpc(code).build();
+            let err = worker.handle(&msg).unwrap_err();
+            assert!(
+                err.to_string().contains("forbidden for tenant"),
+                "expected tenant denial for {code:?}, got: {err}"
+            );
+        }
+
+        // 2. Unsolicited Complete/Cancel without an authorized Open session is denied.
+        let foreign_block =
+            ExtendedBlock::new(foreign_block_id, 0, StorageType::Disk, FileType::File);
+        let unsolicited = write_frame(&foreign_block, RequestStatus::Cancel, 1);
+        let err = worker.handle(&unsolicited).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("requires an authorized Open session"));
+
+        // 3. Cross-tenant Open (WriteBlock or ReadBlock) is denied by block_authorizer.
+        let cross_write = write_frame(&foreign_block, RequestStatus::Open, 2);
+        let err = worker.handle(&cross_write).unwrap_err();
+        assert!(err.to_string().contains("denied for tenant 'alpha'"));
+
+        let cross_read = Builder::new_rpc(RpcCode::ReadBlock)
+            .request(RequestStatus::Open)
+            .req_id(800)
+            .seq_id(3)
+            .proto_header(BlockReadRequest {
+                id: foreign_block_id,
+                off: 0,
+                len: 16,
+                chunk_size: 16,
+                short_circuit: true,
+                enable_read_ahead: false,
+                read_ahead_len: 0,
+                drop_cache_len: 0,
+                component_info: None,
+            })
+            .build();
+        let err = worker.handle(&cross_read).unwrap_err();
+        assert!(err.to_string().contains("denied for tenant 'alpha'"));
+
+        // 4. Authorized block write enforces hard 16-byte cap even when client
+        //    requests block_size=1MiB & short_circuit=true!
+        let owned_block = ExtendedBlock::new(
+            allowed_block_id,
+            1024 * 1024,
+            StorageType::Disk,
+            FileType::File,
+        );
+        let open_msg = Builder::new_rpc(RpcCode::WriteBlock)
+            .request(RequestStatus::Open)
+            .req_id(900)
+            .seq_id(1)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(owned_block.clone()),
+                off: 0,
+                block_size: 1024 * 1024,
+                short_circuit: true,
+                client_name: "tenant-cli".to_string(),
+                chunk_size: 64,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        let open_resp = worker.handle(&open_msg)?;
+        assert_eq!(open_resp.response_status(), ResponseStatus::Success);
+        let open_hdr: BlockWriteResponse = open_resp.parse_header()?;
+        assert_eq!(
+            open_hdr.block_size,
+            1024 * 1024,
+            "wire block_size stays aligned with client protocol while Worker enforces byte cap"
+        );
+        assert!(
+            open_hdr.path.is_none(),
+            "short-circuit local disk path must be disabled for tenants"
+        );
+
+        // First 10 bytes succeed (10 <= 16).
+        let chunk1 = Builder::new_rpc(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(900)
+            .seq_id(2)
+            .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
+                b"0123456789",
+            )))
+            .build();
+        send(&worker, &chunk1)?;
+
+        // Next 10 bytes exceed 16-byte hard cap (20 > 16) -> REJECTED before touching disk!
+        let chunk2 = Builder::new_rpc(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(900)
+            .seq_id(3)
+            .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
+                b"ABCDEFGHIJ",
+            )))
+            .build();
+        let err = send(&worker, &chunk2).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds authorized byte quota"),
+            "expected hard worker byte quota rejection, got: {err}"
+        );
+
+        Ok(())
     }
 }

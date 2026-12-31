@@ -44,9 +44,15 @@ impl Path {
     pub fn from_str<T: AsRef<str>>(s: T) -> CommonResult<Self> {
         let input = s.as_ref();
 
-        if let Some(scheme_end) = input.find(Self::SCHEME_DELIMITER) {
+        // A Curvine/local path starts with `/`: `://` after it is part of the
+        // name (`/ro/a://b`), not a scheme. Only the part before the first
+        // separator can be a scheme.
+        let scheme_end = input
+            .find(Self::SCHEME_DELIMITER)
+            .filter(|&idx| !input[..idx].contains(Self::SEPARATOR));
+        if let Some(scheme_end) = scheme_end {
             // Parse scheme: "s3://bucket/path///" -> scheme="s3"
-            let scheme_str = input[..scheme_end].to_string();
+            let scheme_str = input[..scheme_end].to_ascii_lowercase();
             let after_scheme = &input[scheme_end + Self::SCHEME_DELIMITER_LEN..];
 
             // Parse authority and path
@@ -331,6 +337,38 @@ impl From<&str> for Path {
 mod tests {
     use crate::fs::Path;
     use curvine_core_error::CommonResult;
+
+    // A raw RPC path that contains `://` in a name must stay a Curvine path;
+    // otherwise it skips the bind-view write gate and canonicalization.
+    #[test]
+    fn scheme_delimiter_after_a_separator_is_part_of_the_name() {
+        let cv = Path::from_str("/ro/a://b").expect("cv path");
+        assert!(cv.is_cv());
+        assert_eq!(cv.scheme(), None);
+
+        let ufs = Path::from_str("s3://bucket/a://b").expect("ufs path");
+        assert!(!ufs.is_cv());
+        assert_eq!(ufs.scheme(), Some("s3"));
+    }
+
+    // Master mount gates match schemes case-insensitively, while the path
+    // adapters dispatch on the parsed scheme. Parse schemes lowercase so an
+    // uppercase mount URI reaches the same adapter and write gate.
+    #[test]
+    fn schemes_are_normalized_to_lowercase() {
+        let cosn = Path::from_str("COSN://Bucket/Path").expect("cosn path");
+        assert_eq!(cosn.scheme(), Some("cosn"));
+        assert_eq!(cosn.authority(), Some("Bucket"));
+        assert_eq!(cosn.path(), "/Path");
+        assert_eq!(cosn.full_path(), "cosn://Bucket/Path");
+
+        let cv = Path::from_str("CV://cluster/a").expect("cv path");
+        assert!(cv.is_cv());
+
+        let file = Path::from_str("FILE:///tmp/a").expect("file path");
+        assert_eq!(file.scheme(), Some("file"));
+        assert_eq!(file.path(), "/tmp/a");
+    }
 
     #[test]
     fn normalize_path() -> CommonResult<()> {

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab added `auth` and optional `tls` settings
+// to ServerConf for RPC and Web authentication/encryption, 2026-12-23.
+use crate::security::{AuthRegistry, ServerTlsConf};
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::runtime::Runtime;
 use curvine_sys::pipe::PipePool;
@@ -48,6 +51,9 @@ pub struct ServerConf {
     pub pipe_pool_idle_time: usize,
 
     pub enable_send_file: bool,
+
+    pub auth: AuthRegistry,
+    pub tls: Option<ServerTlsConf>,
 }
 
 impl ServerConf {
@@ -74,6 +80,9 @@ impl ServerConf {
             pipe_pool_idle_time: 0,
 
             enable_send_file: true,
+
+            auth: AuthRegistry::disabled(),
+            tls: None,
         }
     }
 

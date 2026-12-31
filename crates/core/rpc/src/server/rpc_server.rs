@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::handler::{HandlerService, MessageHandler, RpcFrame};
+// Modification notice: Runix Lab added optional rustls TLS/mTLS termination
+// and pre-RPC connection authentication handshake to RpcServer, 2026-12-23.
+use crate::handler::{HandlerService, MessageHandler, RpcFrame, RpcStream};
+use crate::security::{build_tls_acceptor, server_authenticate_stream};
 use crate::server::{ServerConf, ServerMonitor, ServerStateListener};
 use curvine_core_error::CommonResult;
 use curvine_net::net::{InetAddr, NetUtils};
@@ -21,15 +24,20 @@ use curvine_runtime::sync::StateCtl;
 use log::*;
 use socket2::SockRef;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::{env, thread};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+const RPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct RpcServer<S> {
     rt: Arc<Runtime>,
-    service: S,
+    service: Arc<S>,
     conf: ServerConf,
     addr: InetAddr,
     monitor: ServerMonitor,
+    stop: Arc<Notify>,
     shutdown_hook: Mutex<Vec<Box<dyn FnOnce() + Send + Sync + 'static>>>,
 }
 
@@ -46,10 +54,11 @@ where
 
         RpcServer {
             rt,
-            service,
+            service: Arc::new(service),
             conf,
             addr,
             monitor: ServerMonitor::new(),
+            stop: Arc::new(Notify::new()),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -59,10 +68,11 @@ where
 
         RpcServer {
             rt,
-            service,
+            service: Arc::new(service),
             conf,
             addr,
             monitor: ServerMonitor::new(),
+            stop: Arc::new(Notify::new()),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -109,6 +119,10 @@ where
                 _ = unix_sig.recv()  => {
                       info!("Received SIGTERM, shutting down {} gracefully...", self.conf.name);
                 }
+
+                _ = self.stop.notified() => {
+                    info!("Receive stop request, shutting down {}", self.conf.name);
+                }
             }
         }
 
@@ -124,13 +138,17 @@ where
                 _ = ctrl_c => {
                     info!("Receive ctrl_c signal, shutting down {}", self.conf.name);
                 }
+
+                _ = self.stop.notified() => {
+                    info!("Receive stop request, shutting down {}", self.conf.name);
+                }
             }
         }
 
         self.monitor.advance_shutdown();
 
         // Perform a cleanup operation.
-        self.do_shutdown_hook();
+        self.do_shutdown_hook().await;
 
         self.monitor.advance_stop();
 
@@ -149,14 +167,21 @@ where
             }
             None => TcpListener::bind(&bind_addr).await?,
         };
+        let tls_acceptor = match &self.conf.tls {
+            Some(tls_conf) => Some(build_tls_acceptor(tls_conf)?),
+            None => None,
+        };
+        let auth_enabled = self.conf.auth.is_enabled();
         info!(
-            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}",
+            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}, tls: {}, auth: {}",
             self.conf.name,
             bind_addr,
             self.addr.hostname,
             self.rt.thread_name(),
             self.rt.io_threads(),
-            self.rt.worker_threads()
+            self.rt.worker_threads(),
+            tls_acceptor.is_some(),
+            auth_enabled,
         );
         self.monitor.advance_running();
 
@@ -178,18 +203,93 @@ where
             // Set the tcp parameter through socket2.
             let sock_ref = SockRef::from(&stream);
             sock_ref.set_keepalive(true)?;
-            sock_ref.set_nodelay(true)?;
+            sock_ref.set_tcp_nodelay(true)?;
 
-            let frame = RpcFrame::with_server(stream, &self.conf);
             let bind_addr = self.bind_addr().clone();
-            let mut handler = self
-                .service
-                .get_stream_handler(self.rt.clone(), frame, &self.conf);
-            self.rt.spawn(async move {
-                if let Err(e) = handler.run().await {
-                    error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+            if tls_acceptor.is_none() && !auth_enabled {
+                let frame = RpcFrame::with_server(stream, &self.conf);
+                if self.service.is_stream() {
+                    let mut handler =
+                        self.service
+                            .get_stream_handler(self.rt.clone(), frame, &self.conf);
+                    self.rt.spawn(async move {
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    });
+                } else {
+                    let handler =
+                        self.service
+                            .get_buffer_handler(self.rt.clone(), frame, &self.conf);
+                    self.rt.spawn(async move {
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    });
                 }
-            });
+            } else {
+                let service = self.service.clone();
+                let rt = self.rt.clone();
+                let conf = self.conf.clone();
+                let tls_acceptor = tls_acceptor.clone();
+                self.rt.spawn(async move {
+                    let mut rpc_stream = match tls_acceptor {
+                        Some(acceptor) => {
+                            match tokio::time::timeout(
+                                RPC_TLS_HANDSHAKE_TIMEOUT,
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => RpcStream::TlsServer(Box::new(tls_stream)),
+                                Ok(Err(e)) => {
+                                    warn!(
+                                        "TLS handshake failed on Connection[{} -> {}]: {}",
+                                        bind_addr, client_addr, e
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "TLS handshake timed out on Connection[{} -> {}]",
+                                        bind_addr, client_addr
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        None => RpcStream::Tcp(stream),
+                    };
+
+                    let identity = if conf.auth.is_enabled() {
+                        match server_authenticate_stream(&mut rpc_stream, &conf.auth).await {
+                            Ok(identity) => Some(identity),
+                            Err(e) => {
+                                warn!(
+                                    "RPC auth failed on Connection[{} -> {}]: {}",
+                                    bind_addr, client_addr, e
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let frame = RpcFrame::with_server_stream(rpc_stream, &conf, identity);
+                    if service.is_stream() {
+                        let mut handler = service.get_stream_handler(rt, frame, &conf);
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    } else {
+                        let handler = service.get_buffer_handler(rt, frame, &conf);
+                        if let Err(e) = handler.run().await {
+                            error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -202,11 +302,12 @@ where
     }
 
     pub fn service(&self) -> &S {
-        &self.service
+        self.service.as_ref()
     }
 
     pub fn service_mut(&mut self) -> &mut S {
-        &mut self.service
+        Arc::get_mut(&mut self.service)
+            .expect("RpcServer::service_mut cannot be called while connections are active")
     }
 
     pub fn bind_addr(&self) -> &InetAddr {
@@ -225,6 +326,15 @@ where
         self.monitor.read_ctl()
     }
 
+    /// Stops the server when `notify_one` is called on the returned handle.
+    ///
+    /// `start` consumes the server, so callers that must shut it down later
+    /// take the handle first. A notify issued before the accept loop waits is
+    /// kept as a permit, so the stop cannot be lost.
+    pub fn stop_handle(&self) -> Arc<Notify> {
+        self.stop.clone()
+    }
+
     pub fn new_state_listener(&self) -> ServerStateListener {
         self.monitor.new_listener()
     }
@@ -234,23 +344,86 @@ where
         state.push(Box::new(hook));
     }
 
-    fn do_shutdown_hook(&self) {
-        let mut state = self.shutdown_hook.lock().unwrap();
-        let mut hooks = vec![];
-        while let Some(func) = state.pop() {
-            hooks.push(func);
-        }
+    async fn do_shutdown_hook(&self) {
+        let hooks = {
+            let mut state = self.shutdown_hook.lock().unwrap();
+            std::mem::take(&mut *state)
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        // Hooks may block on this server's runtime to finish network cleanup.
+        // Await their completion instead of joining on an I/O thread, which
+        // deadlocks a single-thread runtime needed by those same hooks.
         thread::spawn(move || {
-            for func in hooks {
+            for func in hooks.into_iter().rev() {
                 func()
             }
-        })
-        .join()
-        .unwrap()
+            let _ = done_tx.send(());
+        });
+        done_rx.await.expect("server shutdown hook thread panicked");
     }
 
     fn get_bind_addr(&self) -> String {
         let hostname = env::var(Self::ORPC_BIND_HOSTNAME).unwrap_or(self.addr.hostname.to_string());
         format!("{}:{}", hostname, self.addr.port)
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::handler::MessageHandler;
+    use crate::message::Message;
+    use curvine_core_error::{CommonErrorExt, CommonResultExt};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Echo;
+
+    impl MessageHandler for Echo {
+        type Error = CommonErrorExt;
+
+        fn handle(&self, message: &Message) -> CommonResultExt<Message> {
+            Ok(message.success())
+        }
+    }
+
+    impl HandlerService for Echo {
+        type Item = Echo;
+
+        fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
+            Echo
+        }
+    }
+
+    #[test]
+    fn shutdown_hooks_leave_single_io_thread_available_and_keep_lifo_order() {
+        let rt = Arc::new(Runtime::single());
+        let server = Arc::new(RpcServer::with_rt(
+            rt.clone(),
+            ServerConf::with_hostname("127.0.0.1", 0),
+            Echo,
+        ));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first_order = order.clone();
+        server.add_shutdown_hook(move || first_order.lock().unwrap().push(1));
+        let second_order = order.clone();
+        let hook_rt = rt.clone();
+        server.add_shutdown_hook(move || {
+            let (send, receive) = mpsc::channel();
+            hook_rt.spawn(async move {
+                // Real registration cleanup needs the same I/O runtime to
+                // keep polling while the synchronous shutdown hook waits.
+                tokio::task::yield_now().await;
+                send.send(()).unwrap();
+            });
+            receive
+                .recv_timeout(Duration::from_secs(2))
+                .expect("shutdown blocked the only I/O thread");
+            second_order.lock().unwrap().push(2);
+        });
+
+        let task = rt.spawn(async move { server.do_shutdown_hook().await });
+        rt.block_on(task).unwrap();
+        assert_eq!(*order.lock().unwrap(), [2, 1]);
     }
 }

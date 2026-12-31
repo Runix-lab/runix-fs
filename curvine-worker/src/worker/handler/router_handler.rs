@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab enforced Admin-role authorization on Worker
+// Web routes when authentication is enabled, 2026-12-23.
 use crate::worker::Worker;
+use axum::middleware;
 use axum::routing::get;
 use axum::Router;
 use curvine_error::FsResult;
 use curvine_fault::FaultHttpControl;
 use curvine_web::router::RouterHandler;
+use curvine_web::server::require_admin_when_authenticated;
 
 #[derive(Clone)]
 pub struct WorkerRouterHandler {
@@ -33,6 +37,8 @@ impl RouterHandler for WorkerRouterHandler {
     fn router(&self) -> Router {
         let router = Router::new().route("/metrics", get(metrics));
 
-        self.fault_http.mount(router)
+        self.fault_http
+            .mount(router)
+            .layer(middleware::from_fn(require_admin_when_authenticated))
     }
 }

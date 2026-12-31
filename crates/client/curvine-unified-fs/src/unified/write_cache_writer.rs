@@ -18,7 +18,7 @@ use curvine_client_core::file::{CurvineFileSystem, FsWriter};
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, Path, Writer};
 use curvine_io::DataSlice;
-use curvine_model::{CreateFileOpts, FileAllocOpts, FileStatus, OpenFlags, SetAttrOpts};
+use curvine_model::{CreateFileOpts, FileStatus, OpenFlags, SetAttrOpts};
 use curvine_runtime::runtime::RpcRuntime;
 use log::{debug, warn};
 use std::time::Duration;
@@ -258,7 +258,7 @@ fn mirror_create_opts(mut opts: CreateFileOpts) -> CreateFileOpts {
 }
 
 async fn cleanup_write_cache_file(cv: CurvineFileSystem, cv_path: Path) {
-    if let Err(e) = cv.delete(&cv_path, false).await {
+    if let Err(e) = cv.delete_with_opts(&cv_path, false, true).await {
         if !matches!(e, FsError::FileNotFound(_)) {
             warn!("failed to cleanup write cache mirror {}: {}", cv_path, e);
         }
@@ -411,12 +411,6 @@ impl Writer for WriteCacheWriter {
             self.pos = pos;
         }
         Ok(())
-    }
-
-    async fn resize(&mut self, opts: FileAllocOpts) -> FsResult<()> {
-        self.flush_chunk().await?;
-        self.abandon_mirror("writer resized");
-        self.primary.resize(opts).await
     }
 }
 

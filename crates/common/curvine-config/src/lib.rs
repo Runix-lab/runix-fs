@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported SecurityConf for cluster-wide
+// authentication and TLS/mTLS configuration, 2026-12-23.
 pub use curvine_error::{FsError, FsResult};
 
 pub const DEFAULT_HOSTNAME: &str = "localhost";
@@ -19,11 +21,14 @@ pub const DEFAULT_HOSTNAME: &str = "localhost";
 mod db_conf;
 pub use self::db_conf::DBConf;
 
+mod rocksdb_conf;
+pub use self::rocksdb_conf::{deserialize_journal_rocksdb, deserialize_master_rocksdb};
+
 mod raft_peer;
 pub use self::raft_peer::RaftPeer;
 
 mod journal_conf;
-pub use self::journal_conf::JournalConf;
+pub use self::journal_conf::{JournalBackend, JournalConf, WriteAcks};
 
 mod master_conf;
 pub use self::master_conf::MasterConf;
@@ -40,8 +45,13 @@ pub use self::discovery_conf::DiscoveryConf;
 mod worker_conf;
 pub use self::worker_conf::{WorkerConf, WorkerDataDir};
 
+// Modification notice: Runix Lab exported `SecurityConf` for cluster-wide
+// authentication and TLS/mTLS configuration, 2026-12-23.
+mod security_conf;
+pub use self::security_conf::SecurityConf;
+
 mod cluster_conf;
-pub use self::cluster_conf::ClusterConf;
+pub use self::cluster_conf::{ClusterConf, S3GatewayConf};
 
 mod cli_conf;
 pub use self::cli_conf::CliConf;
@@ -53,7 +63,9 @@ mod fuse_conf;
 pub use self::fuse_conf::{FuseConf, FuseConfCliOverrides};
 
 mod job_conf;
-pub use self::job_conf::JobConf;
+pub use self::job_conf::{
+    JobConf, LoadTransferDefaults, WorkerTaskClassLimit, WorkerTaskClassLimits,
+};
 
 mod transfer_conf;
 pub use self::transfer_conf::*;

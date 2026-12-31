@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab exported the multi-tenant isolation and
+// quota enforcement module (`tenant`), 2026-12-23.
 use crate::master::fs::WorkerManager;
 use crate::master::journal::JournalLoader;
 use crate::master::meta::FsDir;
@@ -19,10 +21,10 @@ use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_raft::raft::RaftJournal;
 use curvine_runtime::sync::ArcRwLock;
 
-pub mod meta;
+pub(crate) mod metadata_codec;
+pub(crate) use self::metadata_codec::MetadataCodec;
 
-mod job;
-pub use self::job::*;
+pub mod meta;
 
 pub mod replication;
 
@@ -45,14 +47,22 @@ pub use self::master_metrics::*;
 mod router_handler;
 pub use self::router_handler::*;
 
+mod mount_http;
+
 pub use curvine_data_transfer::RpcContext;
 
 pub mod mount;
 
+// Modification notice: Runix Lab exported `tenant` multi-tenant isolation
+// and hard quota enforcement module, 2026-12-23.
 pub mod quota;
 pub use self::quota::*;
+
+pub mod tenant;
+pub use self::tenant::*;
 
 pub type MetaRaftJournal = RaftJournal<RocksLogStorage, JournalLoader>;
 pub type SyncFsDir = ArcRwLock<FsDir>;
 pub type SyncWorkerManager = ArcRwLock<WorkerManager>;
+pub type SyncSessionMap = ArcRwLock<fs::state::SessionMap>;
 pub use mount::MountManager;

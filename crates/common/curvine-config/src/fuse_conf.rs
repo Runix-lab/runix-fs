@@ -38,12 +38,15 @@ use std::time::Duration;
 //    upcalls into user space. The `*_ms` TOML/CLI names remain aliases.
 //
 // 2. User-side caching (maintained inside curvine-fuse itself):
-//    - `enable_meta_cache` / `meta_cache_timeout` -> the userspace metadata
-//      cache (inode validity / directory-scan results) kept in `NodeState`.
-//    - `meta_cache_ttl` (derived from `meta_cache_timeout` in `init()`) -> TTL
-//      for metadata cache entries.
-//    - `node_cache_timeout` -> TTL-based eviction of the inode/node map.
-//    Cache timeouts are also `DurationUnit` (e.g. `"60s"`, `"1h"`).
+//    - `enable_meta_cache` -> whether `NodeState` may serve metadata from the
+//      copies it already holds (cached status, directory-scan conclusions).
+//    - `meta_cache_timeout` -> optional freshness window for those copies.
+//      Unset (the default) follows the kernel `attr_timeout`. The userspace
+//      window is independent of the kernel TTLs and may be longer; freshness
+//      is enforced by cache invalidation rather than by window expiry. Set it
+//      explicitly to shrink (or deliberately widen) that window.
+//    - `node_cache_timeout` -> TTL-based eviction of the inode/node map. This
+//      is memory reclamation, not a freshness promise.
 //
 // 3. IO caching / data-path switches (control how file *data* is cached by the
 //    page cache, mutually interacting per open):
@@ -83,6 +86,13 @@ pub struct FuseConf {
     #[client_cli]
     pub metrics_enabled: bool,
 
+    // Delete through the master's async lane: `unlink`/`rmdir` stage the entry
+    // under `/.Trash/.pending` and return before the master reclaims it. The
+    // namespace effect is still immediate; only the physical reclamation moves
+    // to the background. Off by default so POSIX deletion keeps its "space is
+    // reclaimed when the call returns" expectation unless an operator opts in.
+    pub async_delete: bool,
+
     #[client_cli]
     pub io_threads: usize,
 
@@ -121,7 +131,10 @@ pub struct FuseConf {
     #[client_cli]
     pub fuse_channel_size: usize,
 
-    // Read and write file request queue size, default is 0
+    // Read and write file request queue depth per open file. 0 builds an
+    // unbounded queue; this is a latency/backpressure knob, not a memory bound,
+    // because FUSE requests already count against the kernel's max_background
+    // window.
     #[client_cli]
     pub stream_channel_size: usize,
 
@@ -163,6 +176,8 @@ pub struct FuseConf {
     // After performing a name search, if the same name is requested again, the kernel will check the cache first.
     // If the buffer record is still valid, the cache result will be returned directly, unlike user space for requests.
     // Default 1000ms (1 second). Sub-second granularity is supported (e.g. 500 = 0.5s).
+    // A change made through another client is not pushed to this mount: it
+    // shows up only once this timeout and the userspace window have expired.
     // `entry_timeout_ms` / `--entry-timeout-ms` kept so existing TOML and mount
     // scripts do not silently fall back to the default.
     #[serde(alias = "entry_timeout_ms")]
@@ -196,14 +211,17 @@ pub struct FuseConf {
     #[client_cli]
     pub congestion_threshold: u16,
 
-    // Whether to enable metadata cache
+    // Whether to enable metadata cache. `None` (the default) leaves the
+    // decision to the effective window: enabled when the window is non-zero and
+    // disabled when it is zero.
     #[client_cli]
-    pub enable_meta_cache: bool,
+    pub enable_meta_cache: Option<bool>,
 
-    // Userspace metadata cache TTL (`DurationUnit`, e.g. `"60s"`). Copied into
-    // `meta_cache_ttl` by `init()`.
+    // Userspace metadata cache window (`DurationUnit`, e.g. `"60s"`). When unset
+    // (`None`, the default) the window follows the kernel `attr_timeout`.
     #[client_cli(long = "meta-cache-ttl")]
-    pub meta_cache_timeout: DurationUnit,
+    pub meta_cache_timeout: Option<DurationUnit>,
+
     #[client_cli]
     pub node_cache_timeout: DurationUnit,
 
@@ -256,6 +274,10 @@ pub struct FuseConf {
     /// Linux only; on other platforms the value is accepted but has no effect.
     pub max_readahead_kb: Option<u32>,
 
+    /// Limit Curvine SDK prefetch to the requested range after a FUSE seek.
+    /// The first contiguous read restores prefetch up to the file length.
+    pub limit_prefetch_on_seek: bool,
+
     /// The following are some time types, which are initialized only after init is called.
     #[serde(skip_serializing, skip_deserializing)]
     pub attr_ttl: Duration,
@@ -269,17 +291,17 @@ pub struct FuseConf {
     #[serde(skip_serializing, skip_deserializing)]
     pub node_cache_ttl: Duration,
 
-    #[serde(skip_serializing, skip_deserializing)]
-    pub meta_cache_ttl: Duration,
-
     #[client_cli]
     pub list_limit: usize,
 
-    /// Whether to use splice (zero-copy) for FUSE data transfer.
-    /// When enabled, the receiver uses splice(/dev/fuse → pipe → buf) and the
-    /// sender uses vmsplice + splice (pipe → /dev/fuse) for large responses.
-    /// When disabled, both use plain read/writev (extra memory copy but no
-    /// pipe management overhead). Default: true.
+    /// Use splice for FUSE request/reply transfer (opt-in, experimental).
+    /// When enabled, requests flow through a pipe (splice /dev/fuse → pipe → buf)
+    /// and replies of at least 8 KiB use vmsplice + splice (pipe → /dev/fuse).
+    /// Requires `fs.pipe-max-size` >= the FUSE buffer (~1 MiB + header) or
+    /// `CAP_SYS_RESOURCE`. Default: false. Curvine traffic is memory-backed, so
+    /// splice cannot steal pages: the receive side pays two copies and two
+    /// syscalls instead of one of each, and the send side still copies into the
+    /// pipe. Plain read/writev is cheaper for typical workloads.
     pub enable_splice: bool,
 
     pub path_lock_stripes: usize,
@@ -349,7 +371,6 @@ impl FuseConf {
         self.entry_ttl = self.entry_timeout.as_duration();
         self.negative_ttl = self.negative_timeout.as_duration();
         self.node_cache_ttl = self.node_cache_timeout.as_duration();
-        self.meta_cache_ttl = self.meta_cache_timeout.as_duration();
 
         // NOTE: `tasks_per_mnt == 0` means "follow io_threads". This is resolved
         // at the consumption point (FuseChannel::new via `effective_tasks_per_mnt`),
@@ -379,6 +400,23 @@ impl FuseConf {
         }
 
         Ok(())
+    }
+
+    pub fn effective_meta_cache_enabled(&self) -> bool {
+        self.enable_meta_cache
+            .unwrap_or(!self.effective_meta_cache_ttl().is_zero())
+    }
+
+    pub fn effective_meta_cache_ttl(&self) -> Duration {
+        self.meta_cache_timeout
+            .map(|x| x.as_duration())
+            .unwrap_or(self.attr_timeout.as_duration())
+    }
+
+    pub fn meta_cache_window_exceeds_attr_timeout(&self) -> Option<(Duration, Duration)> {
+        let window = self.meta_cache_timeout?.as_duration();
+        let attr_timeout = self.attr_timeout.as_duration();
+        (window > attr_timeout).then_some((window, attr_timeout))
     }
 
     /// Effective per-mount IO task count: `tasks_per_mnt`, or `io_threads` when
@@ -421,15 +459,46 @@ impl FuseConf {
 
         // Probe writability by creating (then removing) a temp file. Directory
         // permission bits alone can be misleading (e.g. read-only mounts), so a
-        // real create is the reliable check.
-        let probe = path.join(format!(".curvine_fuse_state_probe_{}", std::process::id()));
-        match std::fs::File::create(&probe) {
+        // real create is the reliable check. `create_new` and a random name keep
+        // the probe from following or truncating a file planted in a shared dir.
+        let probe = path.join(format!(
+            ".curvine_fuse_state_probe_{}_{:016x}",
+            std::process::id(),
+            Utils::rand_id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
             Ok(_) => {
                 let _ = std::fs::remove_file(&probe);
                 Ok(())
             }
             Err(e) => err_box!("fuse.state_dir '{}' is not writable: {}", self.state_dir, e),
         }
+    }
+
+    /// Returns the mode of `state_dir` when other users can write to it and it
+    /// has no sticky bit, and `None` otherwise (also when it is missing or not
+    /// a directory).
+    ///
+    /// In such a directory another user can delete or rename the state file
+    /// between persist and restore. Callers report it as a warning only: the
+    /// state file is created exclusively and checked by owner on restore, and
+    /// the default, the sticky temp directory (1777), is not flagged.
+    #[cfg(unix)]
+    pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let meta = std::fs::metadata(&self.state_dir).ok()?;
+        let mode = meta.permissions().mode() & 0o7777;
+        (meta.is_dir() && mode & 0o002 != 0 && mode & 0o1000 == 0).then_some(mode)
+    }
+
+    #[cfg(not(unix))]
+    pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
+        None
     }
 
     /// Parses raw cluster TOML text and returns the unrecognized keys found
@@ -472,7 +541,6 @@ impl FuseConf {
                 FileUtils::create_dir(&path, false)?;
             }
 
-            //let point = CString::new(path.to_string_lossy().to_string())?;
             res.push(path)
         }
 
@@ -665,6 +733,8 @@ impl Default for FuseConf {
             audit_logging_enabled: false,
             metrics_enabled: true,
 
+            async_delete: false,
+
             io_threads: 32,
             worker_threads: Utils::worker_threads(32),
 
@@ -687,11 +757,13 @@ impl Default for FuseConf {
             remember: false,
             web_port: crate::ClusterConf::DEFAULT_FUSE_WEB_PORT,
 
-            max_background: 256,
-            congestion_threshold: 192,
+            // Kernel cap on outstanding background (readahead/writeback)
+            // requests; 768 is the 75% congestion mark.
+            max_background: 1024,
+            congestion_threshold: 768,
 
-            enable_meta_cache: false,
-            meta_cache_timeout: DurationUnit::new(60 * DurationUnit::SECONDS),
+            enable_meta_cache: None,
+            meta_cache_timeout: None,
             node_cache_timeout: DurationUnit::new(DurationUnit::HOUR),
 
             direct_io: false,
@@ -704,18 +776,27 @@ impl Default for FuseConf {
             state_dir: std::env::temp_dir().to_string_lossy().to_string(),
 
             max_readahead_kb: None,
+            limit_prefetch_on_seek: false,
             attr_ttl: Default::default(),
             entry_ttl: Default::default(),
             negative_ttl: Default::default(),
             node_cache_ttl: Default::default(),
-            meta_cache_ttl: Default::default(),
 
             list_limit: 1000,
-            enable_splice: true,
+            enable_splice: false,
 
             path_lock_stripes: 1024,
 
-            log: LogConf::default(),
+            // Dedicated file name so a fuse process does not share the
+            // client/sdk log ("curvine.log") by default. Only configs that omit
+            // `[fuse] log` inherit this: a partial table such as
+            // `log = { level = "debug" }` still takes `file_name` from LogConf's
+            // own serde default (empty), which Logger turns into "curvine", as
+            // master/worker/transfer do today.
+            log: LogConf {
+                file_name: "fuse.log".to_string(),
+                ..Default::default()
+            },
         };
 
         conf.init().unwrap();
@@ -731,6 +812,38 @@ mod tests {
     fn default_max_readahead_kb_is_none() {
         let conf = FuseConf::default();
         assert_eq!(conf.max_readahead_kb, None);
+    }
+
+    #[test]
+    fn async_delete_is_opt_in() {
+        assert!(!FuseConf::default().async_delete);
+    }
+
+    #[test]
+    fn limit_prefetch_on_seek_is_opt_in() {
+        assert!(!FuseConf::default().limit_prefetch_on_seek);
+        let conf: FuseConf = toml::from_str("io_threads = 1").unwrap();
+        assert!(!conf.limit_prefetch_on_seek);
+    }
+
+    #[test]
+    fn splice_is_opt_in() {
+        assert!(!FuseConf::default().enable_splice);
+        let conf: FuseConf = toml::from_str("io_threads = 16").expect("parse partial");
+        assert!(!conf.enable_splice);
+    }
+
+    #[test]
+    fn default_log_file_name_is_fuse() {
+        assert_eq!(FuseConf::default().log.file_name, "fuse.log");
+    }
+
+    #[test]
+    fn fuse_section_without_log_keeps_fuse_file_name() {
+        // Deployment templates (fluid, example, spdk) may omit `[fuse] log`; the
+        // default must still name the file instead of falling back to "curvine".
+        let conf: FuseConf = toml::from_str("io_threads = 1").unwrap();
+        assert_eq!(conf.log.file_name, "fuse.log");
     }
 
     #[test]
@@ -1273,12 +1386,69 @@ node_cache_timeout = "1h"
         assert_eq!(conf.attr_timeout.as_millis(), 500);
         assert_eq!(conf.entry_timeout.as_millis(), 2000);
         assert_eq!(conf.negative_timeout.as_millis(), 0);
-        assert_eq!(conf.meta_cache_timeout.as_millis(), 90_000);
+        assert_eq!(
+            conf.meta_cache_timeout,
+            Some(DurationUnit::new(90 * DurationUnit::SECONDS))
+        );
         assert_eq!(conf.node_cache_timeout.as_millis(), DurationUnit::HOUR);
         assert_eq!(conf.attr_ttl, Duration::from_millis(500));
         assert_eq!(conf.entry_ttl, Duration::from_secs(2));
-        assert_eq!(conf.meta_cache_ttl, Duration::from_secs(90));
+        assert_eq!(conf.effective_meta_cache_ttl(), Duration::from_secs(90));
         assert_eq!(conf.node_cache_ttl, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn meta_cache_defaults_follow_attr_timeout() {
+        let conf = FuseConf::default();
+        assert!(conf.effective_meta_cache_enabled());
+        assert_eq!(
+            conf.effective_meta_cache_ttl(),
+            conf.attr_timeout.as_duration()
+        );
+        assert!(conf.meta_cache_window_exceeds_attr_timeout().is_none());
+
+        let mut kernel_off = FuseConf {
+            attr_timeout: DurationUnit::new(0),
+            ..Default::default()
+        };
+        kernel_off.init().unwrap();
+        assert!(!kernel_off.effective_meta_cache_enabled());
+        assert_eq!(kernel_off.effective_meta_cache_ttl(), Duration::ZERO);
+
+        let mut explicit_window = FuseConf {
+            attr_timeout: DurationUnit::new(0),
+            meta_cache_timeout: Some(DurationUnit::new(60 * DurationUnit::SECONDS)),
+            ..Default::default()
+        };
+        explicit_window.init().unwrap();
+        assert!(explicit_window.effective_meta_cache_enabled());
+        assert_eq!(
+            explicit_window.effective_meta_cache_ttl(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            explicit_window.meta_cache_window_exceeds_attr_timeout(),
+            Some((Duration::from_secs(60), Duration::ZERO))
+        );
+
+        let mut zero_window = FuseConf {
+            meta_cache_timeout: Some(DurationUnit::new(0)),
+            ..Default::default()
+        };
+        zero_window.init().unwrap();
+        assert!(!zero_window.effective_meta_cache_enabled());
+        assert!(zero_window
+            .meta_cache_window_exceeds_attr_timeout()
+            .is_none());
+
+        let mut equal_window = FuseConf {
+            meta_cache_timeout: Some(DurationUnit::new(FuseConf::DEFAULT_ATTR_TIMEOUT_MS)),
+            ..Default::default()
+        };
+        equal_window.init().unwrap();
+        assert!(equal_window
+            .meta_cache_window_exceeds_attr_timeout()
+            .is_none());
     }
 
     #[test]
@@ -1412,6 +1582,53 @@ mnt_per_task = 7
             "unexpected error: {}",
             err
         );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn state_dir_unsafe_mode_flags_only_other_writable_dirs_without_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cv_state_mode_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = FuseConf {
+            state_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        for (mode, expected) in [
+            (0o777, Some(0o777)),
+            (0o773, Some(0o773)),
+            (0o1777, None),
+            (0o775, None),
+            (0o755, None),
+            (0o700, None),
+        ] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(conf.state_dir_unsafe_mode(), expected, "mode {:o}", mode);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_dir_unsafe_mode_ignores_missing_dirs_and_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let missing = std::env::temp_dir().join(format!("cv_state_gone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let conf = FuseConf {
+            state_dir: missing.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(conf.state_dir_unsafe_mode(), None);
+
+        let file = std::env::temp_dir().join(format!("cv_state_mode_file_{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let conf = FuseConf {
+            state_dir: file.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(conf.state_dir_unsafe_mode(), None);
         let _ = std::fs::remove_file(&file);
     }
 

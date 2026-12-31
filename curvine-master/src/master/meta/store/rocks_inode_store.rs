@@ -12,24 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modification notice: Runix Lab preserves the configured metadata WAL policy
+// and adds crash recovery regression tests (ported to upstream 967fa115, 2026-12-23).
 use crate::master::meta::inode::InodeView;
 use crate::master::meta::LockMeta;
-use curvine_core_error::CommonResult;
+use crate::master::MetadataCodec;
+use curvine_core_error::{err_box, try_err, CommonResult};
 use curvine_model::{BlockLocation, FileLock, MountInfo};
 use curvine_rocksdb::{DBConf, DBEngine, ReadOptions, RocksIterator, RocksUtils};
 use curvine_rocksdb::{
     DBIteratorWithThreadMode, DBPinnableSlice, Error, WriteBatchWithTransaction, DB,
 };
-use curvine_runtime::common::SerdeUtils as Serde;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 #[cfg(test)]
 thread_local! {
     static LOCATION_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Mount-table scans performed by `mount_roots` on this test thread. The
+    /// cache-exercising tests assert on the count so a refactor back to
+    /// scanning per lookup fails them.
+    static MOUNT_ROOT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Optional pause between the mount-table scan and the cache store, used
+    /// by the race test to interleave a mount mutation with a cold build.
+    static MOUNT_ROOT_SCAN_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub struct RocksInodeStore {
     pub(crate) db: DBEngine,
+    /// Mount roots by `cv_path`. The mount CF is keyed by random `mount_id`, so
+    /// a path lookup would otherwise scan it; the cache is built on first use
+    /// and invalidated by `add_mountpoint`/`remove_mountpoint`, the only
+    /// mutation points.
+    mount_roots: RwLock<Option<Arc<HashSet<String>>>>,
 }
 
 impl RocksInodeStore {
@@ -42,16 +58,27 @@ impl RocksInodeStore {
     pub const PREFIX_MOUNT: u8 = 0x01;
     pub const PREFIX_LOCK: u8 = 0x02;
 
+    /// Allocator high-water mark (single key, no payload after the tag). Written
+    /// at checkpoint time (#2064) so a restore never rebuilds the allocator below
+    /// the historical max inode id, which would reuse already-allocated ids.
+    pub const KEY_LAST_INODE_ID: u8 = 0x04;
+
+    /// Enterprise multi-tenant policy & credential persistence prefix in `CF_COMMON`.
+    /// Key layout: `[PREFIX_TENANT][tenant_id UTF-8 bytes]`.
+    pub const PREFIX_TENANT: u8 = 0x05;
+
     pub fn new(conf: DBConf, format: bool) -> CommonResult<Self> {
         let conf = conf
-            .set_disable_wal(true)
             .add_cf(Self::CF_INODES)
             .add_cf(Self::CF_EDGES)
             .add_cf(Self::CF_BLOCK)
             .add_cf(Self::CF_LOCATION)
             .add_cf(Self::CF_COMMON);
         let db = DBEngine::new(conf, format)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            mount_roots: RwLock::new(None),
+        })
     }
 
     pub fn get_child_ids(
@@ -82,7 +109,7 @@ impl RocksInodeStore {
         let mut vec = Vec::with_capacity(8);
         for item in iter {
             let bytes = item?;
-            let location = Serde::deserialize::<BlockLocation>(&bytes.1)?;
+            let location = MetadataCodec::decode::<BlockLocation>(&bytes.1)?;
             vec.push(location);
         }
 
@@ -130,7 +157,7 @@ impl RocksInodeStore {
                 if !key.starts_with(&prefix) {
                     break;
                 }
-                locations.push(Serde::deserialize::<BlockLocation>(value)?);
+                locations.push(MetadataCodec::decode::<BlockLocation>(value)?);
                 iter.next();
             }
             if iter.status().is_err() {
@@ -168,7 +195,7 @@ impl RocksInodeStore {
             None => Ok(None),
 
             Some(v) => {
-                let inode: InodeView = Serde::deserialize(&v)?;
+                let inode: InodeView = MetadataCodec::decode(&v)?;
                 Ok(Some(inode))
             }
         }
@@ -202,6 +229,30 @@ impl RocksInodeStore {
         self.db.bulk_scan(Self::CF_INODES)
     }
 
+    /// [`Self::bulk_scan_inodes`] over inode ids `[start, end)`; `end = None`
+    /// runs to the last inode.
+    pub fn bulk_scan_inodes_range<'a: 'b, 'b>(
+        &'a self,
+        start: i64,
+        end: Option<i64>,
+    ) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
+        let start = RocksUtils::i64_to_bytes(start);
+        let end = end.map(RocksUtils::i64_to_bytes);
+        self.db
+            .bulk_scan_range(Self::CF_INODES, &start, end.as_ref().map(|e| &e[..]))
+    }
+
+    /// Lowest and highest inode id stored, `None` when there is no inode.
+    pub fn inode_id_bounds(&self) -> CommonResult<Option<(i64, i64)>> {
+        match self.db.key_bounds(Self::CF_INODES)? {
+            None => Ok(None),
+            Some((first, last)) => Ok(Some((
+                RocksUtils::i64_from_bytes(&first)?,
+                RocksUtils::i64_from_bytes(&last)?,
+            ))),
+        }
+    }
+
     /// Bulk-scan the entire `edges` CF with tuned ReadOptions.
     pub fn bulk_scan_edges<'a: 'b, 'b>(&'a self) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
         self.db.bulk_scan(Self::CF_EDGES)
@@ -230,7 +281,7 @@ impl RocksInodeStore {
         let mut vec = Vec::with_capacity(8);
         for item in iter {
             let bytes = item?;
-            let location = Serde::deserialize::<i64>(&bytes.1)?;
+            let location = MetadataCodec::decode::<i64>(&bytes.1)?;
             vec.push(location);
         }
 
@@ -239,13 +290,17 @@ impl RocksInodeStore {
 
     pub fn add_mountpoint(&self, id: u32, entry: &MountInfo) -> CommonResult<()> {
         let key = RocksUtils::u8_u32_to_bytes(Self::PREFIX_MOUNT, id);
-        let value = Serde::serialize(entry)?;
-        self.db.put_cf(Self::CF_COMMON, key, value)
+        let value = MetadataCodec::encode(entry)?;
+        self.db.put_cf(Self::CF_COMMON, key, value)?;
+        self.invalidate_mount_roots();
+        Ok(())
     }
 
     pub fn remove_mountpoint(&self, id: u32) -> CommonResult<()> {
         let key = RocksUtils::u8_u32_to_bytes(Self::PREFIX_MOUNT, id);
-        self.db.delete_cf(Self::CF_COMMON, key)
+        self.db.delete_cf(Self::CF_COMMON, key)?;
+        self.invalidate_mount_roots();
+        Ok(())
     }
 
     pub fn get_mount_info(&self, id: u32) -> CommonResult<Option<MountInfo>> {
@@ -257,7 +312,7 @@ impl RocksInodeStore {
             None => Ok(None),
 
             Some(v) => {
-                let info = MountInfo::decode_persisted(&v)?;
+                let info: MountInfo = MetadataCodec::decode(&v)?;
                 Ok(Some(info))
             }
         }
@@ -268,11 +323,106 @@ impl RocksInodeStore {
         let mut vec = Vec::with_capacity(8);
         for item in iter {
             let bytes = item?;
-            let mnt = MountInfo::decode_persisted(&bytes.1)?;
+            let mnt: MountInfo = MetadataCodec::decode(&bytes.1)?;
             vec.push(mnt);
         }
 
         Ok(vec)
+    }
+
+    pub fn put_tenant_raw(&self, tenant_id: &str, payload: &[u8]) -> CommonResult<()> {
+        let mut key = Vec::with_capacity(1 + tenant_id.len());
+        key.push(Self::PREFIX_TENANT);
+        key.extend_from_slice(tenant_id.as_bytes());
+        self.db.put_cf(Self::CF_COMMON, key, payload)?;
+        Ok(())
+    }
+
+    pub fn get_tenant_raw(&self, tenant_id: &str) -> CommonResult<Option<Vec<u8>>> {
+        let mut key = Vec::with_capacity(1 + tenant_id.len());
+        key.push(Self::PREFIX_TENANT);
+        key.extend_from_slice(tenant_id.as_bytes());
+        let val = self.db.get_cf(Self::CF_COMMON, key)?;
+        Ok(val.map(|v| v.to_vec()))
+    }
+
+    pub fn delete_tenant_raw(&self, tenant_id: &str) -> CommonResult<()> {
+        let mut key = Vec::with_capacity(1 + tenant_id.len());
+        key.push(Self::PREFIX_TENANT);
+        key.extend_from_slice(tenant_id.as_bytes());
+        self.db.delete_cf(Self::CF_COMMON, key)?;
+        Ok(())
+    }
+
+    pub fn list_tenants_raw(&self) -> CommonResult<Vec<(String, Vec<u8>)>> {
+        let iter = self
+            .db
+            .prefix_scan(Self::CF_COMMON, [Self::PREFIX_TENANT])?;
+        let mut vec = Vec::new();
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() <= 1 || k[0] != Self::PREFIX_TENANT {
+                continue;
+            }
+            if let Ok(id) = std::str::from_utf8(&k[1..]) {
+                vec.push((id.to_string(), v.to_vec()));
+            }
+        }
+        Ok(vec)
+    }
+
+    pub fn is_mount_root(&self, path: &str) -> CommonResult<bool> {
+        Ok(self.mount_roots()?.contains(path))
+    }
+
+    fn mount_roots(&self) -> CommonResult<Arc<HashSet<String>>> {
+        let cached = self
+            .mount_roots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(roots) = cached {
+            return Ok(roots);
+        }
+
+        // Build under the same write lock that invalidation takes, and re-check
+        // the cache first: a thread that scanned the table before a mount
+        // mutation must not store its stale set after the mutation cleared the
+        // cache. `is_mount_root` guards deletes, so a stale-false would let a
+        // client delete a mount root. The scan runs once per invalidation, so
+        // serialising it costs nothing.
+        let mut guard = self
+            .mount_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(roots) = guard.as_ref() {
+            return Ok(roots.clone());
+        }
+        let roots = Arc::new(
+            self.get_mount_table()?
+                .into_iter()
+                .map(|info| info.cv_path)
+                .collect::<HashSet<_>>(),
+        );
+        #[cfg(test)]
+        MOUNT_ROOT_SCANS.with(|count| count.set(count.get() + 1));
+        // The test hook runs while the write guard is held: a mount mutation
+        // cannot invalidate or replace the set between the scan and this store.
+        #[cfg(test)]
+        MOUNT_ROOT_SCAN_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+        *guard = Some(roots.clone());
+        Ok(roots)
+    }
+
+    fn invalidate_mount_roots(&self) {
+        *self
+            .mount_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     pub fn get_locks(&self, id: i64) -> CommonResult<LockMeta> {
@@ -280,20 +430,46 @@ impl RocksInodeStore {
         let bytes = self.db.get_cf(Self::CF_COMMON, key)?;
 
         if let Some(bytes) = bytes {
-            let locks: Vec<FileLock> = Serde::deserialize(&bytes)?;
-            Ok(LockMeta::with_vec(locks))
+            Ok(LockMeta::decode_persisted(&bytes)?)
         } else {
             Ok(LockMeta::default())
         }
     }
 
-    pub fn set_locks(&self, id: i64, lock: &[FileLock]) -> CommonResult<()> {
-        let key = RocksUtils::u8_i64_to_bytes(Self::PREFIX_LOCK, id);
-        if lock.is_empty() {
-            self.db.delete_cf(RocksInodeStore::CF_COMMON, key)
-        } else {
-            let value = Serde::serialize(&lock)?;
-            self.db.put_cf(RocksInodeStore::CF_COMMON, key, value)
+    /// Stream every persisted per-inode lock table for ownership-index rebuild.
+    pub fn scan_locks(&self, mut visit: impl FnMut(i64, LockMeta)) -> CommonResult<()> {
+        let start = [Self::PREFIX_LOCK];
+        let end = [Self::PREFIX_LOCK + 1];
+        let iter = self
+            .db
+            .bulk_scan_range(Self::CF_COMMON, &start, Some(&end))?;
+        for item in iter {
+            let (key, value) = try_err!(item);
+            if key.len() < 9 {
+                return err_box!("invalid lock record key length {}", key.len());
+            }
+            let ino = RocksUtils::i64_from_bytes(&key[1..9])?;
+            let meta = LockMeta::decode_persisted(&value)?;
+            visit(ino, meta);
+        }
+        Ok(())
+    }
+
+    /// Persist the inode id allocator high-water mark. Written at checkpoint time
+    /// so it survives restarts where the live tree no longer contains the
+    /// highest-allocated inode (e.g. TTL deletes).
+    pub fn save_last_inode_id(&self, id: i64) -> CommonResult<()> {
+        self.db.put_cf(
+            Self::CF_COMMON,
+            [Self::KEY_LAST_INODE_ID],
+            RocksUtils::i64_to_bytes(id),
+        )
+    }
+
+    pub fn get_last_inode_id(&self) -> CommonResult<Option<i64>> {
+        match self.db.get_cf(Self::CF_COMMON, [Self::KEY_LAST_INODE_ID])? {
+            None => Ok(None),
+            Some(v) => Ok(Some(RocksUtils::i64_from_bytes(&v)?)),
         }
     }
 
@@ -363,19 +539,28 @@ impl<'a> InodeWriteBatch<'a> {
     pub fn add_location(&mut self, id: i64, loc: &BlockLocation) -> CommonResult<()> {
         // store with the key of  (block_id, worker_id)
         let key = RocksUtils::i64_u32_to_bytes(id, loc.worker_id);
-        let value = Serde::serialize(loc)?;
+        let value = MetadataCodec::encode(loc)?;
         self.put_cf(RocksInodeStore::CF_BLOCK, key, value)?;
 
         // store with the key of (worker_id, block_id)
         let key = RocksUtils::u32_i64_to_bytes(loc.worker_id, id);
-        let value = Serde::serialize(&id)?;
+        let value = MetadataCodec::encode(&id)?;
         self.put_cf(RocksInodeStore::CF_LOCATION, key, value)
     }
 
-    // Add an inode.
+    pub fn set_locks(&mut self, id: i64, locks: &[FileLock]) -> CommonResult<()> {
+        let key = RocksUtils::u8_i64_to_bytes(RocksInodeStore::PREFIX_LOCK, id);
+        if locks.is_empty() {
+            self.delete_cf(RocksInodeStore::CF_COMMON, key)
+        } else {
+            let value = MetadataCodec::encode(&locks.to_vec())?;
+            self.put_cf(RocksInodeStore::CF_COMMON, key, value)
+        }
+    }
+
     pub fn write_inode(&mut self, inode: &InodeView) -> CommonResult<()> {
         let key = RocksUtils::i64_to_bytes(inode.id());
-        let value = Serde::serialize(inode)?;
+        let value = MetadataCodec::encode(inode)?;
         self.put_cf(RocksInodeStore::CF_INODES, key, value)
     }
 
@@ -422,6 +607,15 @@ mod tests {
     use curvine_model::StorageType;
     use curvine_rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
     use curvine_runtime::common::Utils;
+
+    fn test_store(name: &str) -> RocksInodeStore {
+        let conf = DBConf::new(Utils::test_sub_dir(format!(
+            "{}-{}",
+            name,
+            Utils::rand_str(8)
+        )));
+        RocksInodeStore::new(conf, true).unwrap()
+    }
 
     #[test]
     fn reused_location_iterator_does_not_expand_corrupt_sst_scope() {
@@ -639,5 +833,241 @@ mod tests {
             assert_eq!(actual[id].len(), 1);
         }
         assert_eq!(skipped, 0, "iterator walked past the requested blocks");
+    }
+
+    fn mount_info(id: u32, cv_path: &str) -> MountInfo {
+        MountInfo {
+            mount_id: id,
+            cv_path: cv_path.to_string(),
+            ufs_path: format!("file:///tmp/mount-{}", id),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_mount_root_tracks_mountpoint_changes() {
+        let store = test_store("mount-roots");
+
+        assert!(!store.is_mount_root("/data/a").unwrap());
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert!(!store.is_mount_root("/data/b").unwrap());
+
+        store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+        assert!(store.is_mount_root("/data/b").unwrap());
+        store.remove_mountpoint(8).unwrap();
+        assert!(!store.is_mount_root("/data/b").unwrap());
+        assert!(store.is_mount_root("/data/a").unwrap());
+    }
+
+    fn mount_root_scans() -> usize {
+        MOUNT_ROOT_SCANS.with(|count| count.get())
+    }
+
+    #[test]
+    fn mount_root_cache_scans_once_until_a_mutation() {
+        let store = test_store("mount-roots-scans");
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+
+        let scans = mount_root_scans();
+        for _ in 0..3 {
+            assert!(store.is_mount_root("/data/a").unwrap());
+        }
+        assert_eq!(
+            mount_root_scans() - scans,
+            1,
+            "three lookups on a warm cache must not rescan the mount table"
+        );
+
+        // The invalidation on a mount mutation must force the next lookup to
+        // see the new set, and the lookup must rebuild exactly once.
+        let scans = mount_root_scans();
+        store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+        assert!(store.is_mount_root("/data/b").unwrap());
+        assert_eq!(
+            mount_root_scans() - scans,
+            1,
+            "the first lookup after a mutation must rebuild the cache once"
+        );
+        let scans = mount_root_scans();
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert_eq!(
+            mount_root_scans() - scans,
+            0,
+            "later lookups must reuse the rebuilt cache"
+        );
+    }
+
+    #[test]
+    fn concurrent_cold_lookups_build_the_mount_root_cache_once() {
+        let store = test_store("mount-roots-cold");
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        // Cold cache for the concurrent calls: the add above already cleared
+        // it, so no lookup before the threads start.
+        let scans_before = mount_root_scans();
+
+        let total = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        let local = MOUNT_ROOT_SCANS.with(|count| count.get());
+                        assert!(store.is_mount_root("/data/a").unwrap());
+                        MOUNT_ROOT_SCANS.with(|count| count.get() - local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .sum::<usize>()
+        });
+
+        assert_eq!(
+            total, 1,
+            "a cold cache must be built once, not once per concurrent reader"
+        );
+        assert_eq!(
+            mount_root_scans() - scans_before,
+            0,
+            "the test thread must reuse the cache the workers built"
+        );
+    }
+
+    #[test]
+    fn a_mount_mutation_cannot_be_published_over_a_cold_build() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let store = test_store("mount-roots-race");
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        let scans_before = mount_root_scans();
+
+        let (scan_reached_tx, scan_reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let store = &store;
+            let lookup = scope.spawn(move || {
+                MOUNT_ROOT_SCAN_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        scan_reached_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }));
+                });
+                let found = store.is_mount_root("/data/a").unwrap();
+                MOUNT_ROOT_SCAN_HOOK.with(|hook| *hook.borrow_mut() = None);
+                found
+            });
+
+            scan_reached_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the cold lookup must reach the scan hook");
+
+            let (mutation_done_tx, mutation_done_rx) = mpsc::channel();
+            let mutation = scope.spawn(move || {
+                store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+                mutation_done_tx.send(()).unwrap();
+            });
+
+            // The lookup has scanned {"/data/a"} and still holds the cache
+            // write lock until it stores that set, so the mutation cannot
+            // finish before the release below. With the scan moved outside the
+            // lock the mutation would finish here and the lookup would then
+            // republish the pre-mutation set over the invalidation.
+            assert!(
+                mutation_done_rx
+                    .recv_timeout(Duration::from_millis(500))
+                    .is_err(),
+                "a mount mutation finished while a cold lookup was mid-build"
+            );
+            release_tx.send(()).unwrap();
+            mutation_done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the mutation must finish once the lookup stores its set");
+            assert!(lookup.join().unwrap(), "the lookup must see /data/a");
+            mutation.join().unwrap();
+        });
+
+        assert!(
+            store.is_mount_root("/data/b").unwrap(),
+            "a lookup after both operations must reflect the new mount table"
+        );
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert_eq!(
+            mount_root_scans() - scans_before,
+            1,
+            "the test thread's lookup must rebuild the invalidated cache once"
+        );
+    }
+
+    #[test]
+    fn metadata_store_preserves_configured_wal_policy() {
+        use curvine_runtime::common::Utils;
+        for disable_wal in [false, true] {
+            let directory = std::env::temp_dir().join(format!(
+                "runix-meta-wal-policy-{}-{}",
+                std::process::id(),
+                Utils::rand_str(12)
+            ));
+            {
+                let conf = DBConf::new(directory.to_str().unwrap()).set_disable_wal(disable_wal);
+                let store = RocksInodeStore::new(conf, false).unwrap();
+                assert_eq!(store.db.conf().disable_wal, disable_wal);
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn metadata_wal_crash_writer() {
+        let Some(directory) = std::env::var_os("RUNIX_METADATA_WAL_CRASH_DIR") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        let conf = DBConf::new(directory.to_str().unwrap()).set_disable_wal(false);
+        let store = RocksInodeStore::new(conf, false).unwrap();
+        store
+            .db
+            .put_cf(
+                RocksInodeStore::CF_COMMON,
+                b"crash-key",
+                b"acknowledged-value",
+            )
+            .unwrap();
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn metadata_wal_recovers_without_destructor_flush() {
+        use curvine_runtime::common::Utils;
+        let directory = std::env::temp_dir().join(format!(
+            "runix-meta-wal-crash-{}-{}",
+            std::process::id(),
+            Utils::rand_str(12)
+        ));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!(
+                "{}::metadata_wal_crash_writer",
+                module_path!().split_once("::").unwrap().1
+            ))
+            .arg("--nocapture")
+            .env("RUNIX_METADATA_WAL_CRASH_DIR", &directory)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        {
+            let conf = DBConf::new(directory.to_str().unwrap()).set_disable_wal(false);
+            let store = RocksInodeStore::new(conf, false).unwrap();
+            assert_eq!(
+                store
+                    .db
+                    .get_cf(RocksInodeStore::CF_COMMON, b"crash-key")
+                    .unwrap(),
+                Some(b"acknowledged-value".to_vec())
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -12,30 +12,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::fs::{FsRetryCache, MasterFilesystem, OperationStatus};
-use crate::master::job::JobHandler;
+// Modification notice: Runix Lab added RPC mount secret redaction controls
+// (GetMountInfo/GetMountTable) and multi-tenant namespace isolation with hard
+// byte/inode quota enforcement, 2026-12-23.
+use crate::master::fs::state::{monotonic_ms, SessionHeartbeat};
+use crate::master::fs::{
+    BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
+    OperationStatus,
+};
+use crate::master::meta::trash::TrashCursor;
+use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
-use crate::master::MountManager;
-use crate::master::{Master, MasterMetrics, RpcContext};
+use crate::master::{
+    check_tenant_glob_pattern, check_tenant_symlink_target, is_within_root, permission_denied,
+    Master, MasterMetrics, MountManager, RpcContext, TenantManager, TenantPolicy,
+};
+use crate::meta::InodeId;
 use curvine_config::ClusterConf;
-use curvine_core_error::err_box;
-use curvine_error::FsError;
-use curvine_error::FsResult;
+use curvine_core_error::{err_box, err_ext};
+use curvine_data_transfer::transfer::EmbeddedTransfer;
+use curvine_error::{ErrorKind, FsError, FsResult};
 use curvine_fs_api::Path;
 use curvine_fs_api::RpcCode;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     CompatibilityMode, CompatibilityPolicy, CompatibilityVerdict, CreateFileOpts, DeleteBlockCmd,
-    DeleteResult, FileBlockDetails, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    HeartbeatStatus, ListOptions, OpenFlags, RenameFlags, WorkerCommand, WorkerInfo,
+    DeleteResult, FileBlockDetails, FileBlocks, FileStatus, FileType, FilesystemInfo, FreeResult,
+    HeartbeatStatus, OpenFlags, RenameFlags, RestoreTrashResult, WorkerCommand, WorkerInfo,
 };
 use curvine_net::net::ConnState;
 use curvine_proto::*;
+use curvine_raft::raft::FollowerReadRefusal;
 use curvine_rpc::handler::MessageHandler;
-use curvine_rpc::message::Message;
+use curvine_rpc::message::{Message, FOLLOWER_READ_SEQ_ID, WORKER_MIRROR_SEQ_ID};
 use curvine_runtime::runtime::{GroupExecutor, Runtime};
 use dashmap::DashMap;
+use prost::Message as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -46,11 +59,13 @@ pub struct MasterHandler {
     pub(crate) metrics: &'static MasterMetrics,
     pub(crate) audit_logging_enabled: bool,
     pub(crate) conn_state: Option<ConnState>,
-    pub(crate) job_handler: JobHandler,
     pub(crate) mount_manager: Arc<MountManager>,
     pub(crate) control_rpc_executor: Arc<GroupExecutor>,
     pub(crate) replication_handler: Option<MasterReplicationHandler>,
     pub(crate) actor_rt: Arc<Runtime>,
+    // In-process transfer service. `Some` when `transfer.mode=embedded`; the
+    // master routes transfer RPC codes here instead of running a second server.
+    embedded_transfer: Option<Arc<EmbeddedTransfer>>,
     // Master's own version + compatibility contract, built once at startup.
     // GetFilesystemInfo backs statfs and is called frequently, so we reuse
     // this instead of recomputing component_version() on every call.
@@ -64,9 +79,172 @@ pub struct MasterHandler {
     // incompatible or legacy peer does not spam identical warnings on every
     // heartbeat or statfs call.
     compat_warned: DashMap<String, CompatibilityVerdict>,
+    redact_mount_secrets_in_rpc: bool,
+    allow_privileged_mount_secrets_in_rpc: bool,
+    tenant_manager: Option<Arc<TenantManager>>,
 }
 
 impl MasterHandler {
+    fn is_follower_read_opt_in(msg: &Message) -> bool {
+        msg.seq_id() == FOLLOWER_READ_SEQ_ID
+    }
+
+    fn is_worker_mirror_opt_in(msg: &Message) -> bool {
+        msg.seq_id() == WORKER_MIRROR_SEQ_ID
+    }
+
+    fn is_worker_mirror_rpc(msg: &Message, code: RpcCode) -> bool {
+        Self::is_worker_mirror_opt_in(msg)
+            && matches!(code, RpcCode::WorkerHeartbeat | RpcCode::WorkerBlockReport)
+    }
+
+    fn active_worker_mirror_rpc_rejected(active: bool, msg: &Message, code: RpcCode) -> bool {
+        active && Self::is_worker_mirror_rpc(msg, code)
+    }
+
+    fn is_follower_read_candidate(code: RpcCode) -> bool {
+        matches!(
+            code,
+            RpcCode::FileStatus
+                | RpcCode::ListStatus
+                | RpcCode::GlobStatus
+                | RpcCode::Exists
+                | RpcCode::GetBlockLocations
+                | RpcCode::ListOptions
+                | RpcCode::GetMountTable
+                | RpcCode::GetMountInfo
+                | RpcCode::GetFilesystemInfo
+                | RpcCode::GetFileBlockDetails
+                | RpcCode::ListTrash
+                | RpcCode::GetCvMetadataSnapshotPage
+                | RpcCode::OpenFile
+        )
+    }
+
+    fn follower_read_denial_reason(
+        enabled: bool,
+        role: curvine_raft::raft::RoleState,
+        marked_follower_read: bool,
+        code: RpcCode,
+        open_file_flags: Option<u32>,
+    ) -> Option<&'static str> {
+        if !enabled {
+            return Some("disabled");
+        }
+        if role != curvine_raft::raft::RoleState::Follower {
+            return Some("not_follower");
+        }
+        if !marked_follower_read {
+            return Some("missing_opt_in");
+        }
+        if code.allows_follower_read(open_file_flags) {
+            None
+        } else if code == RpcCode::OpenFile {
+            Some("open_file_not_read_only")
+        } else {
+            Some("not_allowlisted")
+        }
+    }
+
+    fn follower_read_refusal_label(reason: FollowerReadRefusal) -> &'static str {
+        match reason {
+            FollowerReadRefusal::NotFollower => "not_follower",
+            FollowerReadRefusal::ReplayNotReady => "replay_not_ready",
+            FollowerReadRefusal::NoLeader => "no_leader",
+            FollowerReadRefusal::NoCurrentTermLeaderContact => "no_current_term_contact",
+            FollowerReadRefusal::StaleLeaderContact => "stale_leader_contact",
+            FollowerReadRefusal::LeaderCommitUnknown => "leader_commit_unknown",
+            FollowerReadRefusal::ApplyProgressUnknown => "apply_progress_unknown",
+            FollowerReadRefusal::ApplyStalled => "apply_stalled",
+            FollowerReadRefusal::ReplicationStalled => "replication_stalled",
+            FollowerReadRefusal::CommitLag => "commit_lag",
+        }
+    }
+
+    fn record_follower_read_accepted(metrics: &MasterMetrics, code: RpcCode) {
+        let code_label = format!("{:?}", code);
+        metrics
+            .follower_read_accepted_total
+            .with_label_values(&[&code_label])
+            .inc();
+    }
+
+    fn record_follower_read_refused(metrics: &MasterMetrics, code: RpcCode, reason: &str) {
+        let code_label = format!("{:?}", code);
+        metrics
+            .follower_read_refused_total
+            .with_label_values(&[&code_label, reason])
+            .inc();
+    }
+
+    fn follower_read(&self, ctx: &mut RpcContext<'_>, code: RpcCode) -> FsResult<Message> {
+        match code {
+            RpcCode::OpenFile => self.retry_check_open_file(ctx),
+            RpcCode::FileStatus => self.file_status(ctx),
+            RpcCode::ListStatus => self.list_status(ctx),
+            RpcCode::GlobStatus => self.glob_status(ctx),
+            RpcCode::Exists => self.exists(ctx),
+            RpcCode::GetBlockLocations => self.get_block_locations(ctx),
+            RpcCode::ListOptions => self.list_options(ctx),
+            RpcCode::GetMountTable => self.get_mount_table(ctx),
+            RpcCode::GetMountInfo => self.get_mount_info(ctx),
+            _ => Err(FsError::not_leader(
+                "RPC is not allowlisted for follower reads",
+            )),
+        }
+    }
+
+    fn is_metadata_mutation(ctx: &RpcContext<'_>, code: RpcCode) -> bool {
+        match code {
+            RpcCode::OpenFile => ctx
+                .parse_header::<OpenFileRequest>()
+                .ok()
+                .map(|req| {
+                    let flags = OpenFlags::new(req.flags);
+                    !flags.read_only() || flags.create() || flags.truncate()
+                })
+                .unwrap_or(true),
+
+            RpcCode::Mkdir
+            | RpcCode::CreateFile
+            | RpcCode::CreateFilesBatch
+            | RpcCode::AddBlock
+            | RpcCode::AddBlocksBatch
+            | RpcCode::CompleteFile
+            | RpcCode::CompleteFilesBatch
+            | RpcCode::Delete
+            | RpcCode::Rename
+            | RpcCode::SetAttr
+            | RpcCode::Symlink
+            | RpcCode::Link
+            | RpcCode::ResizeFile
+            | RpcCode::AssignWorker
+            | RpcCode::SetLock
+            | RpcCode::Mount
+            | RpcCode::BindMount
+            | RpcCode::UnMount
+            | RpcCode::RestoreTrash
+            | RpcCode::EmptyTrash
+            | RpcCode::Free
+            | RpcCode::WorkerBlockReport => true,
+
+            _ => false,
+        }
+    }
+
+    fn passive_worker_rpc_allowed(
+        worker_state_enabled: bool,
+        follower_reads_enabled: bool,
+        role: curvine_raft::raft::RoleState,
+        marked_worker_mirror: bool,
+        code: RpcCode,
+    ) -> bool {
+        (worker_state_enabled || follower_reads_enabled)
+            && role == curvine_raft::raft::RoleState::Follower
+            && marked_worker_mirror
+            && matches!(code, RpcCode::WorkerHeartbeat | RpcCode::WorkerBlockReport)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         conf: &ClusterConf,
@@ -74,7 +252,6 @@ impl MasterHandler {
         retry_cache: Option<FsRetryCache>,
         conn_state: Option<ConnState>,
         mount_manager: Arc<MountManager>,
-        job_handler: JobHandler,
         control_rpc_executor: Arc<GroupExecutor>,
         replication_manager: Arc<MasterReplicationManager>,
         actor_rt: Arc<Runtime>,
@@ -97,13 +274,209 @@ impl MasterHandler {
             audit_logging_enabled: conf.master.audit_logging_enabled,
             conn_state,
             mount_manager,
-            job_handler,
             control_rpc_executor,
             replication_handler: Some(MasterReplicationHandler::new(replication_manager)),
             actor_rt,
+            embedded_transfer: None,
             master_compatibility,
             compatibility_policy,
             compat_warned: DashMap::new(),
+            redact_mount_secrets_in_rpc: conf.master.redact_mount_secrets_in_rpc,
+            allow_privileged_mount_secrets_in_rpc: conf
+                .master
+                .allow_privileged_mount_secrets_in_rpc,
+            tenant_manager: None,
+        }
+    }
+
+    pub fn with_tenant_manager(mut self, tenant_manager: Option<Arc<TenantManager>>) -> Self {
+        self.tenant_manager = tenant_manager;
+        self
+    }
+
+    fn caller_tenant_id(&self) -> Option<&str> {
+        let identity = self.conn_state.as_ref()?.auth_identity()?;
+        if identity.role == curvine_net::net::AuthRole::Tenant {
+            // Fail closed: a Tenant identity missing tenant_id still enters the
+            // tenant gate and is rejected as unregistered.
+            Some(identity.tenant_id.as_deref().unwrap_or(""))
+        } else {
+            None
+        }
+    }
+
+    fn active_tenant_context(&self) -> FsResult<Option<(Arc<TenantManager>, TenantPolicy)>> {
+        let Some(tenant_id) = self.caller_tenant_id() else {
+            return Ok(None);
+        };
+        let tm = self
+            .tenant_manager
+            .clone()
+            .ok_or_else(|| permission_denied("tenant isolation manager is not configured"))?;
+        let policy = tm.active_policy(tenant_id)?;
+        Ok(Some((tm, policy)))
+    }
+
+    fn check_tenant_rpc_allowed(&self, code: RpcCode, ctx: &RpcContext<'_>) -> FsResult<()> {
+        let Some((_, policy)) = self.active_tenant_context()? else {
+            return Ok(());
+        };
+        if matches!(
+            code,
+            RpcCode::Mount
+                | RpcCode::BindMount
+                | RpcCode::UnMount
+                | RpcCode::Free
+                | RpcCode::ListTrash
+                | RpcCode::RestoreTrash
+                | RpcCode::EmptyTrash
+                | RpcCode::CreateLeaderSnapshot
+                | RpcCode::WorkerHeartbeat
+                | RpcCode::WorkerBlockReport
+                | RpcCode::ReportBlockReplicationResult
+                | RpcCode::GetCvMetadataSnapshotPage
+        ) || Self::is_transfer_rpc(code)
+        {
+            return Err(permission_denied(format!(
+                "RPC {:?} is forbidden for tenant '{}'",
+                code, policy.tenant_id
+            )));
+        }
+        if policy.read_only && Self::is_metadata_mutation(ctx, code) {
+            return Err(FsError::read_only_msg(format!(
+                "tenant '{}' is read-only",
+                policy.tenant_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn max_tenant_replicas(&self) -> u16 {
+        self.fs.conf.max_replication.clamp(1, 3)
+    }
+
+    fn sanitize_tenant_create_opts(
+        &self,
+        policy: &TenantPolicy,
+        opts: &mut CreateFileOpts,
+    ) -> FsResult<()> {
+        if opts.sync_ufs_meta {
+            return Err(permission_denied(
+                "sync_ufs_meta is forbidden for tenant callers",
+            ));
+        }
+        if opts.ufs_len > 0 {
+            return Err(permission_denied("ufs_len is forbidden for tenant callers"));
+        }
+        let max_replicas = self.max_tenant_replicas();
+        if opts.replicas == 0 || opts.replicas > max_replicas {
+            opts.replicas = max_replicas;
+        }
+        let min_blk = self.fs.conf.min_block_size.max(1);
+        let max_blk = self.fs.conf.max_block_size.max(min_blk);
+        let tenant_upper = (policy.max_bytes.min(max_blk as u64) as i64).max(min_blk);
+        if opts.block_size <= 0 || opts.block_size > tenant_upper {
+            opts.block_size = tenant_upper;
+        } else if opts.block_size < min_blk {
+            opts.block_size = min_blk;
+        }
+        Ok(())
+    }
+
+    fn retry_scope(&self) -> String {
+        match self.caller_tenant_id() {
+            Some(tid) => format!("tenant:{tid}"),
+            None => "privileged".to_string(),
+        }
+    }
+
+    fn file_len_by_path_or_id(&self, path: &str, inode_id: Option<i64>) -> FsResult<u64> {
+        match self.fs.file_status_by_id(path, inode_id) {
+            Ok(s) => Ok(s.len.max(0) as u64),
+            Err(e) if matches!(e.kind(), ErrorKind::FileNotFound) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn file_status_optional(&self, path: &str) -> FsResult<Option<FileStatus>> {
+        match self.fs.file_status(path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if matches!(e.kind(), ErrorKind::FileNotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn effective_commit_len(reported_len: i64, commit_blocks: &[CommitBlockProto]) -> u64 {
+        let sum_blocks = commit_blocks
+            .iter()
+            .map(|b| b.block_len.max(0) as u64)
+            .fold(0u64, u64::saturating_add);
+        (reported_len.max(0) as u64).max(sum_blocks)
+    }
+
+    fn sanitize_mount_info_for_rpc(
+        &self,
+        info: curvine_model::MountInfo,
+    ) -> curvine_model::MountInfo {
+        if !self.redact_mount_secrets_in_rpc {
+            return info;
+        }
+        if self.allow_privileged_mount_secrets_in_rpc
+            && self
+                .conn_state
+                .as_ref()
+                .is_some_and(ConnState::is_privileged)
+        {
+            return info;
+        }
+        info.strip_sensitive_properties()
+    }
+
+    /// Attaches the embedded transfer service so transfer RPCs are served by
+    /// this master. Kept as a builder to avoid changing the existing
+    /// `MasterHandler::new` signature used by tests and other callers.
+    pub fn with_embedded_transfer(mut self, transfer: Option<Arc<EmbeddedTransfer>>) -> Self {
+        self.embedded_transfer = transfer;
+        self
+    }
+
+    fn is_transfer_rpc(code: RpcCode) -> bool {
+        matches!(
+            code,
+            RpcCode::SubmitTransfer
+                | RpcCode::GetTransferStatus
+                | RpcCode::CancelTransfer
+                | RpcCode::ReportTransferTask
+                | RpcCode::WatchTransfer
+                | RpcCode::ListTransfers
+                | RpcCode::ListTransferTenants
+                | RpcCode::RetryTransfer
+                | RpcCode::SubmitLoadHints
+        )
+    }
+
+    fn handle_transfer(&self, msg: &Message) -> FsResult<Message> {
+        match &self.embedded_transfer {
+            Some(transfer) => {
+                // Same write gate as metadata mutations: a leader that has not
+                // applied an entry of its own term is still replaying the
+                // inherited journal tail, so a job admitted (and later planned)
+                // here would be planned against a partial namespace. The gate
+                // is checked for every transfer RPC, not just SubmitTransfer,
+                // because the in-memory store belongs to this process's
+                // rollout of the transfer service only.
+                if !self.fs.master_monitor.is_serving() {
+                    return Err(FsError::not_leader(format!(
+                        "master is not serving transfer RPCs: term={}, applied_term={} (not the leader, or still replaying the inherited journal tail)",
+                        self.fs.master_monitor.term(),
+                        self.fs.master_monitor.applied_term()
+                    )));
+                }
+                transfer.handler().handle(msg)
+            }
+            None => Err(FsError::common(
+                "transfer RPC is not served by this master; configure transfer.endpoints for a standalone transfer service",
+            )),
         }
     }
 
@@ -130,12 +503,58 @@ impl MasterHandler {
         }
     }
 
+    fn check_is_retry_scoped(
+        &self,
+        code: RpcCode,
+        req_id: i64,
+        sub_index: usize,
+    ) -> FsResult<bool> {
+        if let Some(ref c) = self.retry_cache {
+            let scope = self.retry_scope();
+            c.check_is_retry_scoped(&scope, code as i8, req_id, sub_index)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn set_req_cache_scoped<T>(
+        &self,
+        code: RpcCode,
+        req_id: i64,
+        sub_index: usize,
+        res: FsResult<T>,
+    ) -> FsResult<T> {
+        if let Some(ref c) = self.retry_cache {
+            let scope = self.retry_scope();
+            c.set_status_scoped(&scope, code as i8, req_id, sub_index, res.is_ok());
+        }
+        res
+    }
+
     pub fn mkdir(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: MkdirRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
         let opts = ProtoUtils::mkdir_opts_from_pb(header.opts);
-        let status = self.fs.mkdir_with_opts(&header.path, opts)?;
+        let status = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let missing =
+                tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?;
+            tm.check_inodes_locked(&policy.tenant_id, missing)?;
+            let status = self.fs.mkdir_with_opts(&norm, opts)?;
+            tm.apply_usage_delta_locked(&policy.tenant_id, 0, missing as i128);
+            status
+        } else {
+            self.fs.mkdir_with_opts(&header.path, opts)?
+        };
         let rep_header = MkdirResponse {
             status: ProtoUtils::file_status_to_pb(status),
             ..Default::default()
@@ -146,32 +565,104 @@ impl MasterHandler {
     fn create_file0(
         &self,
         req_id: i64,
+        sub_index: usize,
         path: String,
         opts: CreateFileOpts,
         flags: OpenFlags,
-    ) -> FsResult<FileStatus> {
-        if self.check_is_retry(req_id)? {
+    ) -> FsResult<(FileStatus, bool)> {
+        if self.check_is_retry_scoped(RpcCode::CreateFile, req_id, sub_index)? {
             // HDFS retries return the results of the last calculation
             // Alluxio Retry will re-query the status.
             // The same solution as alluxio is adopted here. In fact, the hdfs solution is better, but rust requires an additional memory copy to achieve it.
             // Re-querying the file status may cause the request to be unidempotent.
-            return self.fs.file_status(&path);
+            return Ok((self.fs.file_status(&path)?, true));
         }
 
         let res = self.fs.create_with_opts(&path, opts, flags);
-        self.set_req_cache(req_id, res)
+        let status = self.set_req_cache_scoped(RpcCode::CreateFile, req_id, sub_index, res)?;
+        Ok((status, false))
     }
 
     pub fn retry_check_create_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: CreateFileRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::create_opts_from_pb(header.opts);
+        let mut opts = ProtoUtils::create_opts_from_pb(header.opts);
         let flags = OpenFlags::new(header.flags);
-        let status = self.create_file0(ctx.msg.req_id(), header.path, opts, flags)?;
+        let path = header.path;
+        let first_block_client = header.first_block_client;
+        let (status, first_block) = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &path, false)?;
+            self.sanitize_tenant_create_opts(&policy, &mut opts)?;
+            let block_size = opts.block_size as u64;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let existing = self.file_status_optional(&norm)?;
+            let missing = if existing.is_some() {
+                0
+            } else {
+                tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+            };
+            tm.check_inodes_locked(&policy.tenant_id, missing)?;
+            let (status, replayed) =
+                self.create_file0(ctx.msg.req_id(), 0, norm.clone(), opts, flags)?;
+            if !replayed {
+                if let Some(old) = &existing {
+                    tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old.id);
+                }
+                let bytes_delta = match existing {
+                    Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
+                    None => status.len.max(0) as i128,
+                };
+                tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+            }
+            let first_block = if !replayed
+                && status.len == 0
+                && tm
+                    .check_bytes_locked(&policy.tenant_id, 0, true, &[])
+                    .is_ok()
+            {
+                if let Some(client) = first_block_client {
+                    self.fs
+                        .alloc_first_block(
+                            &norm,
+                            status.id,
+                            ProtoUtils::client_address_from_pb(client),
+                        )
+                        .and_then(|blk| {
+                            tm.reserve_block_locked(&policy.tenant_id, blk.block.id, block_size)
+                                .ok()
+                                .map(|_| blk)
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (status, first_block)
+        } else {
+            let (status, _) = self.create_file0(ctx.msg.req_id(), 0, path.clone(), opts, flags)?;
+            let first_block = match first_block_client {
+                Some(client) if status.len == 0 => self.fs.alloc_first_block(
+                    &path,
+                    status.id,
+                    ProtoUtils::client_address_from_pb(client),
+                ),
+                _ => None,
+            };
+            (status, first_block)
+        };
 
         let rep_header = CreateFileResponse {
             file_status: ProtoUtils::file_status_to_pb(status),
+            first_block: first_block.map(ProtoUtils::located_block_to_pb),
         };
         ctx.response(rep_header)
     }
@@ -179,15 +670,96 @@ impl MasterHandler {
     pub fn retry_check_open_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: OpenFileRequest = ctx.parse_header()?;
 
-        let opts = ProtoUtils::create_opts_from_pb(header.opts);
+        let mut opts = ProtoUtils::create_opts_from_pb(header.opts);
         let flags = OpenFlags::new(header.flags);
         let audit_path = format!("{}:{}", flags.access_mark(), header.path);
         ctx.set_audit(Some(audit_path), None);
 
-        let file_blocks = self.open_file0(ctx.msg.req_id(), header.path, opts, flags)?;
+        let path = header.path;
+        let first_block_client = header.first_block_client;
+        let is_mutating = !flags.read_only() || flags.create() || flags.truncate();
+        let (file_blocks, first_block) = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &path, false)?;
+            if !is_mutating {
+                let (blocks, _) = self.open_file0(ctx.msg.req_id(), norm, opts, flags)?;
+                (blocks, None)
+            } else {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                self.sanitize_tenant_create_opts(&policy, &mut opts)?;
+                let block_size = opts.block_size as u64;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                let existing = self.file_status_optional(&norm)?;
+                let missing = if existing.is_some() || !flags.create() {
+                    0
+                } else {
+                    tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+                };
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                let (blocks, replayed) =
+                    self.open_file0(ctx.msg.req_id(), norm.clone(), opts, flags)?;
+                if !replayed {
+                    if let Some(old) = &existing {
+                        if flags.truncate() {
+                            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old.id);
+                        }
+                    }
+                    let bytes_delta = match existing {
+                        Some(old) => blocks.status.len.max(0) as i128 - old.len.max(0) as i128,
+                        None => blocks.status.len.max(0) as i128,
+                    };
+                    tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                }
+                let wants_first_block = !replayed
+                    && !flags.read_only()
+                    && (flags.create() || flags.truncate())
+                    && blocks.status.len == 0
+                    && blocks.block_locs.is_empty()
+                    && tm
+                        .check_bytes_locked(&policy.tenant_id, 0, true, &[])
+                        .is_ok();
+                let first_block = match first_block_client {
+                    Some(client) if wants_first_block => self
+                        .fs
+                        .alloc_first_block(
+                            &norm,
+                            blocks.status.id,
+                            ProtoUtils::client_address_from_pb(client),
+                        )
+                        .and_then(|blk| {
+                            tm.reserve_block_locked(&policy.tenant_id, blk.block.id, block_size)
+                                .ok()
+                                .map(|_| blk)
+                        }),
+                    _ => None,
+                };
+                (blocks, first_block)
+            }
+        } else {
+            let (blocks, _) = self.open_file0(ctx.msg.req_id(), path.clone(), opts, flags)?;
+            let wants_first_block = !flags.read_only()
+                && (flags.create() || flags.truncate())
+                && blocks.status.len == 0
+                && blocks.block_locs.is_empty();
+            let first_block = match first_block_client {
+                Some(client) if wants_first_block => self.fs.alloc_first_block(
+                    &path,
+                    blocks.status.id,
+                    ProtoUtils::client_address_from_pb(client),
+                ),
+                _ => None,
+            };
+            (blocks, first_block)
+        };
 
         let rep_header = OpenFileResponse {
             file_blocks: ProtoUtils::file_blocks_to_pb(file_blocks),
+            first_block: first_block.map(ProtoUtils::located_block_to_pb),
         };
         ctx.response(rep_header)
     }
@@ -198,26 +770,43 @@ impl MasterHandler {
         path: String,
         opts: CreateFileOpts,
         flags: OpenFlags,
-    ) -> FsResult<FileBlocks> {
+    ) -> FsResult<(FileBlocks, bool)> {
         if flags.read_only() {
-            return self.fs.get_block_locations(&path);
+            return Ok((self.get_block_locations_for_read(&path)?, false));
         }
 
-        if self.check_is_retry(req_id)? {
-            return self.fs.get_block_locations(&path);
+        if self.check_is_retry_scoped(RpcCode::OpenFile, req_id, 0)? {
+            return Ok((self.fs.get_block_locations(&path)?, true));
         }
 
         let res = self.fs.open_file(path, opts, flags);
-        self.set_req_cache(req_id, res)
+        let blocks = self.set_req_cache_scoped(RpcCode::OpenFile, req_id, 0, res)?;
+        Ok((blocks, false))
+    }
+
+    fn get_block_locations_for_read(&self, path: &str) -> FsResult<FileBlocks> {
+        if self.fs.master_monitor.is_active() {
+            return self.fs.get_block_locations(path);
+        }
+
+        self.fs
+            .follower_get_block_locations_if_ready(path)?
+            .ok_or_else(|| FsError::not_leader("Follower block locations are not ready"))
     }
 
     pub fn file_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: GetFileStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let status = self
-            .fs
-            .file_status_by_id(header.path.as_str(), header.inode_id)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?;
+            tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
+            norm
+        } else {
+            header.path
+        };
+
+        let status = self.fs.file_status_by_id(path.as_str(), header.inode_id)?;
         let rep_header = GetFileStatusResponse {
             status: ProtoUtils::file_status_to_pb(status),
         };
@@ -229,41 +818,246 @@ impl MasterHandler {
         let header: ExistsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let exists = self.fs.exists(&header.path)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?
+        } else {
+            header.path
+        };
+
+        let exists = self.fs.exists(&path)?;
         let rep_header = ExistsResponse { exists };
         ctx.response(rep_header)
     }
 
-    pub fn delete0(&self, req_id: i64, header: DeleteRequest) -> FsResult<DeleteResult> {
-        if self.check_is_retry(req_id)? {
-            return Ok(DeleteResult::default());
+    pub fn delete0(&self, req_id: i64, header: DeleteRequest) -> FsResult<(DeleteResult, bool)> {
+        if self.check_is_retry_scoped(RpcCode::Delete, req_id, 0)? {
+            return Ok((DeleteResult::default(), true));
         }
 
         let path = Path::from_str(&header.path)?;
-        if let Some(info) = self.mount_manager.get_mount_info(&path)? {
+        let mount_info = self.mount_manager.get_mount_info(&path)?;
+        if let Some(info) = &mount_info {
             if path.path() == info.cv_path {
                 return err_box!("cannot delete mount point root: {}", info.cv_path);
             }
         }
 
-        let res = self.fs.delete(&header.path, header.recursive);
-        self.set_req_cache(req_id, res)
+        // Mounted deletes are UFS-first on the client, so the backing object is
+        // already gone when this runs and a trash entry could never be restored.
+        // Keep mounted deletes permanent until trash supports UFS routing; an
+        // explicit client request to skip the trash is honoured either way.
+        // Mounted deletes are also never staged for a bounded purge, because the
+        // staging rename would be replayed against the UFS.
+        let mode = if mount_info.is_some() {
+            DeleteMode::Mounted
+        } else if header.skip_trash() {
+            DeleteMode::SkipTrash
+        } else if header.async_delete() {
+            DeleteMode::AsyncPurge
+        } else {
+            DeleteMode::Default
+        };
+        // The dispatch gate admits a delete only while serving, but an election
+        // can land between that check and this write lock, so the delete re-checks
+        // serving readiness under the lock. A refusal mutates nothing and must
+        // not be cached as a success, mirroring how an empty-trash sweep that
+        // stops early fails retryably.
+        let res = match self
+            .fs
+            .delete_with_mode_if_active(&header.path, header.recursive, mode)?
+        {
+            Some(res) => Ok(res),
+            None => Err(FsError::not_leader(
+                "delete lost serving readiness before the namespace mutation",
+            )),
+        };
+        let out = self.set_req_cache_scoped(RpcCode::Delete, req_id, 0, res)?;
+        Ok((out, false))
     }
 
     pub fn retry_check_delete(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: DeleteRequest = ctx.parse_header()?;
+        let mut header: DeleteRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let res = self.delete0(ctx.msg.req_id(), header)?;
+        let res = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
+            header.path = norm.clone();
+            // Tenant deletes always purge synchronously and directly rather
+            // than entering /.Trash or /.Trash/.pending, guaranteeing immediate
+            // and exact quota reclaim.
+            header.skip_trash = Some(true);
+            header.async_delete = Some(false);
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let before_status = self.file_status_optional(&norm)?;
+            let deleted_delta = TenantManager::compute_deleted_subtree_delta(&self.fs, &norm)?;
+            let (res, replayed) = self.delete0(ctx.msg.req_id(), header)?;
+            // Only reclaim quota immediately when the delete actually purged
+            // synchronously (`!res.purge_pending`). Staged recursive purges
+            // remain accounted until reconciliation observes them gone.
+            if !replayed && !res.purge_pending {
+                if let Some(before) = &before_status {
+                    if before.is_dir {
+                        tm.reconcile_tenant_orphaned_grants_locked(&policy.tenant_id);
+                    } else {
+                        tm.reconcile_inode_block_grants_locked(&policy.tenant_id, before.id);
+                    }
+                }
+                match deleted_delta {
+                    Some((bytes, inodes)) => {
+                        tm.apply_usage_delta_locked(
+                            &policy.tenant_id,
+                            -(bytes as i128),
+                            -(inodes as i128),
+                        );
+                    }
+                    None => {
+                        let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+                    }
+                }
+            }
+            res
+        } else {
+            self.delete0(ctx.msg.req_id(), header)?.0
+        };
+        let trashed = res.trashed;
+        let purge_pending = res.purge_pending;
         let rep_header = DeleteResponse {
             res: Some(ProtoUtils::delete_res_to_pb(res)),
+            trashed: Some(trashed),
+            purge_pending: Some(purge_pending),
         };
         ctx.response(rep_header)
     }
 
+    pub fn list_trash(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: ListTrashRequest = ctx.parse_header()?;
+        let cursor = header
+            .page_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .map(parse_trash_page_token)
+            .transpose()?;
+        let page_size = header
+            .page_size()
+            .clamp(LIST_TRASH_MIN_PAGE_SIZE, LIST_TRASH_MAX_PAGE_SIZE)
+            as usize;
+        let listing = self.fs.list_trash_page(cursor.as_ref(), page_size)?;
+        let (entries, next_page_token) = encode_trash_page(listing, LIST_TRASH_MAX_ENCODED_BYTES);
+        ctx.response(ListTrashResponse {
+            entries,
+            next_page_token,
+        })
+    }
+
+    pub fn restore_trash0(
+        &self,
+        req_id: i64,
+        header: RestoreTrashRequest,
+    ) -> FsResult<RestoreTrashResult> {
+        if self.check_is_retry_scoped(RpcCode::RestoreTrash, req_id, 0)? {
+            // The original attempt already moved the entry and the retry cache
+            // only records the operation status, so neither the effective
+            // destination nor the restored status can be rebuilt.
+            return Ok(RestoreTrashResult {
+                dst: header.dst.clone(),
+                status: None,
+            });
+        }
+
+        // Resolve the destination before mutating anything: mounted
+        // destination checks need the effective path even when the client
+        // relies on the recorded origin.
+        let dst = self.fs.restore_dst(&header.path, header.dst.as_deref())?;
+        self.check_restore_dst_mount(&dst)?;
+
+        let restored =
+            self.fs
+                .restore_trash(&header.path, header.dst.as_deref(), header.overwrite())?;
+        let res = RestoreTrashResult {
+            dst: Some(restored.dst),
+            status: Some(restored.status),
+        };
+        self.set_req_cache_scoped(RpcCode::RestoreTrash, req_id, 0, Ok(res))
+    }
+
+    // Cache-mode reads validate against UFS and never consult the CV namespace,
+    // so restoring a CV-only entry there would leave it invisible. fs-mode reads
+    // fall back to the CV blocks, so they remain valid.
+    fn check_restore_dst_mount(&self, dst: &str) -> FsResult<()> {
+        let path = Path::from_str(dst)?;
+        let Some(info) = self.mount_manager.get_mount_info(&path)? else {
+            return Ok(());
+        };
+
+        if path.path() == info.cv_path {
+            return err_box!(
+                "cannot restore trash onto mount point root: {}",
+                info.cv_path
+            );
+        }
+        if info.is_cache_mode() {
+            return err_ext!(FsError::unsupported(format!(
+                "restore trash into cache_mode mount: {}",
+                dst
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub fn retry_check_restore_trash(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: RestoreTrashRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), header.dst.clone());
+
+        let res = self.restore_trash0(ctx.msg.req_id(), header)?;
+        ctx.response(ProtoUtils::restore_trash_res_to_pb(res))
+    }
+
+    pub fn empty_trash0(&self, req_id: i64, wait: bool) -> FsResult<(u64, DeleteResult)> {
+        if self.check_is_retry_scoped(RpcCode::EmptyTrash, req_id, 0)? {
+            return Ok((0, DeleteResult::default()));
+        }
+
+        // Both modes stage the entries; only the wait mode blocks for the
+        // reclamation, and both go through the same bounded purger.
+        let res = self.fs.empty_trash0(wait).map(|(accepted, res)| {
+            let res = if wait { res } else { DeleteResult::default() };
+            (accepted, res)
+        });
+        self.set_req_cache_scoped(RpcCode::EmptyTrash, req_id, 0, res)
+    }
+
+    pub fn retry_check_empty_trash(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: EmptyTrashRequest = ctx.parse_header()?;
+
+        let (accepted, res) = self.empty_trash0(ctx.msg.req_id(), header.wait())?;
+        ctx.response(EmptyTrashResponse {
+            res: ProtoUtils::delete_res_to_pb(res),
+            accepted: Some(accepted),
+        })
+    }
+
     pub fn retry_check_free(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: FreeRequest = ctx.parse_header()?;
+        let mut header: FreeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
+
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            header.path =
+                tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
+        }
 
         let res = self.free0(ctx.msg.req_id(), header)?;
         ctx.response(FreeResponse {
@@ -272,28 +1066,90 @@ impl MasterHandler {
     }
 
     pub fn free0(&self, req_id: i64, header: FreeRequest) -> FsResult<FreeResult> {
-        if self.check_is_retry(req_id)? {
+        if self.check_is_retry_scoped(RpcCode::Free, req_id, 0)? {
             return Ok(FreeResult::default());
         }
 
         let res = self.fs.free(&header.path, header.recursive);
-        self.set_req_cache(req_id, res)
+        self.set_req_cache_scoped(RpcCode::Free, req_id, 0, res)
     }
 
-    pub fn rename0(&self, req_id: i64, header: RenameRequest) -> FsResult<bool> {
-        if self.check_is_retry(req_id)? {
-            return Ok(true);
+    pub fn rename0(&self, req_id: i64, header: RenameRequest) -> FsResult<(bool, bool)> {
+        if self.check_is_retry_scoped(RpcCode::Rename, req_id, 0)? {
+            return Ok((true, true));
         }
-        let flags = RenameFlags::new(header.flags);
-        let res = self.fs.rename(&header.src, &header.dst, flags);
-        self.set_req_cache(req_id, res)
+        let res = (|| {
+            let flags = RenameFlags::new(header.flags);
+            // Trash/restore moves carry master-internal semantics (they rewrite
+            // the internal xattrs). Reject forged client requests instead of
+            // silently masking the bits.
+            if flags.intersects(RenameFlags::internal_mask()) {
+                return err_ext!(FsError::invalid_argument(
+                    "rename flags contain a master-internal bit"
+                ));
+            }
+            self.fs.rename(&header.src, &header.dst, flags)
+        })();
+        let ok = self.set_req_cache_scoped(RpcCode::Rename, req_id, 0, res)?;
+        Ok((ok, false))
     }
 
     pub fn retry_check_rename(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: RenameRequest = ctx.parse_header()?;
+        let mut header: RenameRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.src.to_string()), Some(header.dst.to_string()));
 
-        let result = self.rename0(ctx.msg.req_id(), header)?;
+        let result = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            header.src = tm.check_resolved_within_root(&policy.root_prefix, &header.src, false)?;
+            header.dst = tm.check_resolved_within_root(&policy.root_prefix, &header.dst, false)?;
+            let flags = RenameFlags::new(header.flags);
+            let is_exchange = flags.exchange_mode();
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let src_before = self.file_status_optional(&header.src)?;
+            let dst_before = self.file_status_optional(&header.dst)?;
+            let is_same_inode = match (&src_before, &dst_before) {
+                (Some(src), Some(dst)) => src.id == dst.id,
+                _ => false,
+            };
+            // `RENAME_EXCHANGE` swaps two existing entries without deleting either,
+            // and renaming two hard links of the same inode is a POSIX no-op; neither
+            // changes quota usage or releases uncommitted block grants.
+            let dst_delta = if !is_exchange && !is_same_inode && dst_before.is_some() {
+                TenantManager::compute_deleted_subtree_delta(&self.fs, &header.dst)?
+            } else {
+                Some((0, 0))
+            };
+            let (result, replayed) = self.rename0(ctx.msg.req_id(), header)?;
+            if result && !replayed && !is_exchange && !is_same_inode {
+                if let Some(old_dst) = dst_before {
+                    // Reconcile against authoritative FsDir: releases grants only
+                    // if `old_dst` was actually removed (never when another hard
+                    // link keeps the inode alive).
+                    tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old_dst.id);
+                    match dst_delta {
+                        Some((bytes, inodes)) => {
+                            tm.apply_usage_delta_locked(
+                                &policy.tenant_id,
+                                -(bytes as i128),
+                                -(inodes as i128),
+                            );
+                        }
+                        None => {
+                            let _ = tm.reconcile_locked(&policy.tenant_id, &policy.root_prefix)?;
+                        }
+                    }
+                }
+            }
+            result
+        } else {
+            self.rename0(ctx.msg.req_id(), header)?.0
+        };
         let rep_header = RenameResponse { result };
         ctx.response(rep_header)
     }
@@ -302,7 +1158,13 @@ impl MasterHandler {
         let header: ListStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let list = Self::process_list_status(self.fs.clone(), header.path)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?
+        } else {
+            header.path
+        };
+
+        let list = Self::process_list_status(self.fs.clone(), path)?;
         let res = list
             .into_iter()
             .map(ProtoUtils::file_status_to_pb)
@@ -316,36 +1178,124 @@ impl MasterHandler {
         fs.list_status(&path)
     }
 
+    pub fn glob_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: GlobStatusRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let tenant_root = if let Some((_, policy)) = self.active_tenant_context()? {
+            check_tenant_glob_pattern(&policy.root_prefix, &header.path)?;
+            Some(policy.root_prefix)
+        } else {
+            None
+        };
+
+        let list = if header.entries_only.unwrap_or(false) {
+            self.fs.glob_entries(&header.path)?
+        } else {
+            self.fs.glob_status(&header.path)?
+        };
+        let res = list
+            .into_iter()
+            .filter(|status| {
+                tenant_root
+                    .as_deref()
+                    .map(|root| is_within_root(root, &status.path))
+                    .unwrap_or(true)
+            })
+            .map(ProtoUtils::file_status_to_pb)
+            .collect();
+
+        let rep_header = ListStatusResponse { statuses: res };
+        ctx.response(rep_header)
+    }
+
     // The add block internally determines whether it is a retry request.
     pub fn add_block(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: AddBlockRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let path = req.path;
-        let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
-        let commit_blocks = req
-            .commit_blocks
-            .into_iter()
-            .map(ProtoUtils::commit_block_from_pb)
-            .collect();
+        let located_block = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let file_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+            let target_inode_id = file_status.id;
+            let old_len = file_status.len.max(0) as u64;
+            let file_block_size = file_status.block_size.max(1) as u64;
+            let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
+            let delta = proposed_len.saturating_sub(old_len);
+            // Only count blocks that genuinely belong to this inode and carry
+            // non-zero committed length; NEVER treat `last_block` as committed.
+            let committing_ids: Vec<i64> = req
+                .commit_blocks
+                .iter()
+                .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                .map(|b| b.block_id)
+                .collect();
+            tm.check_add_block_headroom_locked(&policy.tenant_id, delta, &committing_ids)?;
 
-        let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-        let located_block = self.fs.add_block(
-            path,
-            req.inode_id,
-            client_addr,
-            commit_blocks,
-            req.exclude_workers,
-            req.file_len,
-            last_block,
-        )?;
+            let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+            let commit_blocks = req
+                .commit_blocks
+                .into_iter()
+                .map(ProtoUtils::commit_block_from_pb)
+                .collect();
+            let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+            let block = self.fs.add_block(
+                norm.clone(),
+                req.inode_id,
+                client_addr,
+                commit_blocks,
+                req.exclude_workers,
+                req.file_len,
+                last_block,
+            )?;
+            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
+            let new_len = self
+                .file_len_by_path_or_id(&norm, req.inode_id)?
+                .max(proposed_len);
+            if new_len != old_len {
+                tm.apply_usage_delta_locked(
+                    &policy.tenant_id,
+                    new_len as i128 - old_len as i128,
+                    0,
+                );
+            }
+            tm.reserve_block_locked(&policy.tenant_id, block.block.id, file_block_size)?;
+            block
+        } else {
+            let path = req.path;
+            let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+            let commit_blocks = req
+                .commit_blocks
+                .into_iter()
+                .map(ProtoUtils::commit_block_from_pb)
+                .collect();
+            let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+            self.fs.add_block(
+                path,
+                req.inode_id,
+                client_addr,
+                commit_blocks,
+                req.exclude_workers,
+                req.file_len,
+                last_block,
+            )?
+        };
         let rep_header = ProtoUtils::located_block_to_pb(located_block);
         ctx.response(rep_header)
     }
 
     // Complete_file internally determines whether it is a retry request.
     pub fn complete_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let req: CompleteFileRequest = ctx.parse_header()?;
+        let mut req: CompleteFileRequest = ctx.parse_header()?;
 
         let audit_path = if req.only_flush {
             format!("flush:{}", req.path)
@@ -355,7 +1305,53 @@ impl MasterHandler {
         ctx.set_audit(Some(audit_path), None);
 
         let return_file_blocks = req.return_file_blocks.unwrap_or(true);
-        let file_blocks = self.complete_file0(req, return_file_blocks)?;
+        let file_blocks = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+            req.path = norm.clone();
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let old_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+            let old_len = old_status.len.max(0) as u64;
+            let target_inode_id = old_status.id;
+            let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
+            let committing_ids: Vec<i64> = req
+                .commit_blocks
+                .iter()
+                .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                .map(|b| b.block_id)
+                .collect();
+            if proposed_len > old_len {
+                tm.check_bytes_locked(
+                    &policy.tenant_id,
+                    proposed_len - old_len,
+                    false,
+                    &committing_ids,
+                )?;
+            }
+            let inode_id = req.inode_id;
+            let blocks = self.complete_file0(req, return_file_blocks)?;
+            // Reconcile against authoritative FsDir blocks so any lingering
+            // uncommitted `len == 0` block retains its grant and reservation.
+            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
+            let final_len = self.file_len_by_path_or_id(&norm, inode_id)?;
+            if final_len != old_len {
+                tm.apply_usage_delta_locked(
+                    &policy.tenant_id,
+                    final_len as i128 - old_len as i128,
+                    0,
+                );
+            }
+            blocks
+        } else {
+            self.complete_file0(req, return_file_blocks)?
+        };
         let rep_header = CompleteFileResponse {
             result: true,
             file_blocks: file_blocks.map(ProtoUtils::file_blocks_to_pb),
@@ -373,40 +1369,78 @@ impl MasterHandler {
             .into_iter()
             .map(ProtoUtils::commit_block_from_pb)
             .collect();
-        if req.only_flush && !return_file_blocks {
-            self.fs.flush_file(
-                req.path,
-                req.inode_id,
-                req.len,
-                commit_blocks,
-                req.client_name,
-            )?;
-            Ok(None)
+        // `return_file_blocks` only matters for flush; a close never returns them.
+        let set_attr_opts = if req.only_flush && !return_file_blocks {
+            None
         } else {
-            self.fs.complete_file(
-                req.path,
-                req.inode_id,
-                req.len,
-                commit_blocks,
-                req.client_name,
-                req.only_flush,
-                req.set_attr_opts.map(ProtoUtils::set_attr_opts_from_pb),
-            )
-        }
+            req.set_attr_opts.map(ProtoUtils::set_attr_opts_from_pb)
+        };
+        self.fs.complete_file_with_opts(
+            req.path,
+            req.inode_id,
+            req.len,
+            commit_blocks,
+            req.client_name,
+            CompleteFileOptions {
+                only_flush: req.only_flush,
+                return_file_blocks,
+                set_attr_opts,
+                release_block_id: req.release_block_id,
+            },
+            self.replication_handler.as_ref(),
+        )
     }
 
     pub fn create_files_batch(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: CreateFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for (index, req) in header.requests.into_iter().enumerate() {
-            let opts = ProtoUtils::create_opts_from_pb(req.opts);
-            let flags = OpenFlags::new(req.flags);
-
-            // Generate unique req_id for each file in batch
-            let unique_req_id = ctx.msg.req_id() + index as i64;
-            let status = self.create_file0(unique_req_id, req.path, opts, flags)?;
-            results.push(status);
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let mut normalized = Vec::with_capacity(header.requests.len());
+            for req in header.requests {
+                let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
+                let mut opts = ProtoUtils::create_opts_from_pb(req.opts);
+                self.sanitize_tenant_create_opts(&policy, &mut opts)?;
+                normalized.push((norm, opts, OpenFlags::new(req.flags)));
+            }
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            for (index, (norm, opts, flags)) in normalized.into_iter().enumerate() {
+                let existing = self.file_status_optional(&norm)?;
+                let missing = if existing.is_some() {
+                    0
+                } else {
+                    tm.count_missing_inodes(&policy.root_prefix, &norm, opts.create_parent)?
+                };
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                let (status, replayed) =
+                    self.create_file0(ctx.msg.req_id(), index, norm, opts, flags)?;
+                if !replayed {
+                    if let Some(old) = &existing {
+                        tm.reconcile_inode_block_grants_locked(&policy.tenant_id, old.id);
+                    }
+                    let bytes_delta = match existing {
+                        Some(old) => status.len.max(0) as i128 - old.len.max(0) as i128,
+                        None => status.len.max(0) as i128,
+                    };
+                    tm.apply_usage_delta_locked(&policy.tenant_id, bytes_delta, missing as i128);
+                }
+                results.push(status);
+            }
+        } else {
+            for (index, req) in header.requests.into_iter().enumerate() {
+                let opts = ProtoUtils::create_opts_from_pb(req.opts);
+                let flags = OpenFlags::new(req.flags);
+                let (status, _) =
+                    self.create_file0(ctx.msg.req_id(), index, req.path, opts, flags)?;
+                results.push(status);
+            }
         }
 
         let rep_header = CreateFilesBatchResponse {
@@ -421,26 +1455,91 @@ impl MasterHandler {
     pub fn add_blocks_batch(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: AddBlocksBatchRequest = ctx.parse_header()?;
         let mut results = Vec::with_capacity(header.requests.len());
-        for req in header.requests {
-            let path = req.path;
-            let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
-            let commit_blocks = req
-                .commit_blocks
-                .into_iter()
-                .map(ProtoUtils::commit_block_from_pb)
-                .collect();
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let mut normalized = Vec::with_capacity(header.requests.len());
+            for req in header.requests {
+                let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
+                tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+                normalized.push((norm, req));
+            }
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            for (norm, req) in normalized {
+                let file_status = self.fs.file_status_by_id(&norm, req.inode_id)?;
+                let target_inode_id = file_status.id;
+                let old_len = file_status.len.max(0) as u64;
+                let file_block_size = file_status.block_size.max(1) as u64;
+                let proposed_len = Self::effective_commit_len(req.file_len, &req.commit_blocks);
+                let delta = proposed_len.saturating_sub(old_len);
+                let committing_ids: Vec<i64> = req
+                    .commit_blocks
+                    .iter()
+                    .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                    .map(|b| b.block_id)
+                    .collect();
+                tm.check_add_block_headroom_locked(&policy.tenant_id, delta, &committing_ids)?;
+                let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+                let commit_blocks = req
+                    .commit_blocks
+                    .into_iter()
+                    .map(ProtoUtils::commit_block_from_pb)
+                    .collect();
+                let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+                let located_block = self.fs.add_block(
+                    norm.clone(),
+                    req.inode_id,
+                    client_addr,
+                    commit_blocks,
+                    req.exclude_workers,
+                    req.file_len,
+                    last_block,
+                )?;
+                tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
+                let new_len = self
+                    .file_len_by_path_or_id(&norm, req.inode_id)?
+                    .max(proposed_len);
+                if new_len != old_len {
+                    tm.apply_usage_delta_locked(
+                        &policy.tenant_id,
+                        new_len as i128 - old_len as i128,
+                        0,
+                    );
+                }
+                tm.reserve_block_locked(
+                    &policy.tenant_id,
+                    located_block.block.id,
+                    file_block_size,
+                )?;
+                results.push(ProtoUtils::located_block_to_pb(located_block));
+            }
+        } else {
+            for req in header.requests {
+                let path = req.path;
+                let client_addr = ProtoUtils::client_address_from_pb(req.client_address);
+                let commit_blocks = req
+                    .commit_blocks
+                    .into_iter()
+                    .map(ProtoUtils::commit_block_from_pb)
+                    .collect();
 
-            let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-            let located_block = self.fs.add_block(
-                path,
-                req.inode_id,
-                client_addr,
-                commit_blocks,
-                req.exclude_workers,
-                req.file_len,
-                last_block,
-            )?;
-            results.push(ProtoUtils::located_block_to_pb(located_block));
+                let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
+                let located_block = self.fs.add_block(
+                    path,
+                    req.inode_id,
+                    client_addr,
+                    commit_blocks,
+                    req.exclude_workers,
+                    req.file_len,
+                    last_block,
+                )?;
+                results.push(ProtoUtils::located_block_to_pb(located_block));
+            }
         }
 
         let rep_header = AddBlocksBatchResponse { blocks: results };
@@ -451,9 +1550,73 @@ impl MasterHandler {
         let header: CompleteFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for req in header.requests {
-            let result = self.complete_file0(req, false).is_ok();
-            results.push(result);
+        if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let mut normalized = Vec::with_capacity(header.requests.len());
+            for mut req in header.requests {
+                let norm = tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?;
+                tm.check_inode_within_root(&policy.root_prefix, req.inode_id)?;
+                req.path = norm.clone();
+                normalized.push((norm, req));
+            }
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            for (norm, req) in normalized {
+                let old_status = match self.fs.file_status_by_id(&norm, req.inode_id) {
+                    Ok(st) => st,
+                    Err(_) => {
+                        results.push(false);
+                        continue;
+                    }
+                };
+                let old_len = old_status.len.max(0) as u64;
+                let target_inode_id = old_status.id;
+                let proposed_len = Self::effective_commit_len(req.len, &req.commit_blocks);
+                let committing_ids: Vec<i64> = req
+                    .commit_blocks
+                    .iter()
+                    .filter(|b| b.block_len > 0 && InodeId::get_id(b.block_id) == target_inode_id)
+                    .map(|b| b.block_id)
+                    .collect();
+                if proposed_len > old_len
+                    && tm
+                        .check_bytes_locked(
+                            &policy.tenant_id,
+                            proposed_len - old_len,
+                            false,
+                            &committing_ids,
+                        )
+                        .is_err()
+                {
+                    results.push(false);
+                    continue;
+                }
+                let inode_id = req.inode_id;
+                let ok = self.complete_file0(req, false).is_ok();
+                if ok {
+                    tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
+                    if let Ok(final_len) = self.file_len_by_path_or_id(&norm, inode_id) {
+                        if final_len != old_len {
+                            tm.apply_usage_delta_locked(
+                                &policy.tenant_id,
+                                final_len as i128 - old_len as i128,
+                                0,
+                            );
+                        }
+                    }
+                }
+                results.push(ok);
+            }
+        } else {
+            for req in header.requests {
+                let result = self.complete_file0(req, false).is_ok();
+                results.push(result);
+            }
         }
 
         let rep_header = CompleteFilesBatchResponse { results };
@@ -464,22 +1627,30 @@ impl MasterHandler {
         let req: GetBlockLocationsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let blocks = Self::process_get_block_locations(self.fs.clone(), req.path)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?
+        } else {
+            req.path
+        };
+
+        let blocks = self.get_block_locations_for_read(&path)?;
         let rep_header = GetBlockLocationsResponse {
             blocks: ProtoUtils::file_blocks_to_pb(blocks),
         };
         ctx.response(rep_header)
     }
 
-    fn process_get_block_locations(fs: MasterFilesystem, path: String) -> FsResult<FileBlocks> {
-        fs.get_block_locations(path)
-    }
-
     pub fn get_file_block_details(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: GetFileBlockDetailsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let details = Self::process_get_file_block_details(self.fs.clone(), req.path)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &req.path, false)?
+        } else {
+            req.path
+        };
+
+        let details = Self::process_get_file_block_details(self.fs.clone(), path)?;
         ctx.response(ProtoUtils::file_block_details_to_pb(details))
     }
 
@@ -534,7 +1705,26 @@ impl MasterHandler {
                 self.metrics,
             )?;
         }
-        let info = Self::process_get_filesystem_info(self.fs.clone())?;
+        let info = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let usage = tm.cached_usage(&policy.tenant_id).unwrap_or_default();
+            let capacity = policy.max_bytes.min(i64::MAX as u64) as i64;
+            let fs_used = usage.used_bytes.min(i64::MAX as u64) as i64;
+            let available = policy
+                .max_bytes
+                .saturating_sub(usage.used_bytes)
+                .min(i64::MAX as u64) as i64;
+            FilesystemInfo {
+                capacity,
+                available,
+                fs_used,
+                allocatable_capacity: capacity,
+                allocatable_available: available,
+                inode_file_num: usage.used_inodes.min(i64::MAX as u64) as i64,
+                ..Default::default()
+            }
+        } else {
+            Self::process_get_filesystem_info(self.fs.clone())?
+        };
         let rep_header = Self::build_filesystem_info_response(info, &self.master_compatibility);
         ctx.response(rep_header)
     }
@@ -606,11 +1796,108 @@ impl MasterHandler {
                 self.metrics,
             )?;
         }
-        let cmds = Self::process_worker_heartbeat(self.fs.clone(), header)?;
-        let rep_header = WorkerHeartbeatResponse {
-            cmds: ProtoUtils::worker_cmd_to_pb(cmds),
-        };
+        let rep_header = Self::process_worker_heartbeat(self.fs.clone(), header)?;
         ctx.response(rep_header)
+    }
+
+    /// Record worker liveness and storage information on a follower. The
+    /// passive path deliberately returns no pending block deletion commands.
+    fn worker_heartbeat_passive(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: WorkerHeartbeatRequest = ctx.parse_header()?;
+        if self
+            .compatibility_policy
+            .should_evaluate(header.component_info.is_some())
+        {
+            Self::check_peer_compatibility(
+                "worker",
+                &format!("worker:{}", header.worker_id),
+                &self.compat_warned,
+                self.compatibility_policy.mode,
+                self.compatibility_policy
+                    .check_worker(header.component_info.as_ref()),
+                self.metrics,
+            )?;
+        }
+
+        Self::process_worker_heartbeat_passive(self.fs.clone(), header)?;
+        ctx.response(WorkerHeartbeatResponse {
+            cmds: Vec::new(),
+            ..Default::default()
+        })
+    }
+
+    fn process_worker_heartbeat_passive(
+        fs: MasterFilesystem,
+        header: WorkerHeartbeatRequest,
+    ) -> FsResult<()> {
+        let status = HeartbeatStatus::from(header.status);
+        let address = ProtoUtils::worker_address_from_pb(&header.address);
+        let worker_id = address.worker_id;
+        let weight = header.weight.unwrap_or_else(WorkerInfo::default_weight);
+        let transfer_capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&header);
+        let worker_session_id = header.worker_session_id.unwrap_or_default();
+        let cluster_id = header.cluster_id;
+        let validate_cluster_id = cluster_id.clone();
+        let validate_address = address.clone();
+        let software_version = header.software_version;
+        let startup_time_ms = u64::try_from(header.fs_ctime).unwrap_or_default();
+        let mut storages = ProtoUtils::storage_info_list_from_pb(header.storages);
+        let component_info = header.component_info;
+        let capacity_snapshot_seq = if status == HeartbeatStatus::Running {
+            header.capacity_snapshot_seq
+        } else {
+            None
+        };
+
+        fs.process_passive_worker_heartbeat(
+            status,
+            worker_id,
+            |wm| {
+                if status == HeartbeatStatus::Start {
+                    wm.validate_passive_start(&validate_cluster_id, &validate_address)
+                } else {
+                    Ok(())
+                }
+            },
+            |wm| {
+                if fs.conf.read_cache_reservation_enabled {
+                    wm.check_cluster_id(&cluster_id)?;
+                    if let Some(worker) = wm.worker_map.workers.get(&worker_id) {
+                        if !worker_session_id.is_empty()
+                            && worker.worker_session_id == worker_session_id
+                            && worker.address == address
+                            && !worker.accepts_read_cache_capacity(capacity_snapshot_seq)
+                        {
+                            storages = worker.storage_map.values().cloned().collect();
+                        }
+                    }
+                }
+                wm.heartbeat_passive(
+                    &cluster_id,
+                    status,
+                    address,
+                    weight,
+                    worker_session_id,
+                    transfer_capabilities,
+                    software_version,
+                    startup_time_ms,
+                    storages,
+                    component_info,
+                )?;
+                if fs.conf.read_cache_reservation_enabled {
+                    if let Some(worker) = wm.worker_map.workers.get_mut(&worker_id) {
+                        worker.prepare_read_cache_proof((
+                            fs.master_monitor.term(),
+                            fs.master_monitor
+                                .follower_readiness_snapshot()
+                                .leadership_epoch,
+                        ));
+                        worker.observe_read_cache_capacity(capacity_snapshot_seq);
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Evaluate a compatibility verdict against the configured mode.
@@ -713,7 +2000,7 @@ impl MasterHandler {
     fn process_worker_heartbeat(
         fs: MasterFilesystem,
         header: WorkerHeartbeatRequest,
-    ) -> FsResult<Vec<WorkerCommand>> {
+    ) -> FsResult<WorkerHeartbeatResponse> {
         let status = HeartbeatStatus::from(header.status);
         let address = ProtoUtils::worker_address_from_pb(&header.address);
         // Worker weight comes from trusted administrator configuration. Preserve the
@@ -723,53 +2010,162 @@ impl MasterHandler {
             fs.reset_full_block_report(address.worker_id);
         }
 
+        // Capacity ordering is a configured invariant, not a leader-only
+        // optimization. An earlier dispatch decision can race with demotion.
+        let enabled = fs.conf.read_cache_reservation_enabled;
+        let epoch = (
+            fs.master_monitor.term(),
+            fs.master_monitor
+                .follower_readiness_snapshot()
+                .leadership_epoch,
+        );
+        let worker_id = address.worker_id;
+        let transfer_capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&header);
+        let worker_session_id = header.worker_session_id.unwrap_or_default();
+        let mut storages = ProtoUtils::storage_info_list_from_pb(header.storages);
+        #[cfg(test)]
+        read_cache_tests::heartbeat_hook(&fs, 0);
         let mut wm = fs.worker_manager.write();
+        if enabled {
+            if !fs.master_monitor.is_active()
+                || epoch
+                    != (
+                        fs.master_monitor.term(),
+                        fs.master_monitor
+                            .follower_readiness_snapshot()
+                            .leadership_epoch,
+                    )
+            {
+                return Err(FsError::not_leader(
+                    "Worker heartbeat crossed a leadership epoch",
+                ));
+            }
+            wm.check_cluster_id(&header.cluster_id)?;
+            wm.worker_map.ensure_worker_id_addr(&address)?;
+            wm.validate_read_cache_session(status, worker_id, &worker_session_id)?;
+            if let Some(worker) = wm.worker_map.workers.get_mut(&worker_id) {
+                let same_session = !worker_session_id.is_empty()
+                    && worker.worker_session_id == worker_session_id
+                    && worker.address == address;
+                if status == HeartbeatStatus::Running {
+                    worker.prepare_read_cache_proof(epoch);
+                    if same_session
+                        && !worker.accepts_read_cache_capacity(header.capacity_snapshot_seq)
+                    {
+                        // Keep liveness, commands and ordinary expiry processing,
+                        // but never let a replay roll capacity back before reclaim.
+                        storages = worker.storage_map.values().cloned().collect();
+                    }
+                } else if same_session {
+                    // Start/End revoke confirmation but retain ordering. A
+                    // different Start removes this record only after registration
+                    // succeeds; a failed Start must not erase the current fence.
+                    worker.discard_read_cache_proof();
+                }
+            }
+        }
         let cmds = wm.heartbeat(
             &header.cluster_id,
             status,
             address,
             weight,
-            header.worker_session_id.unwrap_or_default(),
-            curvine_model::TransferWorkerCapabilities {
-                task_submit: header.transfer_task_submit.unwrap_or(false),
-                report_target: header.transfer_report_target.unwrap_or(false),
-                query_task: header.transfer_query_task.unwrap_or(false),
-                attempt_safe_output: header.transfer_attempt_safe_output.unwrap_or(false),
-                source_read_plan: header.transfer_source_read_plan.unwrap_or(false),
-            },
+            worker_session_id,
+            transfer_capabilities,
             header.software_version,
             u64::try_from(header.fs_ctime).unwrap_or_default(),
-            ProtoUtils::storage_info_list_from_pb(header.storages),
+            storages,
             header.component_info,
         )?;
-        Ok(cmds)
+        #[cfg(test)]
+        read_cache_tests::heartbeat_hook(&fs, 1);
+        if enabled {
+            let current_epoch = (
+                fs.master_monitor.term(),
+                fs.master_monitor
+                    .follower_readiness_snapshot()
+                    .leadership_epoch,
+            );
+            if !fs.master_monitor.is_active() || current_epoch != epoch {
+                // Accounting may already have accepted this sample. Preserve
+                // its high-water mark, but revoke proof and send no commands or
+                // challenge from a superseded leader. Commands remain retryable.
+                if status == HeartbeatStatus::Running {
+                    if let Some(worker) = wm.worker_map.workers.get_mut(&worker_id) {
+                        worker.prepare_read_cache_proof(current_epoch);
+                        worker.observe_read_cache_capacity(header.capacity_snapshot_seq);
+                    }
+                }
+                return Err(FsError::not_leader(
+                    "Worker heartbeat crossed a leadership epoch",
+                ));
+            }
+        }
+        let cache_reservation_fence = if enabled && status == HeartbeatStatus::Running {
+            wm.worker_map
+                .workers
+                .get_mut(&worker_id)
+                .and_then(|worker| {
+                    worker.prepare_read_cache_proof(epoch);
+                    let token = worker.confirm_read_cache_credit(
+                        header.capacity_snapshot_seq,
+                        header.cache_reservation_fence_ack.as_deref(),
+                        crate::master::fs::state::monotonic_ms(),
+                        fs.conf.heartbeat_interval_ms(),
+                        || curvine_runtime::common::Utils::rand_str(32),
+                    );
+                    if let Ok(metrics) = Master::get_metrics() {
+                        metrics
+                            .read_cache_reservation
+                            .record(worker.take_read_cache_reservation_events());
+                    }
+                    token
+                })
+        } else {
+            None
+        };
+        Ok(WorkerHeartbeatResponse {
+            cmds: ProtoUtils::worker_cmd_to_pb(cmds),
+            cache_reservation_fence,
+        })
     }
 
     pub fn block_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: BlockReportListRequest = ctx.parse_header()?;
-        let cmds =
+        let result =
             Self::process_block_report(self.fs.clone(), self.replication_handler.clone(), header)?;
+        let cmds = if result.delete_blocks.is_empty() {
+            Vec::new()
+        } else {
+            vec![WorkerCommand::DeleteBlock(DeleteBlockCmd {
+                blocks: result.delete_blocks,
+            })]
+        };
         let rep_header = BlockReportListResponse {
             cmds: ProtoUtils::worker_cmd_to_pb(cmds),
+            restart_full_report: result.restart_full_report.then_some(true),
         };
         ctx.response(rep_header)
+    }
+
+    fn block_report_passive(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: BlockReportListRequest = ctx.parse_header()?;
+        let worker_session_id = header.worker_session_id.clone();
+        let list = ProtoUtils::block_report_list_from_pb(header);
+        self.fs
+            .passive_block_report(list, worker_session_id.as_deref())?;
+        ctx.response(BlockReportListResponse {
+            cmds: Vec::new(),
+            restart_full_report: None,
+        })
     }
 
     fn process_block_report(
         fs: MasterFilesystem,
         replication_handler: Option<MasterReplicationHandler>,
         header: BlockReportListRequest,
-    ) -> FsResult<Vec<WorkerCommand>> {
+    ) -> FsResult<BlockReportResult> {
         let list = ProtoUtils::block_report_list_from_pb(header);
-        let result = fs.block_report(list, replication_handler)?;
-
-        if result.delete_blocks.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Ok(vec![WorkerCommand::DeleteBlock(DeleteBlockCmd {
-                blocks: result.delete_blocks,
-            })])
-        }
+        fs.block_report(list, replication_handler)
     }
 
     fn client_ip(&self) -> &str {
@@ -783,7 +2179,7 @@ impl MasterHandler {
         self.fs.clone()
     }
 
-    fn mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+    pub fn mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let request: MountRequest = ctx.parse_header()?;
         let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
 
@@ -796,6 +2192,20 @@ impl MasterHandler {
             .mount(None, &request.cv_path, &request.ufs_path, &mnt_opt)?;
         let rep_header = MountResponse::default();
         ctx.response(rep_header)
+    }
+
+    fn bind_mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let request: BindMountRequest = ctx.parse_header()?;
+        let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
+        ctx.set_audit(Some(request.cv_path.to_string()), None);
+
+        self.mount_manager.bind_mount(
+            &request.cv_path,
+            request.source_mount_id,
+            request.bind_sub_path.as_deref().unwrap_or_default(),
+            &mnt_opt,
+        )?;
+        ctx.response(BindMountResponse::default())
     }
 
     fn umount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -811,8 +2221,23 @@ impl MasterHandler {
         let request: GetMountInfoRequest = ctx.parse_header()?;
         ctx.set_audit(Some(request.path.to_string()), None);
 
-        let path = Path::from_str(request.path)?;
-        let ret = self.mount_manager.get_mount_info(&path)?;
+        let (raw_path, tenant_root) = if let Some((tm, policy)) = self.active_tenant_context()? {
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &request.path, true)?;
+            (norm, Some(policy.root_prefix))
+        } else {
+            (request.path, None)
+        };
+        let path = Path::from_str(raw_path)?;
+        let ret = self
+            .mount_manager
+            .get_mount_info(&path)?
+            .filter(|info| {
+                tenant_root
+                    .as_deref()
+                    .map(|root| is_within_root(root, &info.cv_path))
+                    .unwrap_or(true)
+            })
+            .map(|info| self.sanitize_mount_info_for_rpc(info));
         let rep_header = GetMountInfoResponse {
             mount_info: ret.map(ProtoUtils::mount_info_to_pb),
         };
@@ -822,25 +2247,56 @@ impl MasterHandler {
     fn get_mount_table(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let _: GetMountTableRequest = ctx.parse_header()?;
         let table = self.mount_manager.get_mount_table()?;
+        let tenant_root = self
+            .active_tenant_context()?
+            .map(|(_, policy)| policy.root_prefix);
 
         let mount_table: Vec<MountInfoProto> = table
             .into_iter()
-            .map(ProtoUtils::mount_info_to_pb)
+            .filter(|info| {
+                tenant_root
+                    .as_deref()
+                    .map(|root| is_within_root(root, &info.cv_path))
+                    .unwrap_or(true)
+            })
+            .map(|info| ProtoUtils::mount_info_to_pb(self.sanitize_mount_info_for_rpc(info)))
             .collect();
         let rep_header = GetMountTableResponse { mount_table };
         ctx.response(rep_header)
     }
 
     fn set_attr_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        if self.check_is_retry(ctx.msg.req_id())? {
+        if self.check_is_retry_scoped(RpcCode::SetAttr, ctx.msg.req_id(), 0)? {
             return ctx.response(SetAttrResponse::default());
         }
 
-        let header: SetAttrRequest = ctx.parse_header()?;
-        ctx.set_audit(Some(header.path.to_string()), None);
+        let res: FsResult<FileStatus> = (|| {
+            let header: SetAttrRequest = ctx.parse_header()?;
+            ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(header.path, opts)?;
+            let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
+            let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let max_replicas = self.max_tenant_replicas() as i32;
+                if opts.replicas.is_some_and(|r| r <= 0 || r > max_replicas) {
+                    return Err(permission_denied(format!(
+                        "replicas must be within 1..={} for tenant '{}'",
+                        max_replicas, policy.tenant_id
+                    )));
+                }
+                tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
+            } else {
+                header.path
+            };
+
+            self.fs.set_attr(path, opts)
+        })();
+        let status = self.set_req_cache_scoped(RpcCode::SetAttr, ctx.msg.req_id(), 0, res)?;
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -854,29 +2310,161 @@ impl MasterHandler {
             Some(header.link.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        if self.check_is_retry_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0)? {
             return ctx.response(SymlinkResponse::default());
         }
 
-        self.fs.symlink_with_owner_group(
-            &header.target,
-            &header.link,
-            header.force,
-            header.mode,
-            header.owner,
-            header.group,
-        )?;
+        let res: FsResult<()> = (|| {
+            if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let norm_link =
+                    tm.check_resolved_within_root(&policy.root_prefix, &header.link, false)?;
+                check_tenant_symlink_target(&policy.root_prefix, &norm_link, &header.target)?;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                let existed = self.fs.exists(&norm_link)?;
+                if !existed {
+                    tm.check_inodes_locked(&policy.tenant_id, 1)?;
+                }
+                self.fs.symlink_with_owner_group(
+                    &header.target,
+                    &norm_link,
+                    header.force,
+                    header.mode,
+                    header.owner,
+                    header.group,
+                )?;
+                if !existed {
+                    tm.apply_usage_delta_locked(&policy.tenant_id, 0, 1);
+                }
+                Ok(())
+            } else {
+                self.fs.symlink_with_owner_group(
+                    &header.target,
+                    &header.link,
+                    header.force,
+                    header.mode,
+                    header.owner,
+                    header.group,
+                )
+            }
+        })();
+        self.set_req_cache_scoped(RpcCode::Symlink, ctx.msg.req_id(), 0, res)?;
 
         ctx.response(SymlinkResponse::default())
     }
 
+    fn client_heartbeat(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let mut header: ClientHeartbeatRequest = ctx.parse_header()?;
+        if let Some((_, policy)) = self.active_tenant_context()? {
+            if !header.client.client_name.is_empty() {
+                header.client.client_name =
+                    format!("tenant:{}:{}", policy.tenant_id, header.client.client_name);
+            }
+        }
+        let rep_header = Self::process_client_heartbeat(&self.fs, header, monotonic_ms())?;
+        ctx.response(rep_header)
+    }
+
+    pub(crate) fn process_client_heartbeat(
+        fs: &MasterFilesystem,
+        header: ClientHeartbeatRequest,
+        now: u64,
+    ) -> FsResult<ClientHeartbeatResponse> {
+        let address = ProtoUtils::client_address_from_pb(header.client);
+        if address.client_name.is_empty() {
+            return Err(FsError::invalid_argument(
+                "client heartbeat requires a non-empty client_name",
+            ));
+        }
+
+        let hb = SessionHeartbeat {
+            address,
+            heartbeat_interval_ms: header.heartbeat_interval_ms,
+            pid: header.pid,
+            mount_point: header.mount_point,
+            client_version: header.client_version,
+        };
+
+        let client_name = hb.address.client_name.clone();
+        let hostname = hb.address.hostname.clone();
+        let mount_point = hb.mount_point.clone();
+        let interval_ms = hb.heartbeat_interval_ms;
+
+        // A demoted master must not own sessions: the lease epoch only advances
+        // on the leader, and a standby heartbeat would write a session into an
+        // epoch it never adopted (#1883 review).
+        if !fs.master_monitor.is_active() {
+            return Err(FsError::not_leader(
+                "client heartbeat requires the active master",
+            ));
+        }
+
+        // Adopt the term's lease epoch and write the session under one lock, so a
+        // heartbeat can never land in an epoch it did not adopt first.
+        let (new_session, session_timeout_ms) = fs.heartbeat_in_epoch(hb, now);
+
+        if new_session {
+            // The lease window is the master's, not the client's: a client (or a
+            // modified SDK) reporting a slower interval than the lease allows would
+            // flap between alive and expired, and the reaper could release its locks
+            // while it is still working. Tell the operator once, on first contact.
+            if interval_ms > 0 && interval_ms.saturating_mul(5) > session_timeout_ms {
+                log::warn!(
+                    "client {} reports a {}ms heartbeat interval, which is outside the \
+                     {}ms session lease (expected about {}ms); the master enforces its own \
+                     window, so this session may expire between heartbeats",
+                    client_name,
+                    interval_ms,
+                    session_timeout_ms,
+                    session_timeout_ms / 5
+                );
+            } else {
+                log::info!(
+                    "register client session {} from {} (mount point {:?}, lease {}ms)",
+                    client_name,
+                    hostname,
+                    mount_point,
+                    session_timeout_ms
+                );
+            }
+        }
+
+        Ok(ClientHeartbeatResponse {
+            session_timeout_ms,
+            new_session,
+        })
+    }
+
     fn metrics_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: MetricsReportRequest = ctx.parse_header()?;
-
-        let metrics = ProtoUtils::metrics_report_from_pb(header.metrics);
-        Master::get_metrics()?.metrics_report(metrics)?;
-
+        // Client metric ingestion is disabled: per-client gauge series made the
+        // master's metric set grow with the number of clients. Accept the report
+        // so older clients keep advancing their watermarks instead of logging an
+        // error on every interval, but do not decode or register anything.
         ctx.response(MetricsReportResponse {})
+    }
+
+    fn create_leader_snapshot(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let req: CreateLeaderSnapshotRequest = ctx.parse_header()?;
+        let force = req.force;
+        let audit = if force {
+            "leader-snapshot --force"
+        } else {
+            "leader-snapshot"
+        };
+        ctx.set_audit(Some(audit.to_string()), None);
+
+        let info = self.fs.create_leader_snapshot(force)?;
+
+        ctx.response(CreateLeaderSnapshotResponse {
+            dir: info.dir,
+            cost_ms: info.cost_ms,
+        })
     }
 
     fn link_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -886,11 +2474,41 @@ impl MasterHandler {
             Some(header.dst_path.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        if self.check_is_retry_scoped(RpcCode::Link, ctx.msg.req_id(), 0)? {
             return ctx.response(LinkResponse::default());
         }
 
-        self.fs.link(&header.src_path, &header.dst_path)?;
+        let res: FsResult<()> = (|| {
+            if let Some((tm, policy)) = self.active_tenant_context()? {
+                if policy.read_only {
+                    return Err(FsError::read_only_msg(format!(
+                        "tenant '{}' is read-only",
+                        policy.tenant_id
+                    )));
+                }
+                let src =
+                    tm.check_resolved_within_root(&policy.root_prefix, &header.src_path, false)?;
+                let dst =
+                    tm.check_resolved_within_root(&policy.root_prefix, &header.dst_path, false)?;
+                let lock = tm.tenant_lock(&policy.tenant_id);
+                let _guard = lock.lock();
+                if self.fs.file_status(&src)?.file_type == FileType::Link {
+                    return Err(permission_denied(
+                        "hard-linking symlinks is forbidden in tenant namespaces",
+                    ));
+                }
+                // FsDir::link auto-creates missing parent directories along `dst`,
+                // so count the destination link PLUS all missing parent directories.
+                let missing = tm.count_missing_inodes(&policy.root_prefix, &dst, true)?;
+                tm.check_inodes_locked(&policy.tenant_id, missing)?;
+                self.fs.link(&src, &dst)?;
+                tm.apply_usage_delta_locked(&policy.tenant_id, 0, missing as i128);
+                Ok(())
+            } else {
+                self.fs.link(&header.src_path, &header.dst_path)
+            }
+        })();
+        self.set_req_cache_scoped(RpcCode::Link, ctx.msg.req_id(), 0, res)?;
 
         ctx.response(LinkResponse::default())
     }
@@ -899,11 +2517,39 @@ impl MasterHandler {
         let header: FileResizeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let file_blocks = self.fs.resize_by_id(
-            &header.path,
-            header.inode_id,
-            ProtoUtils::file_alloc_opts_from_pb(header.opts),
-        )?;
+        let opts = ProtoUtils::file_alloc_opts_from_pb(header.opts);
+        let file_blocks = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
+            let lock = tm.tenant_lock(&policy.tenant_id);
+            let _guard = lock.lock();
+            let old_status = self.fs.file_status_by_id(&norm, header.inode_id)?;
+            let old_len = old_status.len.max(0) as u64;
+            let target_inode_id = old_status.id;
+            let target_len = opts.len.max(0) as u64;
+            if target_len > old_len {
+                tm.check_bytes_locked(&policy.tenant_id, target_len - old_len, false, &[])?;
+            }
+            let blocks = self.fs.resize_by_id(&norm, header.inode_id, opts)?;
+            tm.reconcile_inode_block_grants_locked(&policy.tenant_id, target_inode_id);
+            let final_len = blocks.status.len.max(0) as u64;
+            if final_len != old_len {
+                tm.apply_usage_delta_locked(
+                    &policy.tenant_id,
+                    final_len as i128 - old_len as i128,
+                    0,
+                );
+            }
+            blocks
+        } else {
+            self.fs.resize_by_id(&header.path, header.inode_id, opts)?
+        };
         let rep_header = FileResizeResponse {
             file_blocks: ProtoUtils::file_blocks_to_pb(file_blocks),
         };
@@ -914,8 +2560,22 @@ impl MasterHandler {
         let header: AssignWorkerRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            let norm = tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?;
+            tm.check_inode_within_root(&policy.root_prefix, header.inode_id)?;
+            norm
+        } else {
+            header.path
+        };
+
         let block = self.fs.assign_worker_by_id(
-            &header.path,
+            &path,
             header.inode_id,
             ProtoUtils::extend_block_from_pb(header.block),
             ProtoUtils::client_address_from_pb(header.client_address),
@@ -929,10 +2589,17 @@ impl MasterHandler {
 
     pub fn get_lock(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: GetLockRequest = ctx.parse_header()?;
-        let lock = ProtoUtils::file_lock_from_pb(header.lock);
+        let mut lock = ProtoUtils::file_lock_from_pb(header.lock);
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let conflict = self.fs.get_lock(header.path, lock)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            lock.client_id = format!("tenant:{}:{}", policy.tenant_id, lock.client_id);
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
+        } else {
+            header.path
+        };
+
+        let conflict = self.fs.get_lock(path, lock)?;
         let rep_header = GetLockResponse {
             conflict: conflict.map(ProtoUtils::file_lock_to_pb),
         };
@@ -941,7 +2608,7 @@ impl MasterHandler {
 
     pub fn set_lock(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: SetLockRequest = ctx.parse_header()?;
-        let lock = ProtoUtils::file_lock_from_pb(header.lock);
+        let mut lock = ProtoUtils::file_lock_from_pb(header.lock);
 
         let audit = format!(
             "[{:?}-{:?}]{}",
@@ -949,7 +2616,20 @@ impl MasterHandler {
         );
         ctx.set_audit(Some(audit), None);
 
-        let conflict = self.fs.set_lock(header.path, lock)?;
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            if policy.read_only {
+                return Err(FsError::read_only_msg(format!(
+                    "tenant '{}' is read-only",
+                    policy.tenant_id
+                )));
+            }
+            lock.client_id = format!("tenant:{}:{}", policy.tenant_id, lock.client_id);
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, false)?
+        } else {
+            header.path
+        };
+
+        let conflict = self.fs.set_lock(path, lock)?;
         let rep_header = SetLockResponse {
             conflict: conflict.map(ProtoUtils::file_lock_to_pb),
         };
@@ -965,25 +2645,30 @@ impl MasterHandler {
         let audit_path = format!("{}[{}]", header.path, opts);
         ctx.set_audit(Some(audit_path), None);
 
-        let list = Self::process_list_options(self.fs.clone(), header.path, opts)?;
-        let res = list
+        let path = if let Some((tm, policy)) = self.active_tenant_context()? {
+            tm.check_resolved_within_root(&policy.root_prefix, &header.path, true)?
+        } else {
+            header.path
+        };
+
+        let mut page = self.fs.list_options(path, opts)?;
+        let res = page
+            .take()
             .into_iter()
             .map(ProtoUtils::file_status_to_pb)
             .collect();
-        let rep_header = ListOptionsResponse { statuses: res };
+        let rep_header = ListOptionsResponse {
+            statuses: res,
+            has_more: Some(page.has_more),
+        };
         ctx.response(rep_header)
     }
 
-    fn process_list_options(
-        fs: MasterFilesystem,
-        path: String,
-        opts: ListOptions,
-    ) -> FsResult<Vec<FileStatus>> {
-        fs.list_options(&path, opts)
-    }
-
     fn uses_actor_rt(code: RpcCode) -> bool {
-        matches!(code, RpcCode::WorkerHeartbeat | RpcCode::WorkerBlockReport)
+        matches!(
+            code,
+            RpcCode::WorkerHeartbeat | RpcCode::WorkerBlockReport | RpcCode::ClientHeartbeat
+        )
     }
 
     fn record_rpc_queue_duration(&self, ctx: &RpcContext<'_>) {
@@ -1017,6 +2702,72 @@ impl MasterHandler {
     }
 }
 
+// Keep each trash page well below the 16 MiB RPC frame limit even when every
+// entry carries a long original path.
+const LIST_TRASH_MAX_ENCODED_BYTES: usize = 8 * 1024 * 1024;
+const LIST_TRASH_MIN_PAGE_SIZE: u32 = 100;
+const LIST_TRASH_MAX_PAGE_SIZE: u32 = 10_000;
+
+fn trash_page_token(entry: &TrashEntryProto) -> String {
+    entry.path.clone()
+}
+
+fn parse_trash_page_token(token: &str) -> FsResult<TrashCursor> {
+    // The token is an absolute trash path; whether it names a real entry is
+    // checked by the listing when it resumes.
+    if !token.starts_with('/') {
+        return Err(FsError::invalid_argument(format!(
+            "invalid trash page token: {}",
+            token
+        )));
+    }
+    Ok(TrashCursor {
+        path: token.to_string(),
+    })
+}
+
+// Encode one page of already-resolved entries. The last consumed entry is the
+// resume key when the byte budget cuts the page short; otherwise the listing's
+// scan cursor is used so a fully consumed page is not rescanned.
+fn encode_trash_page(
+    listing: TrashListing,
+    max_encoded_bytes: usize,
+) -> (Vec<TrashEntryProto>, Option<String>) {
+    let mut protos = Vec::with_capacity(listing.entries.len());
+    let mut encoded_bytes = 0usize;
+    // Token of the last entry consumed, whether it was returned or skipped. A
+    // truncated page must resume after it, never before it.
+    let mut consumed: Option<String> = None;
+
+    for entry in listing.entries {
+        let proto = ProtoUtils::trash_entry_to_pb(entry);
+        let size = proto.encoded_len();
+        if size > max_encoded_bytes {
+            // The budget has to bound every entry, including the first one: an
+            // entry that cannot fit any page would make the response
+            // impossible to encode, and a client retrying the same token would
+            // never get past it. Skip it and advance the cursor instead.
+            log::warn!(
+                "skipping trash entry {} ({} bytes) that exceeds the ListTrash page budget of {} bytes",
+                proto.path,
+                size,
+                max_encoded_bytes
+            );
+            consumed = Some(trash_page_token(&proto));
+            continue;
+        }
+        if encoded_bytes + size > max_encoded_bytes {
+            return (protos, consumed);
+        }
+        encoded_bytes += size;
+        consumed = Some(trash_page_token(&proto));
+        protos.push(proto);
+    }
+
+    let next = listing.next.map(|cursor| cursor.path);
+    (protos, next)
+}
+
 impl Drop for MasterHandler {
     fn drop(&mut self) {
         self.metrics.active_connections.dec();
@@ -1028,14 +2779,7 @@ impl MessageHandler for MasterHandler {
 
     fn is_sync(&self, msg: &Message) -> bool {
         let code = RpcCode::from(msg.code());
-        !matches!(
-            code,
-            RpcCode::SubmitJob
-                | RpcCode::GetJobStatus
-                | RpcCode::CancelJob
-                | RpcCode::ReportTask
-                | RpcCode::GetCvMetadataSnapshotPage
-        )
+        !matches!(code, RpcCode::GetCvMetadataSnapshotPage)
     }
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
@@ -1056,9 +2800,78 @@ impl MessageHandler for MasterHandler {
 
         self.record_rpc_queue_duration(ctx);
 
+        // Enforce multi-tenant RPC gate before both follower and leader dispatch.
+        if let Err(err) = self.check_tenant_rpc_allowed(code, ctx) {
+            let reply = msg.error_ext(&err);
+            let res: FsResult<Message> = Err(err);
+            self.record_rpc_observability(ctx, &res);
+            return Ok(reply);
+        }
+
         // Unified processing of all RPC requests (standby NotLeader uses the same
         // observability + error_ext conversion path as async_handle).
-        let response = if !self.fs.master_monitor.is_active() {
+        let mut follower_read_snapshot = None;
+        let active = self.fs.master_monitor.is_active();
+        let mut response = if Self::active_worker_mirror_rpc_rejected(active, msg, code) {
+            Err(FsError::not_leader(
+                "Worker mirror RPCs are not authoritative on an active master",
+            ))
+        } else if !active {
+            let readiness_snapshot = self.fs.master_monitor.follower_readiness_snapshot();
+            let role = readiness_snapshot.role;
+            if Self::passive_worker_rpc_allowed(
+                self.fs.conf.follower_worker_state_enabled,
+                self.fs.conf.follower_reads_enabled,
+                role,
+                Self::is_worker_mirror_rpc(msg, code),
+                code,
+            ) {
+                match code {
+                    RpcCode::WorkerHeartbeat => self.worker_heartbeat_passive(ctx),
+                    RpcCode::WorkerBlockReport => self.block_report_passive(ctx),
+                    _ => Err(FsError::not_leader_master(ctx.code, self.client_ip())),
+                }
+            } else {
+                let open_file_flags = if code == RpcCode::OpenFile {
+                    ctx.parse_header::<OpenFileRequest>()
+                        .ok()
+                        .map(|request| request.flags)
+                } else {
+                    None
+                };
+                let denial = Self::follower_read_denial_reason(
+                    self.fs.conf.follower_reads_enabled,
+                    role,
+                    Self::is_follower_read_opt_in(msg),
+                    code,
+                    open_file_flags,
+                );
+                if let Some(reason) = denial {
+                    if Self::is_follower_read_candidate(code) {
+                        Self::record_follower_read_refused(self.metrics, code, reason);
+                    }
+                    Err(FsError::not_leader_master(ctx.code, self.client_ip()))
+                } else if let Some(reason) = self.fs.follower_read_refusal(&readiness_snapshot) {
+                    if Self::is_follower_read_candidate(code) {
+                        Self::record_follower_read_refused(
+                            self.metrics,
+                            code,
+                            Self::follower_read_refusal_label(reason),
+                        );
+                    }
+                    Err(FsError::not_leader_master(ctx.code, self.client_ip()))
+                } else {
+                    follower_read_snapshot = Some(readiness_snapshot);
+                    self.follower_read(ctx, code)
+                }
+            }
+        } else if !self.fs.master_monitor.is_serving() && Self::is_metadata_mutation(ctx, code) {
+            log::debug!(
+                "write gate: reject {:?}, term={}, applied_term={}",
+                code,
+                self.fs.master_monitor.term(),
+                self.fs.master_monitor.applied_term()
+            );
             Err(FsError::not_leader_master(ctx.code, self.client_ip()))
         } else {
             match code {
@@ -1074,9 +2887,13 @@ impl MessageHandler for MasterHandler {
                 RpcCode::CompleteFilesBatch => self.complete_files_batch(ctx),
                 RpcCode::Exists => self.exists(ctx),
                 RpcCode::Delete => self.retry_check_delete(ctx),
+                RpcCode::ListTrash => self.list_trash(ctx),
+                RpcCode::RestoreTrash => self.retry_check_restore_trash(ctx),
+                RpcCode::EmptyTrash => self.retry_check_empty_trash(ctx),
                 RpcCode::Free => self.retry_check_free(ctx),
                 RpcCode::Rename => self.retry_check_rename(ctx),
                 RpcCode::ListStatus => self.list_status(ctx),
+                RpcCode::GlobStatus => self.glob_status(ctx),
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
@@ -1090,11 +2907,14 @@ impl MessageHandler for MasterHandler {
                 RpcCode::SetLock => self.set_lock(ctx),
 
                 RpcCode::Mount => self.mount(ctx),
+                RpcCode::BindMount => self.bind_mount(ctx),
                 RpcCode::UnMount => self.umount(ctx),
                 RpcCode::GetMountTable => self.get_mount_table(ctx),
                 RpcCode::GetMountInfo => self.get_mount_info(ctx),
 
                 RpcCode::MetricsReport => self.metrics_report(ctx),
+                RpcCode::ClientHeartbeat => self.client_heartbeat(ctx),
+                RpcCode::CreateLeaderSnapshot => self.create_leader_snapshot(ctx),
 
                 // Worker related requests
                 RpcCode::WorkerHeartbeat => self.worker_heartbeat(ctx),
@@ -1108,10 +2928,37 @@ impl MessageHandler for MasterHandler {
                     }
                 }
 
+                code if Self::is_transfer_rpc(code) => self.handle_transfer(msg),
+
                 // Unsupported request
                 _ => err_box!("Unsupported operation"),
             }
         };
+
+        if let Some(initial_snapshot) = follower_read_snapshot {
+            let final_snapshot = self.fs.master_monitor.follower_readiness_snapshot();
+            let refusal = if initial_snapshot.leadership_epoch != final_snapshot.leadership_epoch {
+                Some("leadership_changed")
+            } else {
+                self.fs
+                    .follower_read_refusal(&final_snapshot)
+                    .map(Self::follower_read_refusal_label)
+            };
+            if let Some(reason) = refusal {
+                Self::record_follower_read_refused(self.metrics, code, reason);
+                response = Err(FsError::not_leader(format!(
+                    "Follower read refused: {reason}"
+                )));
+            } else if response
+                .as_ref()
+                .err()
+                .is_some_and(|error| matches!(error.kind(), ErrorKind::NotLeaderMaster))
+            {
+                Self::record_follower_read_refused(self.metrics, code, "block_locations_not_ready");
+            } else if response.is_ok() {
+                Self::record_follower_read_accepted(self.metrics, code);
+            }
+        }
 
         self.record_rpc_observability(ctx, &response);
 
@@ -1139,17 +2986,25 @@ impl MessageHandler for MasterHandler {
         let ctx = &mut rpc_context;
         let code = RpcCode::from(msg.code());
 
+        if let Err(err) = self.check_tenant_rpc_allowed(code, ctx) {
+            let reply = msg.error_ext(&err);
+            let res: FsResult<Message> = Err(err);
+            self.record_rpc_observability(ctx, &res);
+            return Ok(reply);
+        }
+
         let res = if !self.fs.master_monitor.is_active() {
+            if Self::is_follower_read_candidate(code) {
+                Self::record_follower_read_refused(self.metrics, code, "async_rpc_not_allowlisted");
+            }
             Err(FsError::not_leader_master(ctx.code, self.client_ip()))
         } else {
             match code {
-                RpcCode::SubmitJob => self.job_handler.submit_job(ctx).await,
-                RpcCode::GetJobStatus => self.job_handler.get_load_status(ctx),
-                RpcCode::CancelJob => self.job_handler.cancel_job(ctx).await,
-                RpcCode::ReportTask => self.job_handler.task_report(ctx),
                 RpcCode::GetCvMetadataSnapshotPage => {
                     self.async_get_cv_metadata_snapshot_page(ctx).await
                 }
+
+                code if Self::is_transfer_rpc(code) => self.handle_transfer(&msg),
 
                 v => err_box!("unsupported operation {:?}", v),
             }
@@ -1163,14 +3018,28 @@ impl MessageHandler for MasterHandler {
         }
     }
 
-    // Only WorkerHeartbeat and WorkerBlockReport are routed to actor_rt;
-    // GetFilesystemInfo (statfs) deliberately runs on the main RPC blocking pool
-    // so that FUSE/kubelet statfs bursts cannot delay heartbeats and cause workers
-    // to be marked lost.
+    // Worker heartbeats, worker block reports and client heartbeats are routed to
+    // actor_rt; GetFilesystemInfo (statfs) deliberately runs on the main RPC
+    // blocking pool so that FUSE/kubelet statfs bursts cannot delay heartbeats.
+    // Client heartbeats belong there for the same reason: a main-pool burst longer
+    // than `master.client_session_timeout` would expire every client session, and
+    // once lock validity is session-aware that becomes a mass lock release.
+    //
+    // Transfer RPCs run on the embedded transfer runtime: SubmitTransfer may
+    // issue loopback metadata RPCs (GetMountTable / GetFilesystemInfo /
+    // GetFileStatus) to this same master while it holds a blocking thread. On the
+    // master pool a cold-snapshot submit burst would occupy every blocking
+    // thread with requests waiting for a thread of that same pool, stalling all
+    // metadata RPCs until the loopback timed out. Two disjoint pools remove that
+    // cycle: the transfer pool waits, the master pool serves the loopback.
     fn get_rt(&self, msg: &Message) -> Option<&Runtime> {
         let code = RpcCode::from(msg.code());
         if Self::uses_actor_rt(code) {
             Some(&self.actor_rt)
+        } else if Self::is_transfer_rpc(code) {
+            self.embedded_transfer
+                .as_ref()
+                .map(|transfer| transfer.runtime())
         } else {
             None
         }
@@ -1181,8 +3050,303 @@ impl MessageHandler for MasterHandler {
 mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
-    use curvine_model::WorkerAddress;
+    use bytes::BytesMut;
+    use curvine_metrics::Metrics;
+    use curvine_model::{MetricType, MetricValue, TrashEntry, WorkerAddress};
+    use curvine_rpc::message::{Builder, WORKER_MIRROR_SEQ_ID};
     use curvine_runtime::common::Utils;
+    use std::collections::HashMap;
+
+    #[test]
+    fn passive_worker_rpc_gate_requires_explicit_marker_and_allowlists_codes() {
+        let follower = curvine_raft::raft::RoleState::Follower;
+        let marked_request = Builder::new_rpc(RpcCode::WorkerHeartbeat as i8)
+            .seq_id(WORKER_MIRROR_SEQ_ID)
+            .build();
+        let unmarked_request = Builder::new_rpc(RpcCode::WorkerHeartbeat as i8).build();
+        assert!(MasterHandler::is_worker_mirror_opt_in(&marked_request));
+        assert!(!MasterHandler::is_worker_mirror_opt_in(&unmarked_request));
+
+        assert!(!MasterHandler::passive_worker_rpc_allowed(
+            false,
+            false,
+            follower,
+            true,
+            RpcCode::WorkerHeartbeat
+        ));
+        assert!(!MasterHandler::passive_worker_rpc_allowed(
+            true,
+            false,
+            follower,
+            false,
+            RpcCode::WorkerHeartbeat
+        ));
+        assert!(MasterHandler::passive_worker_rpc_allowed(
+            true,
+            false,
+            follower,
+            true,
+            RpcCode::WorkerHeartbeat
+        ));
+        assert!(MasterHandler::passive_worker_rpc_allowed(
+            false,
+            true,
+            follower,
+            true,
+            RpcCode::WorkerBlockReport
+        ));
+        assert!(!MasterHandler::passive_worker_rpc_allowed(
+            true,
+            true,
+            follower,
+            true,
+            RpcCode::Mkdir
+        ));
+        assert!(!MasterHandler::passive_worker_rpc_allowed(
+            true,
+            true,
+            curvine_raft::raft::RoleState::Leader,
+            true,
+            RpcCode::WorkerBlockReport
+        ));
+    }
+
+    #[test]
+    fn transfer_rpcs_are_gated_while_the_master_replays_its_term() {
+        use crate::master::Master;
+        use curvine_config::JournalConf;
+        use curvine_raft::raft::RoleState;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("transfer-gate/meta-{}", Utils::rand_str(6)));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("transfer-gate/journal-{}", Utils::rand_str(6)));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        let monitor = master.service().master_monitor();
+
+        // A freshly elected leader that has not applied an entry of its own term
+        // still holds a partially replayed namespace: it must not admit
+        // transfer work (the embedded scheduler is gated the same way).
+        monitor.set_role_for_test(RoleState::Leader);
+        monitor.set_term_for_test(5);
+        monitor.set_applied_term_for_test(4);
+        assert!(!monitor.is_serving());
+
+        let msg = Builder::new_rpc(RpcCode::ListTransfers as i8).build();
+        let err = handler
+            .handle_transfer(&msg)
+            .expect_err("transfer RPCs must be refused before the term is applied");
+        assert!(
+            err.to_string().contains("not serving transfer RPCs"),
+            "unexpected error: {err}"
+        );
+
+        // Once the term is applied the same RPC reaches the transfer handler
+        // instead of the write gate.
+        monitor.set_applied_term_for_test(5);
+        let after = handler
+            .handle_transfer(&msg)
+            .err()
+            .map(|err| err.to_string());
+        assert!(
+            !after
+                .as_deref()
+                .is_some_and(|err| err.contains("not serving transfer RPCs")),
+            "the write gate must be open: {after:?}"
+        );
+    }
+
+    #[test]
+    fn block_report_is_gated_while_replay_is_pending() {
+        use curvine_raft::raft::RoleState;
+
+        let fs = client_heartbeat_fs(&Utils::rand_str(6));
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        fs.master_monitor.set_term_for_test(2);
+        fs.master_monitor.set_applied_term_for_test(1);
+        assert!(!fs.master_monitor.is_serving());
+
+        let msg = Builder::new_rpc(RpcCode::WorkerBlockReport as i8).build();
+        let ctx = RpcContext::new(&msg);
+        assert!(MasterHandler::is_metadata_mutation(
+            &ctx,
+            RpcCode::WorkerBlockReport
+        ));
+    }
+
+    #[test]
+    fn active_master_rejects_marked_worker_mirror_requests() {
+        let marked_heartbeat = Builder::new_rpc(RpcCode::WorkerHeartbeat as i8)
+            .seq_id(WORKER_MIRROR_SEQ_ID)
+            .build();
+        let marked_report = Builder::new_rpc(RpcCode::WorkerBlockReport as i8)
+            .seq_id(WORKER_MIRROR_SEQ_ID)
+            .build();
+        let unmarked_heartbeat = Builder::new_rpc(RpcCode::WorkerHeartbeat as i8).build();
+        let marked_mutation = Builder::new_rpc(RpcCode::Mkdir as i8)
+            .seq_id(WORKER_MIRROR_SEQ_ID)
+            .build();
+
+        assert!(MasterHandler::active_worker_mirror_rpc_rejected(
+            true,
+            &marked_heartbeat,
+            RpcCode::WorkerHeartbeat
+        ));
+        assert!(MasterHandler::active_worker_mirror_rpc_rejected(
+            true,
+            &marked_report,
+            RpcCode::WorkerBlockReport
+        ));
+        assert!(!MasterHandler::active_worker_mirror_rpc_rejected(
+            true,
+            &unmarked_heartbeat,
+            RpcCode::WorkerHeartbeat
+        ));
+        assert!(!MasterHandler::active_worker_mirror_rpc_rejected(
+            false,
+            &marked_heartbeat,
+            RpcCode::WorkerHeartbeat
+        ));
+        assert!(!MasterHandler::active_worker_mirror_rpc_rejected(
+            true,
+            &marked_mutation,
+            RpcCode::Mkdir
+        ));
+    }
+
+    #[test]
+    fn follower_read_gate_requires_request_marker_config_allowlist_and_read_only_open_file() {
+        let follower = curvine_raft::raft::RoleState::Follower;
+        let marked_request = Builder::new_rpc(RpcCode::FileStatus as i8)
+            .seq_id(FOLLOWER_READ_SEQ_ID)
+            .build();
+        let unmarked_request = Builder::new_rpc(RpcCode::FileStatus as i8).build();
+        let marked = MasterHandler::is_follower_read_opt_in(&marked_request);
+        let unmarked = MasterHandler::is_follower_read_opt_in(&unmarked_request);
+        assert!(marked);
+        assert!(!unmarked);
+
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                false,
+                follower,
+                marked,
+                RpcCode::FileStatus,
+                None
+            ),
+            Some("disabled")
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                curvine_raft::raft::RoleState::Leader,
+                marked,
+                RpcCode::FileStatus,
+                None
+            ),
+            Some("not_follower")
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                follower,
+                marked,
+                RpcCode::FileStatus,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                follower,
+                unmarked,
+                RpcCode::FileStatus,
+                None
+            ),
+            Some("missing_opt_in")
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                follower,
+                marked,
+                RpcCode::OpenFile,
+                Some(OpenFlags::RDONLY.bits())
+            ),
+            None
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                follower,
+                unmarked,
+                RpcCode::OpenFile,
+                Some(OpenFlags::RDONLY.bits())
+            ),
+            Some("missing_opt_in")
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                follower,
+                marked,
+                RpcCode::OpenFile,
+                Some(OpenFlags::WRONLY.bits())
+            ),
+            Some("open_file_not_read_only")
+        );
+        assert_eq!(
+            MasterHandler::follower_read_denial_reason(
+                true,
+                follower,
+                marked,
+                RpcCode::ListTrash,
+                None
+            ),
+            Some("not_allowlisted")
+        );
+    }
+
+    #[test]
+    fn follower_read_metrics_have_bounded_rpc_and_reason_labels() {
+        let metrics = test_metrics();
+        let accepted_before = metrics
+            .follower_read_accepted_total
+            .with_label_values(&["FileStatus"])
+            .get();
+        let refused_before = metrics
+            .follower_read_refused_total
+            .with_label_values(&["FileStatus", "commit_lag"])
+            .get();
+
+        MasterHandler::record_follower_read_accepted(metrics, RpcCode::FileStatus);
+        MasterHandler::record_follower_read_refused(metrics, RpcCode::FileStatus, "commit_lag");
+
+        assert_eq!(
+            metrics
+                .follower_read_accepted_total
+                .with_label_values(&["FileStatus"])
+                .get(),
+            accepted_before + 1
+        );
+        assert_eq!(
+            metrics
+                .follower_read_refused_total
+                .with_label_values(&["FileStatus", "commit_lag"])
+                .get(),
+            refused_before + 1
+        );
+    }
 
     #[test]
     fn process_worker_heartbeat_stores_worker_report_fields() {
@@ -1220,6 +3384,11 @@ mod tests {
             address: ProtoUtils::worker_address_to_pb(&address),
             software_version: "0.1.0-test".to_string(),
             fs_ctime: 123_456,
+            transfer_task_submit: Some(true),
+            transfer_task_types: vec![
+                curvine_model::TransferKind::Load as i32,
+                curvine_model::TransferKind::Export as i32,
+            ],
             component_info: Some(component_info.clone()),
             ..Default::default()
         };
@@ -1237,6 +3406,174 @@ mod tests {
         // Structured version metadata survives heartbeat -> WorkerInfo ->
         // WorkerInfoProto (filesystem_info) -> WorkerInfo round trip.
         assert_eq!(worker.component_info, Some(component_info));
+        assert_eq!(
+            worker.transfer_capabilities.task_types,
+            vec![
+                curvine_model::TransferKind::Load,
+                curvine_model::TransferKind::Export,
+            ]
+        );
+    }
+
+    fn client_heartbeat_req(client_name: &str) -> ClientHeartbeatRequest {
+        ClientHeartbeatRequest {
+            client: ClientAddressProto {
+                client_name: client_name.to_string(),
+                hostname: "client-host".to_string(),
+                ip_addr: "127.0.0.1".to_string(),
+                port: 0,
+            },
+            heartbeat_interval_ms: 12_000,
+            pid: Some(4242),
+            mount_point: Some("/mnt/curvine".to_string()),
+            client_version: Some("0.1.0-test".to_string()),
+        }
+    }
+
+    fn client_heartbeat_fs(test_name: &str) -> MasterFilesystem {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("master-handler-test/meta-{}", test_name));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("master-handler-test/journal-{}", test_name));
+        conf.master.client_session_timeout = "30s".to_string();
+        conf.master.init().unwrap();
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        // `process_client_heartbeat` only serves the active master, so stand in
+        // for raft leader election (the tests that exercise a standby set the
+        // role themselves).
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        fs
+    }
+
+    #[test]
+    fn process_client_heartbeat_registers_then_renews_session() {
+        // Publishes the process-global session gauge (heartbeats reach
+        // `MasterFilesystem::heartbeat_in_epoch`): serialize against the
+        // session-reap tests' exact assertions (#1885 review).
+        let _metric_serial = crate::master::Master::metric_test_serial();
+        let fs = client_heartbeat_fs(&Utils::rand_str(6));
+
+        let first =
+            MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req("c-1"), 1_000)
+                .unwrap();
+        assert!(first.new_session);
+        assert_eq!(first.session_timeout_ms, 30_000);
+
+        let second =
+            MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req("c-1"), 13_000)
+                .unwrap();
+        assert!(!second.new_session);
+
+        // Clones of MasterFilesystem share the same session map.
+        let shared = fs.clone();
+        let sessions = shared.session_map.read();
+        let s = sessions.get("c-1").unwrap();
+        assert_eq!(s.started_at, 1_000);
+        assert_eq!(s.last_heartbeat, 13_000);
+        assert_eq!(s.expire_at, 43_000);
+        assert_eq!(s.pid, Some(4242));
+        assert_eq!(s.mount_point.as_deref(), Some("/mnt/curvine"));
+        assert_eq!(s.address.hostname, "client-host");
+        assert!(sessions.is_live("c-1", 43_000));
+        assert!(!sessions.is_live("c-1", 43_001));
+    }
+
+    #[test]
+    fn client_heartbeat_starts_a_new_lease_epoch_after_demotion() {
+        use curvine_raft::raft::RoleState;
+
+        // Publishes the process-global session gauge (#1885 review).
+        let _metric_serial = crate::master::Master::metric_test_serial();
+        let fs = client_heartbeat_fs(&Utils::rand_str(6));
+
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        fs.master_monitor.set_term_for_test(1);
+        MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req("c-1"), 1_000).unwrap();
+        MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req("c-2"), 1_000).unwrap();
+        assert_eq!(fs.session_map.read().created_at(), 1_000);
+        assert_eq!(fs.session_map.read().len(), 2);
+
+        // A demoted master must reject the heartbeat and leave the map untouched,
+        // so it cannot own a lease in an epoch it never adopted.
+        fs.master_monitor.set_role_for_test(RoleState::Follower);
+        let err = MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req("c-1"), 2_000)
+            .expect_err("a standby must not renew a client session");
+        assert!(
+            matches!(err.kind(), ErrorKind::NotLeaderMaster),
+            "a standby must answer NotLeaderMaster, got {:?}",
+            err.kind()
+        );
+        assert_eq!(fs.session_map.read().created_at(), 1_000);
+        assert_eq!(
+            fs.session_map.read().get("c-1").unwrap().last_heartbeat,
+            1_000,
+            "the standby heartbeat must not renew the lease"
+        );
+
+        // Promotion carries a higher term: the previous term's sessions are gone
+        // and the grace window restarts at promotion, not at process start.
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        fs.master_monitor.set_term_for_test(2);
+        let rep = MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req("c-1"), 30_000)
+            .unwrap();
+        assert!(
+            rep.new_session,
+            "the new term must not inherit the old session"
+        );
+
+        let sessions = fs.session_map.read();
+        assert_eq!(
+            sessions.created_at(),
+            30_000,
+            "the lease epoch must restart when a new term is adopted"
+        );
+        assert_eq!(sessions.len(), 1);
+        assert!(
+            sessions.get("c-2").is_none(),
+            "sessions from before the demotion must not survive the new term"
+        );
+    }
+
+    #[test]
+    fn process_client_heartbeat_lease_comes_from_the_master_timeout() {
+        // Publishes the process-global session gauge (#1885 review).
+        let _metric_serial = crate::master::Master::metric_test_serial();
+        let fs = client_heartbeat_fs(&Utils::rand_str(6));
+
+        // The client asks for a lease far longer than the master allows; the
+        // enforced window must stay the master's `client_session_timeout`.
+        let mut header = client_heartbeat_req("greedy-client");
+        header.heartbeat_interval_ms = 3_600_000;
+
+        let first = MasterHandler::process_client_heartbeat(&fs, header, 1_000).unwrap();
+        assert_eq!(first.session_timeout_ms, 30_000);
+
+        let sessions = fs.session_map.read();
+        let s = sessions.get("greedy-client").unwrap();
+        assert_eq!(
+            s.expire_at - s.last_heartbeat,
+            30_000,
+            "a client-reported interval must never widen the enforced lease"
+        );
+        assert_eq!(
+            s.heartbeat_interval_ms, 3_600_000,
+            "the reported interval is still recorded for diagnostics"
+        );
+    }
+
+    #[test]
+    fn process_client_heartbeat_rejects_empty_client_name() {
+        let fs = client_heartbeat_fs(&Utils::rand_str(6));
+
+        let err = MasterHandler::process_client_heartbeat(&fs, client_heartbeat_req(""), 0)
+            .expect_err("empty client_name must be rejected");
+        assert!(err.to_string().contains("non-empty client_name"));
+        assert!(fs.session_map.read().is_empty());
     }
 
     #[test]
@@ -1542,7 +3879,7 @@ mod tests {
         // Client verdicts are aggregated by `record_client_compat`, not here.
         MasterHandler::check_peer_compatibility(
             "client",
-            "client:10.0.0.1",
+            "client:192.0.2.1",
             &warned,
             CompatibilityMode::Diagnose,
             CompatibilityVerdict::MissingInfo,
@@ -1586,5 +3923,1340 @@ mod tests {
     fn test_metrics() -> &'static MasterMetrics {
         Master::init_test_metrics();
         Master::get_metrics().unwrap()
+    }
+
+    /// A handler backed by a real master service so RPC handlers can be
+    /// exercised through `RpcContext` without the network layer.
+    fn test_rpc_handler(name: &str) -> (Master, MasterHandler) {
+        use curvine_config::JournalConf;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir = Utils::test_sub_dir(format!("rpc-handler/meta-{name}"));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir = Utils::test_sub_dir(format!("rpc-handler/journal-{name}"));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        (master, handler)
+    }
+
+    #[test]
+    fn metrics_report_acknowledges_a_header_it_cannot_decode() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        // Garbage header: the handler must not decode reports any more, so an
+        // older client keeps advancing its watermarks instead of failing every
+        // interval. The old body returned a parse error here.
+        let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+            .header(BytesMut::from(&b"not-protobuf"[..]))
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        let response = handler
+            .metrics_report(&mut ctx)
+            .expect("a garbage report header must still be acknowledged");
+
+        let decoded: MetricsReportResponse = response
+            .parse_header()
+            .expect("the acknowledgement must decode as MetricsReportResponse");
+        assert_eq!(decoded, MetricsReportResponse {});
+    }
+
+    #[test]
+    fn metrics_report_registers_no_per_instance_series() {
+        // The registry is process-global; serialize against the tests that
+        // assert exact gauge state.
+        let _metric_serial = Master::metric_test_serial();
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        let gauge = "test_handler_reported_client_gauge";
+        for instance in ["handler-report-a", "handler-report-b"] {
+            let req = MetricsReportRequest {
+                instance: instance.to_string(),
+                source: String::new(),
+                metrics: ProtoUtils::metrics_report_to_pb(vec![MetricValue {
+                    metric_type: MetricType::Gauge,
+                    name: gauge.to_string(),
+                    value: 1.0,
+                    tags: HashMap::new(),
+                }]),
+            };
+            let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+                .proto_header(req)
+                .build();
+            let mut ctx = RpcContext::new(&msg);
+            handler
+                .metrics_report(&mut ctx)
+                .expect("a valid report must still be acknowledged");
+        }
+
+        // This is the cardinality fix itself: restoring ingestion for any
+        // instance must fail here.
+        let leaked = Metrics::registry().gather().iter().any(|family| {
+            family.get_metric().iter().any(|metric| {
+                metric.get_label().iter().any(|label| {
+                    label.get_name() == MasterMetrics::INSTANCE_LABEL
+                        && matches!(label.get_value(), "handler-report-a" | "handler-report-b")
+                })
+            })
+        });
+        assert!(!leaked, "reports must not register per-instance series");
+        assert!(
+            Metrics::get(gauge).is_none(),
+            "the reported gauge family must not be registered"
+        );
+    }
+
+    fn trash_entry(path: &str, delete_ms: i64) -> TrashEntry {
+        TrashEntry {
+            path: path.to_string(),
+            origin: path.to_string(),
+            delete_ms,
+            status: FileStatus::default(),
+        }
+    }
+
+    fn trash_paths(entries: &[TrashEntryProto]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.path.as_str()).collect()
+    }
+
+    #[test]
+    fn encode_trash_page_carries_the_scan_cursor_only_when_more_entries_remain() {
+        let listing = TrashListing {
+            entries: vec![
+                trash_entry("/.Trash/1-a", 10),
+                trash_entry("/.Trash/2-a", 20),
+            ],
+            next: Some(TrashCursor {
+                path: "/.Trash/2-a".to_string(),
+            }),
+        };
+
+        let (page, token) = encode_trash_page(listing, usize::MAX);
+        assert_eq!(trash_paths(&page), vec!["/.Trash/1-a", "/.Trash/2-a"]);
+        assert_eq!(token.as_deref(), Some("/.Trash/2-a"));
+
+        let listing = TrashListing {
+            entries: vec![trash_entry("/.Trash/3-a", 30)],
+            next: None,
+        };
+        let (page, token) = encode_trash_page(listing, usize::MAX);
+        assert_eq!(trash_paths(&page), vec!["/.Trash/3-a"]);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn encode_trash_page_enforces_the_encoded_byte_budget() {
+        let entries = vec![
+            trash_entry("/.Trash/1-a", 10),
+            trash_entry("/.Trash/2-a", 20),
+        ];
+        let first_size = ProtoUtils::trash_entry_to_pb(entries[0].clone()).encoded_len();
+
+        let listing = TrashListing {
+            entries,
+            next: Some(TrashCursor {
+                path: "/.Trash/2-a".to_string(),
+            }),
+        };
+        let (page, token) = encode_trash_page(listing, first_size);
+        assert_eq!(trash_paths(&page), vec!["/.Trash/1-a"]);
+        assert_eq!(token.as_deref(), Some("/.Trash/1-a"));
+    }
+
+    #[test]
+    fn encode_trash_page_skips_entries_that_cannot_fit_any_page() {
+        let normal = trash_entry("/.Trash/2-a", 20);
+        let normal_size = ProtoUtils::trash_entry_to_pb(normal.clone()).encoded_len();
+        let mut oversized = trash_entry("/.Trash/1-a", 10);
+        oversized.origin = format!("/data/{}", "x".repeat(normal_size));
+
+        // The first entry alone exceeds the budget: it is skipped, the page
+        // still returns the entries that fit, and the cursor moves past it.
+        let listing = TrashListing {
+            entries: vec![oversized.clone(), normal.clone()],
+            next: None,
+        };
+        let (page, token) = encode_trash_page(listing, normal_size);
+        assert_eq!(trash_paths(&page), vec!["/.Trash/2-a"]);
+        assert!(token.is_none());
+
+        // A skipped entry must never be handed back as the first entry of the
+        // next page: the resume key comes from the scan cursor.
+        let listing = TrashListing {
+            entries: vec![oversized],
+            next: Some(TrashCursor {
+                path: "/.Trash/1-a".to_string(),
+            }),
+        };
+        let (page, token) = encode_trash_page(listing, normal_size);
+        assert!(page.is_empty());
+        assert_eq!(token.as_deref(), Some("/.Trash/1-a"));
+    }
+
+    #[test]
+    fn parse_trash_page_token_rejects_invalid_tokens() {
+        for token in ["", "invalid", "no-leading-slash", "10:/.Trash/1-a"] {
+            assert!(
+                parse_trash_page_token(token).is_err(),
+                "token {token} should be rejected"
+            );
+        }
+
+        let cursor = parse_trash_page_token("/.Trash/1-a").unwrap();
+        assert_eq!(cursor.path, "/.Trash/1-a");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod read_cache_tests {
+    use super::*;
+    use crate::master::{journal::JournalSystem, Master};
+    use curvine_config::ClusterConf;
+    use curvine_model::{
+        CommitBlock, CreateFileOptsBuilder, FileAllocOpts, OpenFlags, SetAttrOptsBuilder,
+        StorageInfo, TtlAction,
+    };
+    use curvine_runtime::common::Utils;
+    use std::cell::RefCell;
+    const M: i64 = 1 << 20;
+
+    type HeartbeatHook = Box<dyn FnOnce(&MasterFilesystem)>;
+    thread_local! {
+        static HEARTBEAT_HOOKS: RefCell<[Option<HeartbeatHook>; 2]> = RefCell::new([None, None]);
+    }
+    pub(super) fn heartbeat_hook(fs: &MasterFilesystem, stage: usize) {
+        let hook = HEARTBEAT_HOOKS.with(|hooks| hooks.borrow_mut()[stage].take());
+        if let Some(hook) = hook {
+            hook(fs);
+        }
+    }
+    struct Hooks;
+    impl Drop for Hooks {
+        fn drop(&mut self) {
+            HEARTBEAT_HOOKS.with(|hooks| *hooks.borrow_mut() = [None, None]);
+        }
+    }
+    fn hook(stage: usize, f: impl FnOnce(&MasterFilesystem) + 'static) -> Hooks {
+        HEARTBEAT_HOOKS.with(|hooks| hooks.borrow_mut()[stage] = Some(Box::new(f)));
+        Hooks
+    }
+
+    #[test]
+    fn read_cache_metrics_record_real_heartbeat_settlement() {
+        let fs = fixture(true);
+        let metrics = &Master::get_metrics().unwrap().read_cache_reservation;
+        let before = (
+            metrics.issued.get(),
+            metrics.confirmed.get(),
+            metrics.released_bytes.get(),
+        );
+        let c = create(&fs, "/metrics-c", false);
+        let b = create(&fs, "/metrics-b", true);
+        close(&fs, "/metrics-b", &b, false, true);
+        let token = heartbeat(&fs, 2, None, HeartbeatStatus::Running).cache_reservation_fence;
+        assert!(token.is_some());
+        heartbeat(&fs, 2, None, HeartbeatStatus::Running); // identical retry
+        heartbeat(&fs, 3, token.clone(), HeartbeatStatus::Running);
+        heartbeat(&fs, 4, token, HeartbeatStatus::Running); // duplicate ACK
+
+        // Global metrics can also be updated by concurrently running tests.
+        assert!(metrics.issued.get() > before.0);
+        assert!(metrics.confirmed.get() > before.1);
+        assert!(metrics.released_bytes.get() >= before.2 + 4 * M);
+        let mut wm = fs.worker_manager.write();
+        let w = wm.worker_map.workers.get_mut(&100).unwrap();
+        assert_eq!(w.scheduled_blocks[&c.block.id].1, 16 * M);
+        assert_eq!(w.take_read_cache_reservation_events(), Default::default());
+    }
+
+    #[test]
+    fn read_cache_demotion_cannot_roll_capacity_back_or_consume_other_credit() {
+        use curvine_raft::raft::RoleState;
+        for stage in 0..3 {
+            for term_change in [false, true] {
+                let fs = fixture(true);
+                let stale = heartbeat_request(Some(2), None, HeartbeatStatus::Running, 104 * M);
+                MasterHandler::process_worker_heartbeat(fs.clone(), stale.clone()).unwrap();
+                MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    heartbeat_request(Some(3), None, HeartbeatStatus::Running, 100 * M),
+                )
+                .unwrap();
+                let c = create(&fs, "/c", false);
+                let b = create(&fs, "/b", true);
+                close(&fs, "/b", &b, false, true);
+                let token = MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    heartbeat_request(Some(4), None, HeartbeatStatus::Running, 100 * M),
+                )
+                .unwrap()
+                .cache_reservation_fence;
+                assert!(token.is_some());
+                MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    heartbeat_request(Some(5), token, HeartbeatStatus::Running, 100 * M),
+                )
+                .unwrap();
+                assert_eq!(credit(&fs), 16 * M);
+                fs.worker_manager.write().remove_block(100, 999);
+                let change = move |fs: &MasterFilesystem| {
+                    fs.master_monitor.set_role_for_test(RoleState::Follower);
+                    if term_change {
+                        fs.master_monitor
+                            .set_term_for_test(fs.master_monitor.term() + 1);
+                    }
+                };
+                // Dispatch already selected the active path. Change role before
+                // entry, before acquiring wm, or after accounting but before ACK.
+                let _hook = if stage == 0 {
+                    change(&fs);
+                    None
+                } else {
+                    Some(hook(stage - 1, change))
+                };
+                assert!(MasterHandler::process_worker_heartbeat(fs.clone(), stale).is_err());
+                assert_eq!(
+                    fs.worker_manager.read().get_worker(100).unwrap().available,
+                    100 * M
+                );
+                fs.master_monitor.set_role_for_test(RoleState::Leader);
+                let response = MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    heartbeat_request(Some(6), None, HeartbeatStatus::Running, 100 * M),
+                )
+                .unwrap();
+                assert!(
+                    !response.cmds.is_empty(),
+                    "rejected response cannot lose pending commands"
+                );
+                let wm = fs.worker_manager.read();
+                let w = wm.get_worker(100).unwrap();
+                assert_eq!(w.scheduled_blocks[&c.block.id].1, 16 * M);
+                assert_eq!(w.allocatable_available(), 84 * M);
+            }
+        }
+    }
+
+    #[test]
+    fn read_cache_confirmation_rechecks_role_and_epoch_under_worker_lock() {
+        use curvine_raft::raft::RoleState;
+        for stage in [0, 1] {
+            for change_term_only in [false, true] {
+                let fs = fixture(true);
+                let c = create(&fs, "/c", false);
+                let b = create(&fs, "/b", true);
+                close(&fs, "/b", &b, false, true);
+                let token =
+                    heartbeat(&fs, 2, None, HeartbeatStatus::Running).cache_reservation_fence;
+                assert!(token.is_some());
+                let _hook = hook(stage, move |fs| {
+                    if change_term_only {
+                        fs.master_monitor
+                            .set_term_for_test(fs.master_monitor.term() + 1);
+                    } else {
+                        fs.master_monitor.set_role_for_test(RoleState::Follower);
+                    }
+                });
+                let ack = heartbeat_request(Some(3), token, HeartbeatStatus::Running, 1024 * M);
+                assert!(MasterHandler::process_worker_heartbeat(fs.clone(), ack.clone()).is_err());
+                assert_eq!(credit(&fs), 20 * M, "old leader must not settle the ACK");
+                fs.master_monitor.set_role_for_test(RoleState::Leader);
+                // With a term change or a post-accounting abort, proof was
+                // revoked. Replaying the ACK must not settle that old batch.
+                if change_term_only || stage == 1 {
+                    MasterHandler::process_worker_heartbeat(fs.clone(), ack).unwrap();
+                    assert_eq!(credit(&fs), 20 * M);
+                }
+                assert_eq!(
+                    fs.worker_manager
+                        .read()
+                        .get_worker(100)
+                        .unwrap()
+                        .scheduled_blocks[&c.block.id]
+                        .1,
+                    16 * M
+                );
+            }
+        }
+    }
+
+    fn session_request(
+        session: &str,
+        status: HeartbeatStatus,
+        sequence: Option<u64>,
+        available: i64,
+    ) -> WorkerHeartbeatRequest {
+        let mut request = heartbeat_request(sequence, None, status, available);
+        request.worker_session_id = Some(session.into());
+        request
+    }
+
+    #[test]
+    fn read_cache_retired_running_and_end_cannot_replace_confirmed_session() {
+        for lost in [false, true] {
+            for status in [HeartbeatStatus::Running, HeartbeatStatus::End] {
+                let fs = fixture(true);
+                let old = session_request("session", status, Some(2), 104 * M);
+                MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    session_request("replacement", HeartbeatStatus::Start, None, 100 * M),
+                )
+                .unwrap();
+                MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    session_request("replacement", HeartbeatStatus::Running, Some(1), 100 * M),
+                )
+                .unwrap();
+                let c = create(&fs, "/c", false);
+                let b = create(&fs, "/b", true);
+                close(&fs, "/b", &b, false, true);
+                let token = MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    session_request("replacement", HeartbeatStatus::Running, Some(2), 100 * M),
+                )
+                .unwrap()
+                .cache_reservation_fence;
+                assert!(token.is_some());
+                let mut ack =
+                    session_request("replacement", HeartbeatStatus::Running, Some(3), 100 * M);
+                ack.cache_reservation_fence_ack = token;
+                MasterHandler::process_worker_heartbeat(fs.clone(), ack).unwrap();
+                fs.worker_manager.write().remove_block(100, 999);
+                fs.worker_manager
+                    .write()
+                    .worker_map
+                    .workers
+                    .get_mut(&100)
+                    .unwrap()
+                    .last_update = 1;
+                if lost {
+                    fs.worker_manager.write().mark_passive_worker_expired(100);
+                }
+                let error = MasterHandler::process_worker_heartbeat(fs.clone(), old).unwrap_err();
+                assert!(error.to_string().contains("NotRegistered"));
+                {
+                    let wm = fs.worker_manager.read();
+                    let w = &wm.worker_map.workers[&100];
+                    assert_eq!(w.worker_session_id, "replacement");
+                    assert_eq!(w.available, 100 * M);
+                    assert_eq!(
+                        w.last_update, 1,
+                        "old process cannot refresh current liveness"
+                    );
+                    assert_eq!(w.scheduled_blocks[&c.block.id].1, 16 * M);
+                }
+                let response = MasterHandler::process_worker_heartbeat(
+                    fs.clone(),
+                    session_request("replacement", HeartbeatStatus::Running, Some(4), 100 * M),
+                )
+                .unwrap();
+                assert!(!response.cmds.is_empty());
+                assert_eq!(credit(&fs), 16 * M);
+                assert_eq!(
+                    fs.worker_manager
+                        .read()
+                        .get_worker(100)
+                        .unwrap()
+                        .allocatable_available(),
+                    84 * M
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_cache_start_retry_keeps_old_heartbeats_out_of_registration_gap() {
+        for stale_status in [HeartbeatStatus::Running, HeartbeatStatus::End] {
+            let fs = fixture(true);
+            let start = session_request("replacement", HeartbeatStatus::Start, None, 100 * M);
+            // First response was lost; retry exactly the same Start.
+            for _ in 0..2 {
+                MasterHandler::process_worker_heartbeat(fs.clone(), start.clone()).unwrap();
+            }
+            assert!(fs.worker_manager.read().get_worker(100).is_none());
+            let old = session_request("session", stale_status, Some(999), 104 * M);
+            assert!(MasterHandler::process_worker_heartbeat(fs.clone(), old).is_err());
+            assert!(fs.worker_manager.read().get_worker(100).is_none());
+            let first = session_request("replacement", HeartbeatStatus::Running, Some(1), 100 * M);
+            for _ in 0..2 {
+                MasterHandler::process_worker_heartbeat(fs.clone(), first.clone()).unwrap();
+            }
+            let b = create(&fs, "/b", true);
+            close(&fs, "/b", &b, false, true);
+            let token = MasterHandler::process_worker_heartbeat(
+                fs.clone(),
+                session_request("replacement", HeartbeatStatus::Running, Some(2), 100 * M),
+            )
+            .unwrap()
+            .cache_reservation_fence;
+            assert!(
+                token.is_some(),
+                "legitimate restart must still confirm new cache files"
+            );
+            let mut ack =
+                session_request("replacement", HeartbeatStatus::Running, Some(3), 100 * M);
+            ack.cache_reservation_fence_ack = token;
+            MasterHandler::process_worker_heartbeat(fs.clone(), ack.clone()).unwrap();
+            MasterHandler::process_worker_heartbeat(fs.clone(), ack).unwrap();
+            assert_eq!(credit(&fs), 0);
+        }
+    }
+
+    #[test]
+    fn read_cache_passive_start_keeps_expected_session_through_promotion() {
+        use crate::master::MasterMonitor;
+        use curvine_raft::raft::{FollowerReadinessMonitor, RoleState};
+        use curvine_runtime::sync::StateCtl;
+        let mut fs = fixture(true);
+        let readiness = FollowerReadinessMonitor::default();
+        readiness.observe_raft_state(RoleState::Follower, 1, 2, 0);
+        fs.master_monitor = MasterMonitor::with_follower_readiness(
+            StateCtl::new(RoleState::Follower.into()),
+            StateCtl::new(0),
+            readiness.clone(),
+        );
+        MasterHandler::process_worker_heartbeat_passive(
+            fs.clone(),
+            session_request("replacement", HeartbeatStatus::Start, None, 100 * M),
+        )
+        .unwrap();
+        readiness.observe_raft_state(RoleState::Leader, 2, 1, 0);
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        assert!(MasterHandler::process_worker_heartbeat(
+            fs.clone(),
+            session_request("session", HeartbeatStatus::Running, Some(999), 104 * M)
+        )
+        .is_err());
+        MasterHandler::process_worker_heartbeat(
+            fs.clone(),
+            session_request("replacement", HeartbeatStatus::Running, Some(1), 100 * M),
+        )
+        .unwrap();
+        let wm = fs.worker_manager.read();
+        assert_eq!(wm.get_worker(100).unwrap().worker_session_id, "replacement");
+        assert_eq!(wm.get_worker(100).unwrap().available, 100 * M);
+    }
+
+    #[test]
+    fn read_cache_rejected_start_preserves_current_session_and_watermark() {
+        let fs = fixture(true);
+        fs.worker_manager
+            .write()
+            .fill_read_cache_pending_starts_for_test(1000);
+        let start = session_request("replacement", HeartbeatStatus::Start, None, 100 * M);
+        let error = MasterHandler::process_worker_heartbeat(fs.clone(), start).unwrap_err();
+        assert!(error.to_string().contains("pending registration limit"));
+        {
+            let wm = fs.worker_manager.read();
+            let w = wm.get_worker(100).unwrap();
+            assert_eq!(w.worker_session_id, "session");
+            assert!(!w.accepts_read_cache_capacity(None));
+        }
+        let stray = session_request("unregistered", HeartbeatStatus::Running, Some(999), 104 * M);
+        assert!(MasterHandler::process_worker_heartbeat(fs.clone(), stray).is_err());
+        heartbeat(&fs, 2, None, HeartbeatStatus::Running);
+    }
+
+    #[test]
+    fn read_cache_aba_failback_reregisters_restarted_worker_without_accepting_old_running() {
+        use curvine_raft::raft::RoleState;
+        for expired in [false, true] {
+            // No passive reports: A retains session 1 while B registers session 2.
+            assert!(!ClusterConf::default().worker.follower_reports_enabled);
+            let a = fixture(true);
+            let b = fixture(true);
+            a.master_monitor.set_term_for_test(1);
+            a.master_monitor.set_role_for_test(RoleState::Follower);
+            b.master_monitor.set_term_for_test(2);
+            b.master_monitor.set_applied_term_for_test(2);
+            let start = session_request("replacement", HeartbeatStatus::Start, None, 100 * M);
+            let running =
+                session_request("replacement", HeartbeatStatus::Running, Some(1), 100 * M);
+            MasterHandler::process_worker_heartbeat(b.clone(), start.clone()).unwrap();
+            MasterHandler::process_worker_heartbeat(b.clone(), running.clone()).unwrap();
+            b.master_monitor.set_role_for_test(RoleState::Follower);
+            a.master_monitor.set_term_for_test(3);
+            a.master_monitor.set_applied_term_for_test(3);
+            a.master_monitor.set_role_for_test(RoleState::Leader);
+            assert!(a.master_monitor.is_serving());
+            if expired {
+                a.worker_manager.write().worker_map.remove_expired(100);
+            }
+            let error =
+                MasterHandler::process_worker_heartbeat(a.clone(), running.clone()).unwrap_err();
+            assert!(matches!(error, FsError::InProgress(_)));
+            assert!(error.to_string().starts_with("NotRegistered:"));
+            // The worker responds through Start + inventory, never by replacing
+            // session 1's capacity with a mismatched Running sample.
+            for _ in 0..2 {
+                MasterHandler::process_worker_heartbeat(a.clone(), start.clone()).unwrap();
+            }
+            assert!(a.worker_manager.read().get_worker(100).is_none());
+            let report = || curvine_model::BlockReportList {
+                cluster_id: "curvine".into(),
+                worker_id: 100,
+                full_report: true,
+                total_len: 0,
+                report_id: 42,
+                batch_index: Some(0),
+                blocks: vec![],
+            };
+            a.block_report(report(), None).unwrap();
+            a.block_report(report(), None).unwrap(); // lost final report response
+            assert_eq!(a.full_report_completed_round(100), Some(42));
+            for _ in 0..2 {
+                MasterHandler::process_worker_heartbeat(a.clone(), running.clone()).unwrap();
+            }
+            let c = create(&a, "/c", false);
+            let cached = create(&a, "/cached", true);
+            close(&a, "/cached", &cached, false, true);
+            let token = MasterHandler::process_worker_heartbeat(
+                a.clone(),
+                session_request("replacement", HeartbeatStatus::Running, Some(2), 100 * M),
+            )
+            .unwrap()
+            .cache_reservation_fence;
+            assert!(token.is_some(), "new session must resume confirmation");
+            let mut ack =
+                session_request("replacement", HeartbeatStatus::Running, Some(3), 100 * M);
+            ack.cache_reservation_fence_ack = token;
+            MasterHandler::process_worker_heartbeat(a.clone(), ack.clone()).unwrap();
+            MasterHandler::process_worker_heartbeat(a.clone(), ack).unwrap();
+            for status in [HeartbeatStatus::Running, HeartbeatStatus::End] {
+                assert!(MasterHandler::process_worker_heartbeat(
+                    a.clone(),
+                    session_request("session", status, Some(999), 104 * M),
+                )
+                .is_err());
+            }
+            let wm = a.worker_manager.read();
+            let w = wm.get_worker(100).unwrap();
+            assert_eq!(w.worker_session_id, "replacement");
+            assert_eq!(w.scheduled_blocks[&c.block.id].1, 16 * M);
+            assert_eq!(w.scheduled_bytes, 16 * M);
+            assert_eq!(w.allocatable_available(), 84 * M);
+        }
+    }
+
+    pub(crate) fn fixture(enabled: bool) -> MasterFilesystem {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.read_cache_reservation_enabled = enabled;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("read-cache-optin-{}", Utils::rand_str(12)));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("read-cache-optin-journal-{}", Utils::rand_str(12)));
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        heartbeat(&fs, 1, None, HeartbeatStatus::Running);
+        fs
+    }
+    pub(crate) fn heartbeat(
+        fs: &MasterFilesystem,
+        sequence: u64,
+        ack: Option<String>,
+        status: HeartbeatStatus,
+    ) -> WorkerHeartbeatResponse {
+        MasterHandler::process_worker_heartbeat(
+            fs.clone(),
+            heartbeat_request(Some(sequence), ack, status, 1024 * M),
+        )
+        .unwrap()
+    }
+    fn heartbeat_request(
+        sequence: Option<u64>,
+        ack: Option<String>,
+        status: HeartbeatStatus,
+        available: i64,
+    ) -> WorkerHeartbeatRequest {
+        WorkerHeartbeatRequest {
+            cluster_id: "curvine".into(),
+            worker_id: 100,
+            address: ProtoUtils::worker_address_to_pb(&WorkerInfo::default().address),
+            worker_session_id: Some("session".into()),
+            capacity_snapshot_seq: sequence,
+            cache_reservation_fence_ack: ack,
+            status: status.into(),
+            storages: vec![ProtoUtils::storage_info_to_pb(StorageInfo {
+                storage_id: "disk".into(),
+                capacity: 1024 * M,
+                available,
+                ..Default::default()
+            })],
+            ..Default::default()
+        }
+    }
+    pub(crate) fn create(
+        fs: &MasterFilesystem,
+        path: &str,
+        cache: bool,
+    ) -> curvine_model::LocatedBlock {
+        fs.create_with_opts(
+            path,
+            CreateFileOptsBuilder::new()
+                .block_size(16 * M)
+                .ttl_action(if cache {
+                    TtlAction::Delete
+                } else {
+                    TtlAction::None
+                })
+                .build(),
+            OpenFlags::new_create(),
+        )
+        .unwrap();
+        fs.add_block(path, None, Default::default(), vec![], vec![], 0, None)
+            .unwrap()
+    }
+    pub(crate) fn close(
+        fs: &MasterFilesystem,
+        path: &str,
+        b: &curvine_model::LocatedBlock,
+        flush: bool,
+        publish: bool,
+    ) {
+        let mut cb = CommitBlock::from(b);
+        cb.block_len = 4 * M;
+        fs.complete_file(
+            path,
+            None,
+            4 * M,
+            vec![cb],
+            "",
+            flush,
+            publish.then(|| SetAttrOptsBuilder::new().ufs_mtime(123).build()),
+        )
+        .unwrap();
+    }
+    pub(crate) fn credit(fs: &MasterFilesystem) -> i64 {
+        fs.worker_manager
+            .read()
+            .get_worker(100)
+            .unwrap()
+            .scheduled_bytes
+    }
+
+    #[test]
+    fn read_cache_optin_full_path_and_default_native_paths() {
+        for enabled in [false, true] {
+            for cache in [false, true] {
+                for via_setattr in [false, true] {
+                    let fs = fixture(enabled);
+                    let c = create(&fs, "/c-writing", false);
+                    let b = create(&fs, "/b-cache", cache);
+                    close(&fs, "/b-cache", &b, false, !via_setattr);
+                    if via_setattr {
+                        fs.rename("/b-cache", "/renamed", curvine_model::RenameFlags::empty())
+                            .unwrap();
+                        fs.set_attr("/renamed", SetAttrOptsBuilder::new().ufs_mtime(123).build())
+                            .unwrap();
+                    }
+                    let token =
+                        heartbeat(&fs, 2, None, HeartbeatStatus::Running).cache_reservation_fence;
+                    assert_eq!(token.is_some(), enabled && cache);
+                    heartbeat(&fs, 3, token.clone(), HeartbeatStatus::Running);
+                    heartbeat(&fs, 4, token, HeartbeatStatus::Running);
+                    assert_eq!(credit(&fs), if enabled && cache { 16 * M } else { 20 * M });
+                    assert_eq!(
+                        fs.worker_manager
+                            .read()
+                            .get_worker(100)
+                            .unwrap()
+                            .scheduled_blocks[&c.block.id]
+                            .1,
+                        16 * M
+                    );
+                    assert!(fs.worker_manager.read().get_worker(100).unwrap().is_live());
+                    if !enabled {
+                        assert!(fs
+                            .worker_manager
+                            .read()
+                            .get_worker(100)
+                            .unwrap()
+                            .read_cache_reservation
+                            .is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_cache_mutations_revoke_frozen_credits() {
+        for mutation in 0..8 {
+            let fs = fixture(true);
+            let b = create(&fs, "/b", true);
+            close(&fs, "/b", &b, false, true);
+            let token = heartbeat(&fs, 2, None, HeartbeatStatus::Running)
+                .cache_reservation_fence
+                .unwrap();
+            match mutation {
+                0 => {
+                    fs.open_file(
+                        "/b",
+                        CreateFileOptsBuilder::new().build(),
+                        OpenFlags::new_write_only(),
+                    )
+                    .unwrap();
+                }
+                1 => {
+                    fs.create_with_opts(
+                        "/b",
+                        CreateFileOptsBuilder::new().build(),
+                        OpenFlags::new_create().set_overwrite(true),
+                    )
+                    .unwrap();
+                }
+                2 => {
+                    fs.resize("/b", FileAllocOpts::with_truncate(4 * M))
+                        .unwrap();
+                }
+                3 => {
+                    fs.assign_worker("/b", b.block.clone(), Default::default(), vec![])
+                        .unwrap();
+                }
+                4 => close(&fs, "/b", &b, false, true),
+                5 => close(&fs, "/b", &b, true, false),
+                6 => {
+                    let mut changed = CommitBlock::from(&b);
+                    changed.block_len = 8 * M;
+                    fs.complete_file("/b", None, 8 * M, vec![changed], "", false, None)
+                        .unwrap();
+                }
+                _ => {
+                    fs.master_monitor
+                        .set_term_for_test(fs.master_monitor.term() + 1);
+                }
+            }
+            let before = credit(&fs);
+            heartbeat(&fs, 3, Some(token), HeartbeatStatus::Running);
+            assert_eq!(credit(&fs), before, "mutation={mutation}");
+            assert!(fs.worker_manager.read().get_worker(100).unwrap().is_live());
+        }
+    }
+
+    #[test]
+    fn read_cache_flush_and_legacy_heartbeat_keep_budget_and_commands() {
+        let fs = fixture(true);
+        let b = create(&fs, "/b", true);
+        close(&fs, "/b", &b, true, true);
+        assert!(heartbeat(&fs, 2, None, HeartbeatStatus::Running)
+            .cache_reservation_fence
+            .is_none());
+        assert_eq!(credit(&fs), 4 * M);
+        close(&fs, "/b", &b, false, true);
+        let token = heartbeat(&fs, 3, None, HeartbeatStatus::Running).cache_reservation_fence;
+        assert!(token.is_some());
+        fs.worker_manager.write().remove_block(100, 999);
+        let mut req = WorkerHeartbeatRequest {
+            cluster_id: "curvine".into(),
+            address: ProtoUtils::worker_address_to_pb(&WorkerInfo::default().address),
+            worker_session_id: Some("session".into()),
+            status: HeartbeatStatus::Running.into(),
+            cache_reservation_fence_ack: token,
+            ..Default::default()
+        };
+        req.storages
+            .push(ProtoUtils::storage_info_to_pb(StorageInfo {
+                storage_id: "disk".into(),
+                capacity: 1024 * M,
+                available: 1024 * M,
+                ..Default::default()
+            }));
+        let response = MasterHandler::process_worker_heartbeat(fs.clone(), req).unwrap();
+        assert!(response.cache_reservation_fence.is_none());
+        assert!(!response.cmds.is_empty());
+        assert_eq!(credit(&fs), 4 * M);
+        assert!(fs.worker_manager.read().get_worker(100).unwrap().is_live());
+    }
+
+    #[test]
+    fn read_cache_same_session_start_drops_proof_without_changing_registration() {
+        let fs = fixture(true);
+        let b = create(&fs, "/before-start", true);
+        close(&fs, "/before-start", &b, false, true);
+        let old = heartbeat(&fs, 2, None, HeartbeatStatus::Running).cache_reservation_fence;
+        assert!(old.is_some());
+        // A retried Start remains the existing same-session no-op for liveness
+        // and replicas; only optional confirmation state is forgotten.
+        for _ in 0..2 {
+            let response = heartbeat(&fs, 3, None, HeartbeatStatus::Start);
+            assert!(response.cache_reservation_fence.is_none());
+            assert_eq!(credit(&fs), 4 * M);
+            assert!(fs.worker_manager.read().get_worker(100).unwrap().is_live());
+        }
+        heartbeat(&fs, 4, old, HeartbeatStatus::Running);
+        assert_eq!(credit(&fs), 4 * M);
+        let fresh = create(&fs, "/after-start", true);
+        close(&fs, "/after-start", &fresh, false, true);
+        let token = heartbeat(&fs, 5, None, HeartbeatStatus::Running).cache_reservation_fence;
+        assert!(token.is_some());
+        heartbeat(&fs, 6, token, HeartbeatStatus::Running);
+        assert_eq!(credit(&fs), 4 * M);
+    }
+    #[test]
+    fn read_cache_reordered_capacity_cannot_reclaim_confirmed_bytes_again() {
+        for event in 0..5 {
+            let fs = fixture(true);
+            let old = heartbeat_request(Some(2), None, HeartbeatStatus::Running, 104 * M);
+            MasterHandler::process_worker_heartbeat(fs.clone(), old.clone()).unwrap();
+            let fresh = |sequence, ack| {
+                heartbeat_request(Some(sequence), ack, HeartbeatStatus::Running, 100 * M)
+            };
+            MasterHandler::process_worker_heartbeat(fs.clone(), fresh(3, None)).unwrap();
+            let c = create(&fs, "/c", false);
+            let b = create(&fs, "/b", true);
+            close(&fs, "/b", &b, false, true);
+            let token = MasterHandler::process_worker_heartbeat(fs.clone(), fresh(4, None))
+                .unwrap()
+                .cache_reservation_fence;
+            assert!(token.is_some());
+            MasterHandler::process_worker_heartbeat(fs.clone(), fresh(5, token)).unwrap();
+            assert_eq!(credit(&fs), 16 * M);
+            let mut stale = old;
+            match event {
+                1 => {
+                    heartbeat(&fs, 6, None, HeartbeatStatus::Start);
+                }
+                2 => fs
+                    .master_monitor
+                    .set_term_for_test(fs.master_monitor.term() + 1),
+                3 => stale.capacity_snapshot_seq = None,
+                4 => stale.capacity_snapshot_seq = Some(5),
+                _ => {}
+            }
+            fs.worker_manager.write().remove_block(100, 999);
+            fs.worker_manager
+                .write()
+                .worker_map
+                .workers
+                .get_mut(&100)
+                .unwrap()
+                .last_update = 1;
+            let response = MasterHandler::process_worker_heartbeat(fs.clone(), stale).unwrap();
+            assert!(!response.cmds.is_empty());
+            {
+                let wm = fs.worker_manager.read();
+                let worker = wm.get_worker(100).unwrap();
+                assert!(worker.is_live());
+                assert!(worker.last_update > 1);
+                assert_eq!(worker.available, 100 * M, "event={event}");
+                assert_eq!(worker.storage_map["disk"].available, 100 * M);
+            }
+            MasterHandler::process_worker_heartbeat(fs.clone(), fresh(7, None)).unwrap();
+            let wm = fs.worker_manager.read();
+            let worker = wm.get_worker(100).unwrap();
+            assert_eq!(worker.scheduled_bytes, 16 * M, "event={event}");
+            assert_eq!(worker.scheduled_blocks[&c.block.id].1, 16 * M);
+            assert_eq!(worker.available - worker.scheduled_bytes, 84 * M);
+        }
+    }
+
+    #[test]
+    fn read_cache_lost_challenge_response_retries_the_identical_request() {
+        let fs = fixture(true);
+        let c = create(&fs, "/c", false);
+        let b = create(&fs, "/b", true);
+        close(&fs, "/b", &b, false, true);
+        let request = heartbeat_request(Some(2), None, HeartbeatStatus::Running, 1024 * M);
+        let token = MasterHandler::process_worker_heartbeat(fs.clone(), request.clone())
+            .unwrap()
+            .cache_reservation_fence;
+        assert!(token.is_some());
+        // The first response is lost; ClusterConnector retries these same bytes.
+        let retry = MasterHandler::process_worker_heartbeat(fs.clone(), request).unwrap();
+        assert_eq!(retry.cache_reservation_fence, token);
+        assert_eq!(credit(&fs), 20 * M);
+        let ack = heartbeat_request(Some(3), token, HeartbeatStatus::Running, 1024 * M);
+        MasterHandler::process_worker_heartbeat(fs.clone(), ack.clone()).unwrap();
+        MasterHandler::process_worker_heartbeat(fs.clone(), ack).unwrap();
+        let wm = fs.worker_manager.read();
+        let worker = wm.get_worker(100).unwrap();
+        assert_eq!(worker.scheduled_bytes, 16 * M);
+        assert_eq!(worker.scheduled_blocks[&c.block.id].1, 16 * M);
+    }
+
+    #[test]
+    fn read_cache_default_off_and_legacy_capacity_updates_are_unchanged() {
+        for (enabled, legacy) in [(false, false), (false, true), (true, true)] {
+            let fs = fixture(enabled);
+            // A legacy session has never supplied a sequence. An opted-out
+            // Master likewise must not impose the optional sequence gate.
+            let mut request = heartbeat_request(None, None, HeartbeatStatus::Running, 100 * M);
+            if legacy {
+                request.worker_session_id = Some("legacy".into());
+                // Transition from the fixture's modern session through the
+                // normal registration boundary before exercising legacy samples.
+                let mut start = request.clone();
+                start.status = HeartbeatStatus::Start.into();
+                MasterHandler::process_worker_heartbeat(fs.clone(), start).unwrap();
+            } else {
+                request.capacity_snapshot_seq = Some(1);
+            }
+            MasterHandler::process_worker_heartbeat(fs.clone(), request.clone()).unwrap();
+            request.storages[0].available = 104 * M;
+            MasterHandler::process_worker_heartbeat(fs.clone(), request.clone()).unwrap();
+            assert_eq!(
+                fs.worker_manager.read().get_worker(100).unwrap().available,
+                104 * M
+            );
+            // No sequenced view exists for these cases: keep the previous
+            // behavior even when a different session sends Running directly.
+            request.worker_session_id = Some("another-legacy-session".into());
+            request.storages[0].available = 108 * M;
+            MasterHandler::process_worker_heartbeat(fs.clone(), request).unwrap();
+            assert_eq!(
+                fs.worker_manager.read().get_worker(100).unwrap().available,
+                108 * M
+            );
+        }
+    }
+    #[test]
+    fn read_cache_follower_samples_keep_ordering_across_promotion() {
+        use crate::master::MasterMonitor;
+        use curvine_raft::raft::{FollowerReadinessMonitor, RoleState};
+        use curvine_runtime::sync::StateCtl;
+        let mut fs = fixture(true);
+        let request = |seq, available| {
+            heartbeat_request(Some(seq), None, HeartbeatStatus::Running, available * M)
+        };
+        MasterHandler::process_worker_heartbeat(fs.clone(), request(2, 100)).unwrap();
+        let c = create(&fs, "/c", false);
+        let b = create(&fs, "/b", true);
+        close(&fs, "/b", &b, false, true);
+        let token = MasterHandler::process_worker_heartbeat(fs.clone(), request(3, 100))
+            .unwrap()
+            .cache_reservation_fence;
+        assert!(token.is_some());
+        let mut ack = request(4, 100);
+        ack.cache_reservation_fence_ack = token;
+        MasterHandler::process_worker_heartbeat(fs.clone(), ack).unwrap();
+        assert_eq!(credit(&fs), 16 * M);
+        let readiness = FollowerReadinessMonitor::default();
+        readiness.observe_raft_state(RoleState::Follower, 1, 2, 0);
+        fs.master_monitor = MasterMonitor::with_follower_readiness(
+            StateCtl::new(RoleState::Follower.into()),
+            StateCtl::new(0),
+            readiness.clone(),
+        );
+        MasterHandler::process_worker_heartbeat_passive(
+            fs.clone(),
+            heartbeat_request(None, None, HeartbeatStatus::Start, 108 * M),
+        )
+        .unwrap();
+        assert_eq!(
+            fs.worker_manager.read().get_worker(100).unwrap().available,
+            100 * M
+        );
+        // Readiness may still require inventory; capacity sampling must remain
+        // ordered regardless of that existing, independent recovery response.
+        for sample in [request(7, 104), request(6, 108), request(8, 104)] {
+            if let Err(error) = MasterHandler::process_worker_heartbeat_passive(fs.clone(), sample)
+            {
+                assert!(error.to_string().contains("ResyncRequired"), "{error}");
+            }
+            assert_eq!(
+                fs.worker_manager.read().get_worker(100).unwrap().available,
+                104 * M
+            );
+            assert_eq!(credit(&fs), 16 * M);
+        }
+        readiness.observe_raft_state(RoleState::Leader, 2, 1, 0);
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        MasterHandler::process_worker_heartbeat(fs.clone(), request(9, 104)).unwrap();
+        let wm = fs.worker_manager.read();
+        let worker = wm.get_worker(100).unwrap();
+        assert_eq!(worker.scheduled_blocks[&c.block.id].1, 16 * M);
+        assert_eq!(worker.allocatable_available(), 88 * M);
+    }
+
+    #[test]
+    fn complete_file0_wires_replication_handler_for_under_replicated_commit() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+        use crate::master::{Master, MountManager};
+        use curvine_model::{BlockLocation, ClientAddress};
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        let mut conf = ClusterConf::format();
+        conf.master.meta_dir = format!(
+            "{}/curvine-handler-repl-{}",
+            std::env::temp_dir().display(),
+            Utils::uuid()
+        );
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(AsyncRuntime::single());
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let fs = MasterFilesystem::with_js(&conf, &js);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+
+        let path = "/handler-under-replicated.log";
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let metrics = Master::get_metrics().unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
+        let handler = MasterHandler::new(
+            &conf,
+            fs,
+            None,
+            None,
+            mount_manager,
+            executor,
+            manager.clone(),
+            rt,
+            metrics,
+        );
+
+        let req = CompleteFileRequest {
+            path: path.to_string(),
+            inode_id: None,
+            len: 128,
+            commit_blocks: vec![ProtoUtils::commit_block_to_pb(CommitBlock {
+                block_id: block.block.id,
+                block_len: 128,
+                locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+            })],
+            client_name: "client-1".to_string(),
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        };
+        handler.complete_file0(req, false).unwrap();
+
+        assert!(manager.has_pending_repair(block.block.id));
+    }
+
+    #[test]
+    fn mount_table_and_info_rpcs_strip_secrets_when_redaction_enabled() {
+        use curvine_model::MountOptions;
+        use curvine_rpc::message::Builder;
+
+        for redact in [true, false] {
+            let mut conf = ClusterConf::default();
+            conf.change_test_meta_dir(format!(
+                "mount-rpc-redact-{}-{}",
+                redact,
+                curvine_runtime::common::Utils::rand_str(8)
+            ));
+            conf.master.redact_mount_secrets_in_rpc = redact;
+            let fs = crate::master::journal::JournalSystem::fs_only_for_test(&conf).unwrap();
+            let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+            let manager =
+                MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+            let metrics = Master::get_metrics().unwrap();
+            let mount_manager = Arc::new(MountManager::new(fs.clone()));
+            let opts = MountOptions::builder()
+                .add_property("s3.endpoint_url", "https://s3.amazonaws.com")
+                .add_property("s3.region_name", "us-east-1")
+                .add_property("s3.credentials.type", "sts")
+                .add_property("s3.credentials.access", "AKIA_TEST_KEY")
+                .add_property("s3.credentials.secret", "SUPER_SECRET_VALUE")
+                .add_property("s3.session_token", "SESSION_TOKEN_VALUE")
+                .build();
+            mount_manager
+                .mount(None, "/sec-mnt", "s3://bucket/prefix", &opts)
+                .unwrap();
+
+            let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
+            let handler = MasterHandler::new(
+                &conf,
+                fs,
+                None,
+                None,
+                mount_manager,
+                executor,
+                manager,
+                rt,
+                metrics,
+            );
+
+            // Exercise GetMountTable RPC
+            let table_msg = Builder::new_rpc(RpcCode::GetMountTable)
+                .proto_header(GetMountTableRequest::default())
+                .build();
+            let mut table_ctx = RpcContext::new(&table_msg);
+            let table_rep = handler.get_mount_table(&mut table_ctx).unwrap();
+            let table_pb: GetMountTableResponse = table_rep.parse_header().unwrap();
+            assert_eq!(table_pb.mount_table.len(), 1);
+            let props = &table_pb.mount_table[0].properties;
+            assert_eq!(
+                props.get("s3.region_name").map(String::as_str),
+                Some("us-east-1")
+            );
+            assert_eq!(
+                props.get("s3.endpoint_url").map(String::as_str),
+                Some("https://s3.amazonaws.com")
+            );
+            if redact {
+                assert!(!props.contains_key("s3.credentials.access"));
+                assert!(!props.contains_key("s3.credentials.secret"));
+                assert!(!props.contains_key("s3.session_token"));
+            } else {
+                assert_eq!(
+                    props.get("s3.credentials.secret").map(String::as_str),
+                    Some("SUPER_SECRET_VALUE")
+                );
+            }
+
+            // Exercise GetMountInfo RPC
+            let info_msg = Builder::new_rpc(RpcCode::GetMountInfo)
+                .proto_header(GetMountInfoRequest {
+                    path: "/sec-mnt/file.bin".to_string(),
+                })
+                .build();
+            let mut info_ctx = RpcContext::new(&info_msg);
+            let info_rep = handler.get_mount_info(&mut info_ctx).unwrap();
+            let info_pb: GetMountInfoResponse = info_rep.parse_header().unwrap();
+            let info_props = &info_pb.mount_info.unwrap().properties;
+            assert_eq!(
+                info_props.get("s3.region_name").map(String::as_str),
+                Some("us-east-1")
+            );
+            if redact {
+                assert!(!info_props.contains_key("s3.credentials.access"));
+                assert!(!info_props.contains_key("s3.credentials.secret"));
+                assert!(!info_props.contains_key("s3.session_token"));
+            } else {
+                assert_eq!(
+                    info_props.get("s3.credentials.secret").map(String::as_str),
+                    Some("SUPER_SECRET_VALUE")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mount_secret_privileged_bypass_allows_worker_and_admin_but_blocks_tenant_and_anonymous() {
+        use curvine_model::MountOptions;
+        use curvine_net::net::{AuthIdentity, AuthRole, InetAddr};
+        use curvine_rpc::message::Builder;
+
+        let mut conf = ClusterConf::default();
+        conf.change_test_meta_dir(format!(
+            "mount-rpc-priv-{}",
+            curvine_runtime::common::Utils::rand_str(8)
+        ));
+        conf.master.redact_mount_secrets_in_rpc = true;
+        conf.master.allow_privileged_mount_secrets_in_rpc = true;
+        let fs = crate::master::journal::JournalSystem::fs_only_for_test(&conf).unwrap();
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let metrics = Master::get_metrics().unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let opts = MountOptions::builder()
+            .add_property("s3.endpoint_url", "https://s3.amazonaws.com")
+            .add_property("s3.region_name", "us-east-1")
+            .add_property("s3.credentials.access", "AKIA_PRIV_KEY")
+            .add_property("s3.credentials.secret", "SECRET_PRIV_VAL")
+            .build();
+        let tenant_manager = Arc::new(TenantManager::new(
+            fs.clone(),
+            curvine_rpc::security::AuthRegistry::disabled(),
+        ));
+        tenant_manager
+            .upsert_tenant(crate::master::UpsertTenantRequest {
+                tenant_id: "a".to_string(),
+                root_prefix: Some("/tenants/a".to_string()),
+                max_bytes: 1024 * 1024,
+                max_inodes: 100,
+                read_only: false,
+                suspended: false,
+                fencing_epoch: None,
+                token: Some("tok-a".to_string()),
+            })
+            .unwrap();
+        mount_manager
+            .mount(None, "/tenants/a/priv-mnt", "s3://bucket/prefix", &opts)
+            .unwrap();
+        let executor = Arc::new(GroupExecutor::new("test-priv-ctrl", 1, 16));
+
+        let check_has_secret = |identity: Option<AuthIdentity>| -> bool {
+            let conn = identity.map(|id| {
+                ConnState::new(
+                    InetAddr::new("127.0.0.1", 12345),
+                    InetAddr::new("127.0.0.1", 8995),
+                )
+                .with_auth_identity(Some(id))
+            });
+            let handler = MasterHandler::new(
+                &conf,
+                fs.clone(),
+                None,
+                conn,
+                mount_manager.clone(),
+                executor.clone(),
+                manager.clone(),
+                rt.clone(),
+                metrics,
+            )
+            .with_tenant_manager(Some(tenant_manager.clone()));
+            let msg = Builder::new_rpc(RpcCode::GetMountTable)
+                .proto_header(GetMountTableRequest::default())
+                .build();
+            let mut ctx = RpcContext::new(&msg);
+            let rep = handler.get_mount_table(&mut ctx).unwrap();
+            let pb: GetMountTableResponse = rep.parse_header().unwrap();
+            pb.mount_table[0]
+                .properties
+                .contains_key("s3.credentials.secret")
+        };
+
+        assert!(!check_has_secret(None), "anonymous must not see secrets");
+        assert!(
+            !check_has_secret(Some(AuthIdentity {
+                principal: "tenant-a".to_string(),
+                role: AuthRole::Tenant,
+                tenant_id: Some("a".to_string()),
+            })),
+            "tenant must not see secrets"
+        );
+        assert!(
+            check_has_secret(Some(AuthIdentity {
+                principal: "worker-1".to_string(),
+                role: AuthRole::Worker,
+                tenant_id: None,
+            })),
+            "worker may receive secrets when allow_privileged_mount_secrets_in_rpc=true"
+        );
+        assert!(
+            check_has_secret(Some(AuthIdentity {
+                principal: "admin".to_string(),
+                role: AuthRole::Admin,
+                tenant_id: None,
+            })),
+            "admin may receive secrets when allow_privileged_mount_secrets_in_rpc=true"
+        );
     }
 }

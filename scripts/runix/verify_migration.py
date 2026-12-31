@@ -11,13 +11,14 @@ from pathlib import Path
 
 import yaml
 
-BASELINE = "7d476508e2cd608a1aaaf7837999f52ab633811e"
+BASELINE = "5cac16ca91a11a6713968854545bdacf6b9d836e"
 PUBLISHERS = (
     "build-compile-image.yml",
     "build-csi-image.yml",
     "build-java-sdk.yml",
     "build-runtime-image.yml",
     "build-tests-image.yml",
+    "prepare-release.yml",
     "release.yml",
     "trigger-helm-release.yml",
 )

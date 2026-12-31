@@ -19,8 +19,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install validation dependency
-        run: python -m pip install PyYAML==6.0.2
+      - name: Install validation and Marketplace SDK dependencies
+        run: python -m pip install PyYAML==6.0.2 -r scripts/runix/requirements-marketplace.txt
       - name: Verify provenance and publisher isolation
         run: python scripts/runix/verify_migration.py
       - name: Run negative migration tests
@@ -28,7 +28,14 @@ jobs:
       - name: Check patch whitespace
         # The archived upstream README is intentionally preserved byte for byte,
         # including its historical whitespace; provenance validation checks it.
-        run: git diff-tree --check -m HEAD -- . ':(exclude)README.upstream.md'
+        # Diff against the verified upstream BASELINE so pull_request merge commits
+        # carrying upstream history do not fail on untouched upstream files.
+        run: |
+          set -euo pipefail
+          BASELINE=$(PYTHONPATH=scripts/runix python -c 'import verify_migration as m; print(m.BASELINE)')
+          test -n "$BASELINE"
+          git rev-parse --verify "${BASELINE}^{commit}" >/dev/null
+          git diff --check "$BASELINE"..HEAD -- . ':(exclude)README.upstream.md'
 
   core-smoke:
     name: Linux fault runtime unit smoke (subset)

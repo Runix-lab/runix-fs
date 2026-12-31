@@ -1,0 +1,74 @@
+# Runix FS Enterprise Production Configuration Template
+#
+# Replace `<PLACEHOLDER>` values and inject secrets via your secret manager or
+# environment/rendered config with mode 0600 (never commit live credentials).
+# Every key in this template is audited by `curvine-config::validation`.
+
+format_master = false
+format_worker = false
+testing = false
+cluster_id = "runixfs"
+
+[master]
+hostname = "127.0.0.1"
+rpc_port = 8995
+web_port = 9001
+meta_dir = "/var/lib/runixfs/meta"
+audit_logging_enabled = true
+# Gap 2: Always redact UFS credentials (S3/OSS/COSN/GCS/Azure/HDFS) from
+# GetMountTable / GetMountInfo RPC responses. Only authenticated Admin/Worker
+# connections may receive mount secrets when explicitly permitted below.
+redact_mount_secrets_in_rpc = true
+allow_privileged_mount_secrets_in_rpc = true
+# Keep legacy unauthenticated web UI mount writes disabled; Admin tenant APIs
+# (/api/admin/tenants*) remain authorized strictly via Admin Bearer tokens.
+web_write_enabled = false
+
+[master.rocksdb]
+# Preserve metadata WAL for crash durability (verified by WAL recovery tests).
+disable_wal = false
+
+[journal]
+enable = true
+hostname = "127.0.0.1"
+rpc_port = 8996
+journal_dir = "/var/lib/runixfs/journal"
+journal_addrs = [
+    { id = 1, hostname = "127.0.0.1", port = 8996 },
+]
+
+[worker]
+hostname = "127.0.0.1"
+rpc_port = 8997
+web_port = 9002
+data_dir = ["[DISK]/var/lib/runixfs/data"]
+
+[client]
+hostname = "127.0.0.1"
+master_addrs = [
+    { hostname = "127.0.0.1", port = 8995 },
+]
+
+# Gap 1: Constant-time token authentication + rustls TLS/mTLS.
+# All token fields carry #[serde(skip_serializing)] and redacted Debug output,
+# so GET /api/config and startup logs never expose secrets.
+[security]
+auth_enabled = true
+web_auth_enabled = true
+# Inject strong >=256-bit random tokens in production deployment (0600 file):
+admin_token = "REPLACE_WITH_64_HEX_ADMIN_TOKEN"
+worker_token = "REPLACE_WITH_64_HEX_WORKER_TOKEN"
+client_auth_token = "REPLACE_WITH_64_HEX_WORKER_OR_TENANT_TOKEN"
+
+tls_enabled = true
+tls_cert_path = "/etc/runixfs/tls/server.crt"
+tls_key_path = "/etc/runixfs/tls/server.key"
+tls_ca_path = "/etc/runixfs/tls/ca.crt"
+tls_require_client_cert = false
+
+web_tls_enabled = true
+web_tls_cert_path = "/etc/runixfs/tls/web.crt"
+web_tls_key_path = "/etc/runixfs/tls/web.key"
+
+client_tls_ca_path = "/etc/runixfs/tls/ca.crt"
+client_tls_server_name = "master.fs.runixcloud.io"
